@@ -79,7 +79,7 @@ If either check finds results, the workflow creates a GitHub Issue tagged `upstr
 
 ## Upstream Issues Fixed Locally in This Fork
 
-The fork carries local fixes for these because they hit ModelAI / COT hot paths. Upstream status checked 2026-12-02: all were closed upstream without a fix (inactivity), except #21919, which upstream fixed on 2026-05-14; the fork's own change for #21919 is still in place and should be compared with upstream's and dropped if redundant.
+The fork carries local fixes for these because they hit ModelAI / COT hot paths. Upstream status checked 2026-12-02: all were closed upstream without a fix (inactivity), except #21919, which upstream fixed on 2026-05-14 with a splitter equivalent to the fork's; `7443c3856` dropped the fork's version and kept its regression test.
 
 | Upstream Issue | Local Commit | Local Status | Notes |
 |----------------|--------------|--------------|-------|
@@ -87,7 +87,7 @@ The fork carries local fixes for these because they hit ModelAI / COT hot paths.
 | [#20260](https://github.com/ggml-org/llama.cpp/issues/20260) | `edba5ae49` | Fixed locally | Required-tool PEG parsers now tolerate short bridge text before the first `<tool_call>` |
 | [#21384](https://github.com/ggml-org/llama.cpp/issues/21384) | `edba5ae49` | Fixed locally | Schema-declared arrays / objects are coerced back from stringified JSON on completed PEG parses |
 | [#21450](https://github.com/ggml-org/llama.cpp/issues/21450) | `d9fa2c6ff` | Fixed locally on Metal FA path | Practical mixed `q8_0` with `q4_0/q4_1/q5_0/q5_1` K/V pairs now work on `FLASH_ATTN_EXT` |
-| [#21919](https://github.com/ggml-org/llama.cpp/issues/21919) | `edba5ae49` | Fixed locally; fixed upstream 2026-05-14 (review for removal) | Qwen3.5 long-input tokenization no longer falls through to the crashing `std::regex` path |
+| [#21919](https://github.com/ggml-org/llama.cpp/issues/21919) | `edba5ae49`, dropped in `7443c3856` | Fixed upstream 2026-05-14; `src/unicode.cpp` is upstream's again | `tests/test-unicode-split.cpp` keeps the fork's long combining-mark regression test, which passes on upstream's splitter |
 | [#21831](https://github.com/ggml-org/llama.cpp/issues/21831), [#21903](https://github.com/ggml-org/llama.cpp/issues/21903) | `edba5ae49` | Fixed locally | Short hybrid / SWA sessions keep reusable checkpoints instead of forcing full prompt re-processing next turn |
 
 ## Upstream Issues Verified Compatible
@@ -117,6 +117,10 @@ Before shipping compaction, we audited every upstream KV cache change that could
 |-------|----------|-------------|
 | [#19679](https://github.com/ggml-org/llama.cpp/issues/19679), [#19304](https://github.com/ggml-org/llama.cpp/issues/19304) | Critical | Grammar stack crash on Apple Metal (flash attention + jinja, or 86K context + 50 tool calls). As of 2026-12-02: #19304 fixed upstream, #19679 closed for inactivity (not re-tested) |
 | [#11970](https://github.com/ggml-org/llama.cpp/issues/11970) | Medium | KV cache truncation on chat completions — silent context loss (still open 2026-12-02) |
+
+## Build Provenance and Web UI Version
+
+`cmake/build-info.cmake` takes the upstream base as the merge-base of `HEAD` and `origin/upstream-master` (falling back to the local `upstream-master`), so a build during a sync, when `upstream-master` is ahead of what is merged, still reports the merged base. `/props` reports it as `modelai.contract.upstream_base_commit`. Its commit count is upstream's build number, which upstream uses for its release tags (`b<N>`), so the prebuilt web UI is requested as `b<N>` of the upstream base; a version not yet published falls back to `latest`, as an upstream build does.
 
 ## CI Workflow Management
 

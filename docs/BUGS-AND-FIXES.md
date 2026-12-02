@@ -4,7 +4,7 @@ This document tracks every bug discovered, investigated, and fixed in modelai-ll
 
 We believe transparency about bugs is a quality signal, not a weakness. Every entry below was found through adversarial testing, fixed with a root-cause analysis, and verified with regression tests.
 
-**Total: 32 fix commits across 42 distinct bugs (31 Critical/Major, 11 Minor/Infra).**
+**Total: 34 fix commits across 56 distinct bugs (36 Critical/Major, 20 Minor/Infra).**
 
 ---
 
@@ -22,6 +22,8 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 **What happened:** After `compacted_prefix_reclaim_live_kv()` removed live KV positions, the slot's `prompt.tokens` still held old positions. On the next request, `update_slots()` found a matching BOS prefix, set `n_past > 0`, but `pos_min` was `-1` because the KV positions no longer existed. Crash.
 
 **Fix:** Clear `slot->prompt.tokens` after reclaim so the slot treats the next request as a fresh prompt.
+
+**Later:** Post-Compaction Amnesia (below) keeps the token record again, and the sequence's position range includes the compacted prefix (F-M-01), so `pos_min` is no longer -1 after a reclaim.
 
 ---
 
@@ -193,6 +195,8 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **Fix:** Auto-reduce `min_per_head` to `max(1, budget/n_heads)` when the constraint is infeasible.
 
+**Later:** `ae691cb20` (GAP-K) replaced the reduction with a refusal below 2 tokens per KV head; the warning names the largest ratio it accepts.
+
 ---
 
 ### Biased K Norm Sampling in Chunked Self-Study
@@ -319,7 +323,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 | Field | Value |
 |-------|-------|
 | **Severity** | Critical (crash) |
-| **Status** | Fixed locally (`upstream issue open`: [#21919](https://github.com/ggml-org/llama.cpp/issues/21919)) |
+| **Status** | Fixed upstream 2026-05-14 ([#21919](https://github.com/ggml-org/llama.cpp/issues/21919)); the local splitter was dropped in `7443c3856`, the regression test stays |
 | **Affected** | Long tokenization requests on all `LLAMA_VOCAB_PRE_TYPE_QWEN35` tokenizers |
 | **Commit** | `edba5ae49` |
 
@@ -494,6 +498,81 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 ---
 
+### A Compacted Prefix Whose Cells Were Not Reclaimed Was Attended Twice
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Major (wrong results) |
+| **Status** | Fixed |
+| **Affected** | Every compaction whose replaced cells stay in the cache: `reclaim: false` (library API and server), a reclaim refused on a shared cache (next entry), a pending K-shift |
+| **Commit** | `a74ef05a5` |
+
+**What happened:** Enabling the compacted prefix concatenates it in front of the live cells, but nothing removed the original cells it replaces from the attention mask. Until a reclaim deleted them, the sequence attended the full original prefix and the compacted copy of it. On stories15M the next-token logits moved by up to 0.39 (cosine 0.99967).
+
+**Fix:** While a compacted prefix runs, the sequence's cells in the replaced range `[range_pos0, live_suffix_pos0)` are masked (`compacted_prefix_hide_replaced_cells()`); a reclaim now only frees memory. `test-kv-compact-shared-cache` compares compaction without reclaim, through the internal API and through `llama_kv_cache_compact()` with `reclaim = false`, with the reclaimed result (0.39 before, 8.8e-5 after).
+
+---
+
+### Reclaim Was Refused on a Cache Shared by Several Sequences
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Major (no memory freed; wrong results with the entry above) |
+| **Status** | Fixed |
+| **Affected** | Unified KV caches with more than one active sequence, which includes the server's default `-np auto` (4 slots, `kv_unified`) whenever two conversations are cached |
+| **Commit** | `a74ef05a5` |
+
+**What happened:** `compacted_prefix_reclaim_live_kv()` packed the stream only if every used cell belonged to the compacted sequence and returned false otherwise. The server reported `"reclaimed": false` and left compaction on, so the slot attended its prefix twice; the library API ignored the result. `test-kv-compact-parallel-slots` failed on it (a known failure since 2026-06).
+
+**Fix:** The reclaim removes the sequence from the cells of its replaced range (a cell shared with another sequence stays for it) and packs the stream's remaining cells, of every sequence, to its front. It refuses only while a K-shift is pending, and the library API logs that. `test-kv-compact-shared-cache` checks that seq 0 keeps exactly its live suffix, seq 1 all of its cells, and that both decode as when alone.
+
+---
+
+### A Batch With Several Sequences Dropped the Compacted Prefix
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Major (wrong results) |
+| **Status** | Fixed |
+| **Affected** | Several slots generating at once while one runs a compacted prefix (the server batches its slots) |
+| **Commit** | `a74ef05a5` |
+
+**What happened:** The compacted prefix runs only in a ubatch of a single sequence, but a unified cache split batches with `split_simple` (and a multi-stream cache with `split_equal`), which put tokens of several slots in one ubatch. For those ubatches the compacted prefix was skipped, and after a reclaim the slot attended only its live suffix.
+
+**Fix:** When a batch has tokens of a sequence that runs a compacted prefix, `init_batch` of every memory type (KV cache, iSWA, hybrid, hybrid iSWA) splits it by sequence. `test-kv-compact-shared-cache` decodes a batch with a token of each sequence; with the split disabled seq 0 differs by 0.118, with it the logits are identical.
+
+---
+
+### The Next Decode Was Refused After Compacting a Whole Prompt (Server HTTP 500)
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (request failure on the default server path) |
+| **Status** | Fixed |
+| **Affected** | Compactions that leave no live suffix (`live_suffix_tokens = 0`, the server and library default) or a prompt that diverges inside the compacted range; with `select`, which keeps the earliest positions, the last token is never kept |
+| **Commit** | `a74ef05a5` |
+
+**What happened:** The sequence's last position was the highest kept token, and removing a tail that held the live-suffix boundary reset the boundary to -1. The next token, at the original next position, failed the batch check `Y = X + 1` (`decode: failed to initialize batch`). On the server, chat → `/compact` → next chat returned HTTP 500 "Invalid input batch". `test-kv-compact-quality-multi` failed on it (a known failure since 2026-06), and `test_compact_continue_after_chat` passed only because the endpoint was not enabled in its fixture.
+
+**Fix:** The compacted range bounds the sequence: its last position is at least `live_suffix_pos0 - 1`, and removing a tail that holds the boundary moves the boundary to the start of the removed range. `test_compact_continue_after_chat` (HTTP 500 with the old rules, 200 now), `test-kv-compact-quality-multi`, and the store unit test (`test_range_and_bounds`).
+
+---
+
+### Compaction With `p0 > 0` Deleted the Tokens Before `p0`
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Major (context lost) |
+| **Status** | Fixed |
+| **Affected** | `/compact` and `llama_kv_cache_compact()` with `p0 > 0` (for example to keep a system prompt as is) |
+| **Commit** | `a74ef05a5` |
+
+**What happened:** The pipelines compact `[p0, live_suffix_pos0)`, but the reclaim kept only cells at or after `live_suffix_pos0`, so the tokens before `p0`, which no compacted token stands for, were deleted.
+
+**Fix:** The compacted state stores `range_pos0` (saved states are version 3; version 2 still loads); the reclaim and the mask leave cells below it alone. `test-kv-compact-shared-cache` checks `p0 = 16` against an oracle that does not use the compaction code: `select` with zero beta equals the uncompacted cache with the dropped tokens removed (max difference 7e-6 after the reclaim; 0.061 with the range ignored).
+
+---
+
 ## Minor Bugs
 
 ### BUG-R01: Exception Safety in Tensor Staging
@@ -556,6 +635,42 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **Commit:** `b44d4cd1e` | `clear()` didn't reset `is_imrope` to false. Inconsistent with clear contract.
 
+### Two Compaction Tests Asserted Outdated Behavior
+
+**Commit:** `a74ef05a5` | `test-kv-compacted-prefix-pack` expected the sequence to start at 256 after compaction, which the position range stopped reporting when it began to include the compacted prefix (F-M-01); it now checks the live cells directly. `test-kv-compact-quality-gate` decoded position 320, saved the state, restored it and decoded 320 again, which the batch check rejects; it now saves first, so its save/restore round trip (cosine 1.0, now required ≥ 0.99999) and its 2x/4x/10x gate run for the first time.
+
+### Server Contract Tests Never Reached `/compact`
+
+**Commit:** `a74ef05a5` | `/compact` is opt-in (`--endpoint-compact`), and the fixtures of `test_modelai_contract.py`, `test_api_contract.py` and `test_compact_chat.py` did not enable it. Three tests failed with 404, and four passed only because a 404 counts as "a 4xx" or because the response was not checked. The fixtures enable the endpoint; `test_chat_completion_contains_id_slot` expected `id_slot` in OpenAI chat responses, which m-18 made verbose-only and `snapshots/chat_completion.json` omits, and now checks that it is absent.
+
+### `test-kv-compact-quality` Counted Nonuniform's Designed Refusal as a Failure
+
+**Commit:** `a74ef05a5` | Nonuniform refuses a target below 2 tokens per KV head (GAP-K, `ae691cb20`): stories15M has 36, so 4x and 8x of a 256-token prefix are refused. The test now checks that refusal at those ratios and the quality bar elsewhere, and runs in ctest as `test-kv-compact-quality-nonuniform`.
+
+### Tests Compacted Right After an Asynchronous Decode
+
+**Commit:** `a74ef05a5` | `test-kv-compacted-prefix-perf`, `test-kv-compact-longctx` and `test-kv-compact-workload` called the compaction pipelines without synchronizing the context, so on Metal they could read a half-written cache, and their prefill and decode timings stopped before the GPU finished. They synchronize first.
+
+### A Refused Reclaim Was Silent in the Library API
+
+**Commit:** `a74ef05a5` | `llama_kv_cache_compact()` ignored the result of the reclaim. It now logs a warning; the replaced cells stay masked.
+
+### The Relative-Position Refusal for T5 Was Not Tested
+
+**Commit:** `a74ef05a5` | The generator cannot save T5 models (`llama_arch_supports_save`), so `test-kv-compact-arch-gate` covered only inkling2. The condition is now one helper, `llama_compacted_prefix_has_relative_position_bias()`, used by both gate functions and checked in `test-kv-compacted-prefix-exec` with the T5 and inkling2 fields.
+
+### `LLAMA_KV_COMPACTION=OFF` Did Not Build
+
+**Commit:** `5ee193d9c` | The option was documented, but about 400 references to the compacted prefix in upstream files (KV cache, graph, context, server) were never guarded. Configuring with `OFF` now stops with an error that points to upstream llama.cpp.
+
+### The Web UI Version Came From the Fork's Commit Count
+
+**Commit:** `5ee193d9c` | The prebuilt UI was requested as `b<fork commit count>` (b13291), which upstream never publishes, so it always fell back to `latest`, which can be newer than the server. It is now `b<commit count of the upstream base>` (b12930), the merge-base with `upstream-master`, which `/props` also reports as the upstream base.
+
+### Documentation Described `select` as Attention-Score Selection
+
+**Commit:** this documentation update (after `7443c3856`) | The algorithm, integration, design-decision and highlights documents described `select` as top-k by attention score. Since `6f33d3c5c` it keeps the earliest positions of the compacted range.
+
 ### Minor Fixes (Bundled in Earlier Commits)
 
 | ID | Description | Fix |
@@ -581,12 +696,6 @@ Compaction time at 8K: 518ms, 16K: ~1.1s, 32K: ~3.7s. The attention score comput
 **Severity:** Minor | **Status:** Investigation deferred
 
 Cosine similarity of 0.973 at 8K/8x — the lowest of 33 test points but still above the 0.95 production threshold. All other points > 0.99.
-
-### Nonuniform Pipeline Cannot Compact a 256-Token Prefix at 4x
-
-**Severity:** Major (method unusable at that ratio; fails with an error, no wrong output) | **Status:** Open, cause not yet investigated
-
-`USE_NONUNIFORM=1 test-kv-compact-quality` on stories15M compacts at 2x (logit cosine 0.998995) but stops with `failed to compact at 4x`. It fails the same way before the 2026-12 sync. The server only runs `select` unless `LLAMA_COMPACT_ALLOWED_METHODS` enables other methods. Nonuniform is therefore left out of the `test-kv-compact-quality-*` ctest runs.
 
 ---
 

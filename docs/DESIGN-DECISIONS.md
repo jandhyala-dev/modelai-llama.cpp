@@ -16,7 +16,7 @@ Key architecture and implementation decisions in modelai-llama.cpp, with rationa
 
 ## 2. `select` pipeline is the production default, not `solver`
 
-**Decision:** The solver pipeline (full beta + V fitting) is excluded from the production allowlist. `select` (top-k attention-score selection, zero beta) is the default.
+**Decision:** The solver pipeline (full beta + V fitting) is excluded from the production allowlist. `select` (the earliest positions of the range, zero beta) is the default.
 
 **Why:** The solver produces cosine similarity of -0.174 to 0.906 on GQA models — below the 0.95 threshold and sometimes negative. `select` achieves 0.946-0.999 across 15 models. The solver is also 200-750x slower (39-48s vs 62-185ms).
 
@@ -46,7 +46,7 @@ Key architecture and implementation decisions in modelai-llama.cpp, with rationa
 
 **Decision:** One logical-position array per sequence (not per-head). Per-layer and per-KV-head fitting uses this shared schedule.
 
-**Why:** Simplifies the compacted prefix store — one position array instead of n_heads position arrays. The `select` pipeline selects positions by aggregate attention score, so positions are shared by design. Per-head position selection (as in nonuniform) still uses the shared array after union truncation.
+**Why:** Simplifies the compacted prefix store — one position array instead of n_heads position arrays. The `select` pipeline keeps the same earliest positions for every head, so positions are shared by design. Per-head position selection (as in nonuniform) still uses the shared array after union truncation.
 
 **Trade-off:** Nonuniform per-head budgets must union-truncate to a shared set, which can cause quality loss when head selections are highly disjoint (BUG-I01 fallback mitigates this).
 

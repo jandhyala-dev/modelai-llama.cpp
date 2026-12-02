@@ -56,6 +56,16 @@ The compacted-prefix store is owned by `llama_kv_cache`. Each sequence may have:
 
 On iSWA layouts, only the base cache participates in compaction.
 
+### Replaced Range, Masking and Reclaim
+
+A compaction of `[p0, live_suffix_pos0)` stores `range_pos0 = p0` and `live_suffix_pos0` with the sequence. Its compacted tokens stand for that whole range:
+
+- **Attention:** while the compacted prefix runs, the sequence's own cells in `[range_pos0, live_suffix_pos0)` are masked (`compacted_prefix_hide_replaced_cells()`), so a prefix whose cells were not reclaimed is not attended twice. Cells below `range_pos0` (for example a system prompt kept by `p0 > 0`) stay attended.
+- **Reclaim:** `compacted_prefix_reclaim_live_kv()` removes the sequence from the cells of that range and packs the stream's remaining cells, of every sequence, to its front. It works on a cache shared by several sequences (the server's `-np auto`, a unified cache). After a successful compaction it refuses only while a K-shift is pending (it also refuses a sequence without an enabled compacted prefix or without a boundary); refused, the cells stay masked. The caller synchronizes the context first.
+- **Positions:** the sequence's position range includes the compacted range: `seq_pos_min` is at most `range_pos0` and `seq_pos_max` at least `live_suffix_pos0 - 1`, so a decode continues at `live_suffix_pos0` even when the last token was not kept. Removing a tail that holds `live_suffix_pos0` (a prompt that diverges inside the compacted range) moves it to the start of the removed range.
+- **Batching:** the compacted prefix runs in a ubatch that holds a single sequence. When a batch has tokens of a sequence that runs one, `init_batch` of every memory type splits it by sequence (`split_seq`), so each slot still gets its prefix. Such a batch is computed as one graph per sequence instead of one for all.
+- **State:** saved states are version 3 (`range_pos0` after `live_suffix_pos0`); version 2 states still load, with `range_pos0 = 0`.
+
 ## Graph Construction
 
 `build_attn()` injects compacted-prefix tensors alongside the live KV path.
@@ -101,10 +111,11 @@ Compacted execution is explicitly blocked for:
 
 ### `select`
 
-- top-k selection only
+- keeps the earliest `target` positions of the compacted range, in position order; it does not score tokens (since `6f33d3c5c`, because cache-key surrogate queries lowered quality on GQA models)
 - zero beta
 - compacted V copied from selected live rows
 - flash attention compatible
+- recent context survives only in the live suffix: a request with `live_suffix_tokens = 0` (the server default) keeps the beginning of the conversation
 
 ### `fit`
 
@@ -148,21 +159,11 @@ The runtime uses internal config structures for:
 
 All solver math is fp32. Fitted results are cast to the model/cache dtype for storage.
 
-## Compile-Time Guards
+## Build Option
 
-KV compaction can be disabled at build time:
+`LLAMA_KV_COMPACTION` is always `ON`. Configuring with `-DLLAMA_KV_COMPACTION=OFF` stops with an error: the compacted prefix runs through the KV cache, graph, context and server (about 400 references in upstream files), and the guards that once allowed an `OFF` build (F-M-35) no longer cover them. For llama.cpp without compaction, build ggml-org/llama.cpp.
 
-```bash
-cmake -B build -DLLAMA_KV_COMPACTION=OFF
-```
-
-When `OFF`:
-- All compaction source files are excluded from compilation
-- Public API functions (`llama_kv_cache_compact`, `llama_kv_cache_set_auto_compact`) become no-op stubs that log a warning and return -1
-- Internal compaction members and methods in `llama_kv_cache` are excluded via `#ifdef LLAMA_KV_COMPACTION`
-- The `LLAMA_KV_COMPACTION` define is propagated as a PUBLIC compile definition to all targets linking against llama
-
-Default is `ON` — existing build behavior is unchanged.
+The `LLAMA_KV_COMPACTION` define is still propagated as a PUBLIC compile definition to all targets linking against llama, and the remaining `#ifdef LLAMA_KV_COMPACTION` blocks in `src/llama-kv-cache.h` are always compiled.
 
 ## Shared Utilities
 

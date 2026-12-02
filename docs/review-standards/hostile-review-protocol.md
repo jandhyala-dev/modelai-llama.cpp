@@ -817,6 +817,9 @@ Each hazard class below has caused a real bug in this fork (details in `docs/BUG
 | Values beyond the storage type | Fitted V beyond F16's 65504 stored as inf; F32 caches have no `from_float_ref` | Round-trip every payload through its storage type; test F16, BF16, F32 and a quantized type |
 | Thresholds that NaN passes | `if (cos < t) fail` passed a NaN cosine | Write `if (!(x >= t)) fail`; feed one NaN through every quality check |
 | Features accepted where the graph cannot honor them | MLA (K-only) and relative-position-bias models accepted compaction and dropped the prefix | Gate every model family whose attention path lacks the feature; check acceptance against an output-level test, not the gate alone |
+| A replacement enabled while the data it replaces is still read | Compacted prefix enabled before (or without) the reclaim: the original prefix was attended as well | Trace what the consumer reads between enable and cleanup, and for a refused or skipped cleanup; compare against the cleaned-up result |
+| A feature that runs only in some batch shapes | The compacted prefix ran only in single-sequence ubatches, and the server's multi-slot batches skipped it | List the shapes the scheduler produces (server slots, unified and multi-stream caches) and test each against a single-sequence decode |
+| A test that passes because the feature is off | `/compact` contract tests passed on a 404 (endpoint not enabled) | Assert the success status before the property under test; a mutation that disables the feature must fail the test |
 
 ### Repository contracts (section 12)
 
@@ -904,16 +907,11 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
   3. every fork-owned file whose build or tests changed: TRACED
   4. all other upstream-only code: BUILD/TEST ONLY
 
-### Known test failures (as of the 2026-12-02 sync)
+### Known test failures (as of `a74ef05a5`, 2026-12-02)
 
 Update this table in the same commit that changes it, with proof of origin (for example, a worktree build of pure upstream or of the pre-merge fork).
 
-| Test | Failure signature | Origin |
-|---|---|---|
-| `test-kv-compact-quality-gate` | rc=134 (SIGABRT) at GATE-3 post-restore decode: `decode: failed to initialize batch` | Fork code: open bug |
-| `test-kv-compact-quality-multi` | rc=134, same abort | Fork code: open bug |
-| `test-kv-compacted-prefix-pack` | rc=1: `live KV position range was not compacted to the retained suffix` | Fork code: open bug |
-| `test-kv-compact-parallel-slots` | rc=1, same assertion class | Fork code: open bug |
+None. The four compaction failures listed after the 2026-12 sync were fixed in `a74ef05a5` (docs/BUGS-AND-FIXES.md): two tests asserted outdated behavior (`test-kv-compacted-prefix-pack`, `test-kv-compact-quality-gate`), and two exposed fork bugs (`test-kv-compact-quality-multi`: the next decode refused after compacting a whole prompt; `test-kv-compact-parallel-slots`: reclaim refused on a shared cache).
 
 ---
 
@@ -924,6 +922,7 @@ Update this table in the same commit that changes it, with proof of origin (for 
 - B4 checks where fork lines land, not only that they survive.
 - Appendix A: hazard rows for value units entering upstream math, zeros derived from -inf, host reads after asynchronous work, inputs created but never uploaded, values beyond the storage type, NaN-blind thresholds, and features accepted where the graph cannot honor them.
 - B8 also audits workflows enabled at the repository level before `upstream-master` is pushed: that branch keeps upstream's workflow files, and five of them run on any branch push.
+- The known-failure table is empty after `a74ef05a5`; Appendix A has rows for replacements still read before cleanup, features that run only in some batch shapes, and tests that pass because a feature is off.
 
 **2026-12-01**, based on the 2026-04-12 protocol:
 - Added: implementer pre-flight, evidence standard, reviewer independence, independent risk list (0b), coverage ledger (0c), and the no-rationalization rule.

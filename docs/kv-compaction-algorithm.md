@@ -31,7 +31,7 @@ For each layer and KV head, the runtime scores compactable tokens and selects a 
 
 Implemented modes:
 
-- Top-k additive softmax scoring (`select`): fast, assigns zero beta, compatible with flash attention.
+- Position selection (`select`): keeps the earliest positions of the range without scoring them, assigns zero beta, compatible with flash attention. It replaced score-based selection in `6f33d3c5c` because cache-key surrogate queries lowered quality on GQA models.
 - OMP (`omp`): iterative orthogonal matching pursuit with periodic NNLS refits.
 - Full solver (`fit`, `self-study`): uses the selected positions for beta and V fitting.
 
@@ -78,8 +78,8 @@ For non-GQA models, regrouping becomes a pass-through with one Q head per KV hea
 
 ### Select
 
-- Query source: cache-key surrogates
-- Selection: top-k
+- Query source: none
+- Selection: the earliest positions of the range
 - Beta: zero
 - V: copied from selected live rows
 - Flash attention: compatible

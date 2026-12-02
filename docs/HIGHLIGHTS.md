@@ -34,7 +34,7 @@ Each cycle advances position IDs by ~48K
 256K effective context from 64K physical allocation
 ```
 
-1. **Select** key positions by attention score (62–185ms)
+1. **Select** key positions: `select` keeps the earliest positions of the range, the solver pipelines score them (62–185ms)
 2. **Fit** optional additive bias (beta) and compressed values (V)
 3. **Prepend** compacted tensors to live KV during attention
 4. **Reclaim** freed KV slots for new tokens
