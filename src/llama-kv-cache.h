@@ -186,11 +186,13 @@ public:
     // compacted-prefix internal API
     //
 
+    // the compacted tokens replace the sequence's cells in [range_pos0, live_suffix_pos0)
     bool compacted_prefix_configure(
             llama_seq_id seq_id,
             uint32_t logical_token_count,
             const std::vector<llama_pos> & logical_positions,
-            llama_pos live_suffix_pos0 = -1);
+            llama_pos live_suffix_pos0 = -1,
+            llama_pos range_pos0 = 0);
 
     void compacted_prefix_clear(llama_seq_id seq_id = -1, bool data = true);
 
@@ -200,7 +202,15 @@ public:
 
     size_t compacted_prefix_bytes(llama_seq_id seq_id = -1) const;
     uint32_t compacted_prefix_active_n_kv(llama_seq_id seq_id) const;
+    // frees the cells of seq_id that its compacted prefix replaces and moves the remaining cells of the
+    // stream, of every sequence, to its front; the caller synchronizes the context first
     bool compacted_prefix_reclaim_live_kv(llama_seq_id seq_id);
+    // a ubatch that runs a compacted prefix holds a single sequence: split the batch by sequence
+    // when it has tokens of a sequence that runs one
+    bool compacted_prefix_needs_seq_split(const llama_batch_allocr & balloc) const;
+    // masks the cells of seq_id that its compacted prefix replaces and that are still in the cache
+    // (no reclaim yet, or reclaim = false), so that the prefix is not attended twice
+    void compacted_prefix_hide_replaced_cells(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, llama_seq_id seq_id) const;
     bool compacted_prefix_fit_from_live_kv(
             llama_seq_id seq_id,
             uint32_t target_tokens,
@@ -531,7 +541,6 @@ private:
     bool compacted_prefix_has_scaled_kv() const;
     // true if any layer has no V tensor (MLA): the K-only attention path has no compacted-prefix input
     bool compacted_prefix_has_k_only_layers() const;
-    bool compacted_prefix_stream_owned_by_seq(uint32_t strm, llama_seq_id seq_id, std::vector<uint32_t> & live_cell_idxs) const;
     void compacted_prefix_pack_stream_tensors(uint32_t strm, const std::vector<uint32_t> & live_cell_idxs);
 #endif // LLAMA_KV_COMPACTION
 

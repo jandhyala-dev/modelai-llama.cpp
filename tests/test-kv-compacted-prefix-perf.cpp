@@ -107,6 +107,8 @@ int main(int argc, char ** argv) {
         llama_batch_free(batch);
         return fail("failed to decode seed prompt");
     }
+    // the pipelines read the KV cache from the host: the decode that wrote it must have finished
+    llama_synchronize(ctx);
 
     llama_kv_compact_pipeline_stats stats = {};
     if (!kv->compacted_prefix_select_from_live_kv(0, 64, 256, &stats)) {

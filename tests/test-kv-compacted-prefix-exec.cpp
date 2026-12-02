@@ -493,7 +493,29 @@ int test_multi_stream_mask_and_beta() {
 
 } // namespace
 
+// the gate's relative-position check: no T5 test model can be generated (llama_arch_supports_save is
+// false for T5), so the condition is checked on hparams as the T5 and inkling2 loaders set them
+static int test_relative_position_bias_refusal() {
+    int rc = 0;
+
+    llama_hparams plain = {};
+    if (!check(!llama_compacted_prefix_has_relative_position_bias(plain), "a model without a position bias is not refused", rc)) return rc;
+
+    llama_hparams t5 = {};
+    t5.n_rel_attn_bkts = 32;  // t5.attention.relative_buckets_count
+    if (!check(llama_compacted_prefix_has_relative_position_bias(t5), "T5 relative-position buckets are refused", rc)) return rc;
+
+    llama_hparams inkling2 = {};
+    inkling2.n_relative = 64;
+    if (!check(llama_compacted_prefix_has_relative_position_bias(inkling2), "inkling2 relative attention is refused", rc)) return rc;
+
+    return rc;
+}
+
 int main() {
+    if (const int rc = test_relative_position_bias_refusal()) {
+        return rc;
+    }
     if (const int rc = test_execution_gate()) {
         return rc;
     }

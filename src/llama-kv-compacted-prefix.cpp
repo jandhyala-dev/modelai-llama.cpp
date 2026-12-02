@@ -11,7 +11,8 @@
 #include <stdexcept>
 
 namespace {
-constexpr uint32_t LLAMA_COMPACTED_PREFIX_STATE_VERSION = 2;
+// 3: range_pos0 after live_suffix_pos0 (version 2 states read with range_pos0 = 0)
+constexpr uint32_t LLAMA_COMPACTED_PREFIX_STATE_VERSION = 3;
 
 bool is_supported_compacted_type(ggml_type type, uint32_t head_dim_k, uint32_t head_dim_v) {
     // Scalar types always work.
@@ -264,6 +265,7 @@ void llama_compacted_prefix_store::sequence_state::clear(bool data) {
     is_imrope = false;
     logical_token_count = 0;
     live_suffix_pos0 = -1;
+    range_pos0 = 0;
     logical_positions.clear();
 
     for (auto & layer : layers) {
@@ -281,12 +283,15 @@ uint32_t llama_compacted_prefix_store::sequence_state::compacted_token_count() c
                                           size_t(std::numeric_limits<uint32_t>::max())));  // m-09: fix narrowing warning
 }
 
+// the compacted tokens stand for the whole range [range_pos0, live_suffix_pos0), so the range
+// bounds the sequence even when its first or last token was not kept: a decode continues at
+// live_suffix_pos0 after a compaction that left no live suffix
 llama_pos llama_compacted_prefix_store::sequence_state::pos_min() const {
     if (!enabled || logical_positions.empty()) {
         return -1;
     }
 
-    return *std::min_element(logical_positions.begin(), logical_positions.end());
+    return std::min(range_pos0, *std::min_element(logical_positions.begin(), logical_positions.end()));
 }
 
 llama_pos llama_compacted_prefix_store::sequence_state::pos_max() const {
@@ -294,7 +299,8 @@ llama_pos llama_compacted_prefix_store::sequence_state::pos_max() const {
         return -1;
     }
 
-    return *std::max_element(logical_positions.begin(), logical_positions.end());
+    const llama_pos max_kept = *std::max_element(logical_positions.begin(), logical_positions.end());
+    return live_suffix_pos0 > 0 ? std::max(max_kept, live_suffix_pos0 - 1) : max_kept;
 }
 
 size_t llama_compacted_prefix_store::sequence_state::allocated_bytes() const {
@@ -357,9 +363,13 @@ bool llama_compacted_prefix_store::configure_seq(
         uint32_t logical_token_count,
         const std::vector<llama_pos> & logical_positions,
         llama_pos live_suffix_pos0,
-        bool is_imrope) {
+        bool is_imrope,
+        llama_pos range_pos0) {
     if (seq_id < 0 || size_t(seq_id) >= seq_states.size()) {
         return false;
+    }
+    if (range_pos0 < 0) {
+        throw std::runtime_error("compacted-prefix range_pos0 must be >= 0");
     }
     for (llama_pos pos : logical_positions) {
         if (pos < 0) {
@@ -379,6 +389,7 @@ bool llama_compacted_prefix_store::configure_seq(
     state.is_imrope = is_imrope;
     state.logical_token_count = logical_token_count;
     state.live_suffix_pos0 = live_suffix_pos0;
+    state.range_pos0 = range_pos0;
     state.logical_positions = logical_positions;
     state.layers.resize(layouts.size());
 
@@ -436,8 +447,11 @@ bool llama_compacted_prefix_store::seq_rm(llama_seq_id seq_id, llama_pos p0, lla
             }
         }
 
+        // the cells below the removed range that the compacted tokens replace stay replaced, so the
+        // boundary moves to the start of the range: a decode continues there (positions stay
+        // consecutive) and the remaining replaced cells stay hidden
         if (state.live_suffix_pos0 >= 0 && pos_in(state.live_suffix_pos0, p0, p1)) {
-            state.live_suffix_pos0 = -1;
+            state.live_suffix_pos0 = p0;
         }
 
         if (next_positions.empty()) {
@@ -471,6 +485,7 @@ void llama_compacted_prefix_store::seq_cp(llama_seq_id seq_id_src, llama_seq_id 
     const auto & src_positions = src.logical_positions;
     const auto src_logical_token_count = src.logical_token_count;
     const auto src_live_suffix_pos0 = src.live_suffix_pos0;
+    const auto src_range_pos0 = src.range_pos0;
 
     dst.clear(false);
 
@@ -499,6 +514,7 @@ void llama_compacted_prefix_store::seq_cp(llama_seq_id seq_id_src, llama_seq_id 
     dst.is_imrope = src.is_imrope;
     dst.logical_token_count = src_logical_token_count;
     dst.live_suffix_pos0 = pos_in(src_live_suffix_pos0, p0, p1) ? src_live_suffix_pos0 : -1;
+    dst.range_pos0 = std::max(src_range_pos0, p0);
     dst.logical_positions = std::move(next_positions);
     dst.layers = rebuild_layers(src_layers, src_positions.size(), layouts, keep_indices);
     validate_positions(dst);
@@ -540,6 +556,12 @@ void llama_compacted_prefix_store::seq_add(llama_seq_id seq_id, llama_pos p0, ll
             throw std::runtime_error("compacted-prefix live_suffix_pos0 became negative after seq_add");
         }
     }
+    if (pos_in(state.range_pos0, p0, p1)) {
+        state.range_pos0 += shift;
+        if (state.range_pos0 < 0) {
+            throw std::runtime_error("compacted-prefix range_pos0 became negative after seq_add");
+        }
+    }
 
     validate_positions(state);
 }
@@ -574,6 +596,7 @@ void llama_compacted_prefix_store::seq_div(llama_seq_id seq_id, llama_pos p0, ll
     if (new_suffix_pos0 >= 0 && pos_in(new_suffix_pos0, p0, p1)) {
         new_suffix_pos0 /= d;
     }
+    const llama_pos new_range_pos0 = pos_in(state.range_pos0, p0, p1) ? state.range_pos0 / d : state.range_pos0;
 
     // F-M-30: lightweight position-only validation — avoid copying full state
     // (which includes per-layer data).  validate_positions only reads
@@ -595,6 +618,7 @@ void llama_compacted_prefix_store::seq_div(llama_seq_id seq_id, llama_pos p0, ll
 
     state.logical_positions = std::move(new_positions);
     state.live_suffix_pos0 = new_suffix_pos0;
+    state.range_pos0 = new_range_pos0;
 }
 
 llama_pos llama_compacted_prefix_store::seq_pos_min(llama_seq_id seq_id) const {
@@ -663,6 +687,7 @@ void llama_compacted_prefix_store::state_write(llama_io_write_i & io, llama_seq_
         io_write_pod(io, saved_seq_id);
         io_write_pod(io, state.logical_token_count);
         io_write_pod(io, state.live_suffix_pos0);
+        io_write_pod(io, state.range_pos0);
 
         const uint8_t execution = state.is_execution_enabled() ? 1 : 0;
         io_write_pod(io, execution);
@@ -706,7 +731,7 @@ bool llama_compacted_prefix_store::state_read(llama_io_read_i & io, llama_seq_id
 
     uint32_t version = 0;
     io_read_pod(io, version);
-    if (version != LLAMA_COMPACTED_PREFIX_STATE_VERSION) {
+    if (version != LLAMA_COMPACTED_PREFIX_STATE_VERSION && version != 2) {
         throw std::runtime_error("compacted-prefix state version mismatch");
     }
 
@@ -729,6 +754,10 @@ bool llama_compacted_prefix_store::state_read(llama_io_read_i & io, llama_seq_id
         io_read_pod(io, stored_seq_id);
         io_read_pod(io, logical_token_count);
         io_read_pod(io, live_suffix_pos0);
+        llama_pos range_pos0 = 0;
+        if (version >= 3) {
+            io_read_pod(io, range_pos0);
+        }
         io_read_pod(io, execution);
 
         uint8_t imrope_flag = 0;
@@ -754,7 +783,7 @@ bool llama_compacted_prefix_store::state_read(llama_io_read_i & io, llama_seq_id
             throw std::runtime_error("duplicate compacted-prefix sequence restore entry");
         }
 
-        if (!configure_seq(dst_seq_id, logical_token_count, logical_positions, live_suffix_pos0, imrope_flag != 0)) {
+        if (!configure_seq(dst_seq_id, logical_token_count, logical_positions, live_suffix_pos0, imrope_flag != 0, range_pos0)) {
             throw std::runtime_error("failed to configure compacted-prefix sequence during restore");
         }
 

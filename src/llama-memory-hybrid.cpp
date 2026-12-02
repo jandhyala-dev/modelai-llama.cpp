@@ -68,6 +68,8 @@ llama_memory_hybrid::llama_memory_hybrid(
     )) {}
 
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+    const bool split_by_seq = mem_attn->compacted_prefix_needs_seq_split(balloc);
+
     do {
         balloc.split_reset();
 
@@ -77,7 +79,8 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
+            // fork (modelai): a compacted prefix runs only in a ubatch that holds a single sequence
+            if (embd_all || split_by_seq) {
                 // if all tokens are output, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {

@@ -513,3 +513,27 @@ def test_compact_allowlist_rejects_self_study():
     })
     assert res.status_code != 200
     assert "error" in res.body
+
+
+def test_compact_negative_p0_returns_400():
+    """POST /compact with p0 < 0 is rejected (the compacted range cannot start before position 0)."""
+    global server
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "Once upon a time there was a little cat named Whiskers who lived in a cozy house",
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 4,
+    })
+    assert res.status_code == 200
+    res = server.make_request("POST", "/compact", data={
+        "id_slot": 0,
+        "method": "select",
+        "ratio": 2.0,
+        "p0": -1,
+    })
+    assert res.status_code == 400
+    assert "p0" in res.body["error"]["message"]
+    # the server keeps serving
+    res = server.make_request("GET", "/health")
+    assert res.status_code == 200

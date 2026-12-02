@@ -312,6 +312,7 @@ static double decode_burst(llama_context * ctx, int n_tokens, int start_pos) {
         }
         llama_batch_free(batch);
     }
+    llama_synchronize(ctx);  // the decode is asynchronous: time it to completion
     const auto t1 = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
@@ -338,6 +339,7 @@ static double prefill_tokens(llama_context * ctx,
         llama_batch_free(batch);
         i = end;
     }
+    llama_synchronize(ctx);  // the decode is asynchronous: time it to completion
     const auto t1 = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
@@ -352,6 +354,9 @@ static bool run_compaction(llama_kv_cache * kv, llama_context * ctx,
                            llama_kv_compact_pipeline_stats * stats,
                            double * self_study_gen_ms) {
     *self_study_gen_ms = 0.0;
+
+    // the pipelines read the KV cache from the host: the decode that wrote it must have finished
+    llama_synchronize(ctx);
 
     if (pipeline == "omp") {
         return kv->compacted_prefix_omp_from_live_kv(0, target, live_suffix_pos0, stats);

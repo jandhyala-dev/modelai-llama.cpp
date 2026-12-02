@@ -226,7 +226,7 @@ bool llama_kv_compact_prefill_q_with_captured_state(
 
     const llama_pos seq_max = kv.seq_pos_max(seq_id);
     const uint32_t logical_token_count = seq_max >= 0 ? (uint32_t)(seq_max + 1) : (uint32_t) live_suffix_pos0;
-    if (!kv.compacted_prefix_configure(seq_id, logical_token_count, selected_positions, live_suffix_pos0)) {
+    if (!kv.compacted_prefix_configure(seq_id, logical_token_count, selected_positions, live_suffix_pos0, p0)) {
         return false;
     }
 

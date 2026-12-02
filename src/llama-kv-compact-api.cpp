@@ -75,6 +75,10 @@ int32_t llama_kv_cache_compact(
                         __func__, params.live_suffix_tokens, pos_max + 1);
         return -1;
     }
+    if (params.p0 < 0) {
+        LLAMA_LOG_ERROR("%s: p0 (%d) must be >= 0\n", __func__, params.p0);
+        return -1;
+    }
     if (live_suffix_pos0 <= params.p0) {
         LLAMA_LOG_ERROR("%s: no compactable tokens (pos_max=%d, live_suffix=%d, p0=%d)\n",
                         __func__, pos_max, params.live_suffix_tokens, params.p0);
@@ -188,9 +192,11 @@ int32_t llama_kv_cache_compact(
         return -1;
     }
 
-    // Optionally reclaim live KV cells.
-    if (params.reclaim) {
-        kv->compacted_prefix_reclaim_live_kv(seq_id);
+    // Optionally free the cells the compacted prefix replaces; until then they stay in the cache,
+    // masked from attention, so a refused reclaim costs memory but not correctness.
+    if (params.reclaim && !kv->compacted_prefix_reclaim_live_kv(seq_id)) {
+        LLAMA_LOG_WARN("%s: seq %d: the replaced KV cells were not freed (a K-shift is pending); they stay masked\n",
+                       __func__, seq_id);
     }
 
     LLAMA_LOG_INFO("%s: compacted seq %d: %u -> %u tokens (method=%s, prefix_ratio=%.1fx)\n",

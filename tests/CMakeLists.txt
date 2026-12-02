@@ -449,8 +449,8 @@ target_include_directories(test-kv-compact-quality PRIVATE ${PROJECT_SOURCE_DIR}
 set_tests_properties(test-kv-compact-quality PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 # the same quality bar for the pipelines that fit beta and V (the default run above is select, zero beta).
-# nonuniform is left out: it cannot compact this prompt at 4x (pre-existing, tracked in docs/BUGS-AND-FIXES.md)
-foreach(mode SOLVER OMP CHUNKED ON_POLICY)
+# nonuniform refuses a target below 2 tokens per KV head (stories15M: 72), so at 4x and 8x its run checks the refusal
+foreach(mode SOLVER OMP CHUNKED ON_POLICY NONUNIFORM)
     string(TOLOWER "${mode}" mode_name)
     string(REPLACE "_" "-" mode_name "${mode_name}")
     llama_test(test-kv-compact-quality NAME test-kv-compact-quality-${mode_name} LABEL "model" ARGS -m "${MODEL_DEST}")
@@ -478,6 +478,12 @@ set_tests_properties(test-kv-compact-exhaustion PROPERTIES FIXTURES_REQUIRED tes
 llama_build_and_test(test-kv-compact-parallel-slots.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
 target_include_directories(test-kv-compact-parallel-slots PRIVATE ${PROJECT_SOURCE_DIR})
 set_tests_properties(test-kv-compact-parallel-slots PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+# compaction on a cache shared by several sequences (the server's default -np auto): reclaim,
+# no prefix attended twice, other sequences untouched
+llama_build_and_test(test-kv-compact-shared-cache.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
+target_include_directories(test-kv-compact-shared-cache PRIVATE ${PROJECT_SOURCE_DIR})
+set_tests_properties(test-kv-compact-shared-cache PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-kv-compact-quality-gate.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
 target_include_directories(test-kv-compact-quality-gate PRIVATE ${PROJECT_SOURCE_DIR})
@@ -579,7 +585,7 @@ endif()
 foreach(t
         test-state-restore-compacted-prefix test-kv-compacted-prefix-pack test-kv-compact-quality
         test-kv-compact-quality-multi test-kv-compact-pipeline-integration test-kv-compact-exhaustion
-        test-kv-compact-parallel-slots test-kv-compact-quality-gate test-kv-compact-workload
+        test-kv-compact-parallel-slots test-kv-compact-shared-cache test-kv-compact-quality-gate test-kv-compact-workload
         test-kv-compact-longctx test-kv-compacted-prefix-perf test-kv-compact-beta-units)
     if (TARGET ${t} AND NOT MSVC)
         target_compile_options(${t} PRIVATE -Wno-deprecated-declarations)

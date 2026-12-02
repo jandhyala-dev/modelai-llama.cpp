@@ -811,9 +811,12 @@ bool llama_kv_cache::compacted_prefix_configure(
         llama_seq_id seq_id,
         uint32_t logical_token_count,
         const std::vector<llama_pos> & logical_positions,
-        llama_pos live_suffix_pos0) {
+        llama_pos live_suffix_pos0,
+        llama_pos range_pos0) {
     const bool is_imrope = (hparams.rope_type == LLAMA_ROPE_TYPE_IMROPE);
-    const bool ok = compacted_prefix.configure_seq(seq_id, logical_token_count, logical_positions, live_suffix_pos0, is_imrope);
+    // the pipelines read a negative p0 as 0 (compacted_prefix_seq_positions), and so does the range
+    range_pos0 = std::max<llama_pos>(range_pos0, 0);
+    const bool ok = compacted_prefix.configure_seq(seq_id, logical_token_count, logical_positions, live_suffix_pos0, is_imrope, range_pos0);
     if (ok) {
         ++compacted_prefix_version_counter;
     }
@@ -871,32 +874,6 @@ uint32_t llama_kv_cache::compacted_prefix_active_n_kv(llama_seq_id seq_id) const
     sinfo.strm[0] = strm;
 
     return get_n_kv(sinfo);
-}
-
-bool llama_kv_cache::compacted_prefix_stream_owned_by_seq(
-        uint32_t strm, llama_seq_id seq_id, std::vector<uint32_t> & live_cell_idxs) const {
-    live_cell_idxs.clear();
-
-    if (strm >= v_cells.size()) {
-        return false;
-    }
-
-    const auto & cells = v_cells[strm];
-    const uint32_t used_max_p1 = cells.used_max_p1();
-
-    for (uint32_t idx = 0; idx < used_max_p1; ++idx) {
-        if (cells.is_empty(idx)) {
-            continue;
-        }
-
-        if (cells.seq_count(idx) != 1 || cells.seq_get(idx) != seq_id) {
-            return false;
-        }
-
-        live_cell_idxs.push_back(idx);
-    }
-
-    return true;
 }
 
 void llama_kv_cache::compacted_prefix_pack_stream_tensors(
@@ -977,36 +954,36 @@ bool llama_kv_cache::compacted_prefix_reclaim_live_kv(llama_seq_id seq_id) {
         return false;
     }
 
-    std::vector<uint32_t> used_idxs;
-    if (!compacted_prefix_stream_owned_by_seq(strm, seq_id, used_idxs)) {
-        return false;
+    // drop the sequence from the cells its compacted prefix replaces; a cell that another sequence
+    // shares (seq_cp) stays for that sequence. Cells below range_pos0 stay live.
+    const uint32_t n_scan = cells.used_max_p1();
+    for (uint32_t idx = 0; idx < n_scan; ++idx) {
+        if (cells.is_empty(idx) || !cells.seq_has(idx, seq_id)) {
+            continue;
+        }
+        const llama_pos pos = cells.pos_get(idx);
+        if (pos >= state->range_pos0 && pos < state->live_suffix_pos0) {
+            cells.seq_rm(idx, seq_id);
+        }
     }
 
+    // move the remaining cells of the stream, of every sequence, to its front so that the active
+    // window shrinks; cell indices are not kept across decodes, so moving cells is safe here
     std::vector<uint32_t> keep_idxs;
-    keep_idxs.reserve(used_idxs.size());
-    for (const uint32_t idx : used_idxs) {
-        if (cells.pos_get(idx) >= state->live_suffix_pos0) {
+    keep_idxs.reserve(cells.get_used());
+    for (uint32_t idx = 0; idx < n_scan; ++idx) {
+        if (!cells.is_empty(idx)) {
             keep_idxs.push_back(idx);
         }
     }
 
-    const bool already_dense = [&]() {
-        if (keep_idxs.empty()) {
-            return cells.get_used() == 0;
+    bool already_dense = true;
+    for (uint32_t i = 0; i < keep_idxs.size(); ++i) {
+        if (keep_idxs[i] != i) {
+            already_dense = false;
+            break;
         }
-
-        if (keep_idxs.size() != cells.get_used()) {
-            return false;
-        }
-
-        for (uint32_t i = 0; i < keep_idxs.size(); ++i) {
-            if (keep_idxs[i] != i) {
-                return false;
-            }
-        }
-
-        return true;
-    }();
+    }
 
     if (!already_dense) {
         compacted_prefix_pack_stream_tensors(strm, keep_idxs);
@@ -1022,6 +999,72 @@ bool llama_kv_cache::compacted_prefix_reclaim_live_kv(llama_seq_id seq_id) {
 
     v_heads[strm] = keep_idxs.size();
     return true;
+}
+
+bool llama_kv_cache::compacted_prefix_needs_seq_split(const llama_batch_allocr & balloc) const {
+    for (llama_seq_id s = 0; s < (llama_seq_id) seq_to_stream.size(); ++s) {
+        if (compacted_prefix.execution_enabled(s) && balloc.seq_pos_min(s) >= 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void llama_kv_cache::compacted_prefix_hide_replaced_cells(
+        const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, llama_seq_id seq_id) const {
+    ggml_tensor * dst = attn_mask.raw;
+    if (dst == nullptr || dst->buffer == nullptr || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return;
+    }
+
+    const auto * state = compacted_prefix.get_seq(seq_id);
+    if (state == nullptr || !state->enabled || state->live_suffix_pos0 <= state->range_pos0) {
+        return;
+    }
+
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16);
+
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+
+    const int64_t n_kv = dst->ne[0];
+    GGML_ASSERT(ggml_nrows(dst) == (int64_t) ubatch->n_tokens);
+
+    // with kv_rows a column is the cell rows[column]; set_input_attn_mask allows rows with one stream only
+    const int32_t * rows = attn_mask.rows && attn_mask.rows->buffer ? (const int32_t *) attn_mask.rows->data : nullptr;
+
+    std::vector<int64_t> cols;
+    for (int64_t c = 0; c < n_kv; ++c) {
+        const int32_t j = rows ? rows[c] : (int32_t) c;
+        if (j < 0 || (uint32_t) j >= cells.size() || cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+            continue;
+        }
+        const llama_pos pos = cells.pos_get(j);
+        if (pos >= state->range_pos0 && pos < state->live_suffix_pos0) {
+            cols.push_back(c);
+        }
+    }
+
+    if (cols.empty()) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        if (ubatch->seq_id[i][0] != seq_id) {
+            continue;
+        }
+        if (dst->type == GGML_TYPE_F16) {
+            auto * row = (ggml_fp16_t *) dst->data + (size_t) i*n_kv;
+            for (const int64_t c : cols) {
+                row[c] = ggml_fp32_to_fp16(-INFINITY);
+            }
+        } else {
+            auto * row = (float *) dst->data + (size_t) i*n_kv;
+            for (const int64_t c : cols) {
+                row[c] = -INFINITY;
+            }
+        }
+    }
 }
 
 bool llama_kv_cache::compacted_prefix_fit_from_live_kv(
@@ -1393,7 +1436,7 @@ std::string llama_kv_cache::compaction_unsupported_reason() const {
     if (compacted_prefix_has_k_only_layers()) {
         return "k_only_cache";
     }
-    if (hparams.n_rel_attn_bkts > 0 || hparams.n_relative > 0) {
+    if (llama_compacted_prefix_has_relative_position_bias(hparams)) {
         return "relative_position_bias";
     }
     if (hparams.ple_ngram_size > 1) {
@@ -1522,7 +1565,7 @@ bool llama_kv_cache::compacted_prefix_runtime_supported() const {
 
     // relative-position attention bias (T5 buckets, inkling2): the bias is a function of the
     // query-key distance, and a compacted key gets none, so the positions of the prefix are lost
-    if (hparams.n_rel_attn_bkts > 0 || hparams.n_relative > 0) {
+    if (llama_compacted_prefix_has_relative_position_bias(hparams)) {
         static std::atomic<bool> warned_rel{false};
         if (!warned_rel.exchange(true)) {
             LLAMA_LOG_WARN("%s: compacted prefix not supported for relative-position attention bias\n", __func__);
@@ -1567,12 +1610,16 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
             llama_batch_allocr & balloc,
             uint32_t n_ubatch,
             bool embd_all) {
+    // fork (modelai): a compacted prefix runs only in a ubatch that holds a single sequence
+    const bool split_by_seq = compacted_prefix_needs_seq_split(balloc);
+
     do {
         balloc.split_reset();
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
+            auto ubatch = split_by_seq ? balloc.split_seq(n_ubatch) :
+                n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -4227,6 +4274,11 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+
+    // fork (modelai): the cells the compacted prefix replaces may still be in the cache
+    if (compacted_prefix_active()) {
+        kv->compacted_prefix_hide_replaced_cells(attn_mask, ubatch, compacted_exec.seq_id);
+    }
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

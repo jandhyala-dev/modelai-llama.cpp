@@ -390,7 +390,7 @@ int test_state_roundtrip() {
         },
     });
 
-    if (!check(store.configure_seq(2, 12, { 1, 4, 7 }, 8), "configure_seq for state roundtrip should succeed", rc)) return rc;
+    if (!check(store.configure_seq(2, 12, { 1, 4, 7 }, 8, false, /* range_pos0 = */ 1), "configure_seq for state roundtrip should succeed", rc)) return rc;
     if (!check(store.set_execution(2, true), "execution should enable before serialization", rc)) return rc;
 
     auto * seq2 = store.get_seq(2);
@@ -439,6 +439,7 @@ int test_state_roundtrip() {
 
     if (!check(seq9->logical_token_count == 12, "restored logical_token_count should match", rc)) return rc;
     if (!check(seq9->live_suffix_pos0 == 8, "restored live_suffix_pos0 should match", rc)) return rc;
+    if (!check(seq9->range_pos0 == 1, "restored range_pos0 should match", rc)) return rc;
     if (!check(seq9->logical_positions == std::vector<llama_pos>({ 1, 4, 7 }), "restored logical positions should match", rc)) return rc;
     if (!check(restored.execution_enabled(9), "restored execution flag should match", rc)) return rc;
     if (!check(seq9->layers.size() == 2, "restored layer count should match", rc)) return rc;
@@ -456,6 +457,76 @@ int test_state_roundtrip() {
         return fail("full-store restore should preserve the original seq id");
     }
     if (!check(restored.execution_enabled(2), "full-store restore should preserve execution flag", rc)) return rc;
+
+    // a version 2 state (no range_pos0, which followed live_suffix_pos0 from version 3 on) still
+    // restores, as a range that starts at 0
+    {
+        std::vector<uint8_t> v2 = writer.buf;
+        const uint32_t version = 2;
+        std::memcpy(v2.data(), &version, sizeof(version));
+        const size_t off_range = sizeof(uint32_t) /* version */ + sizeof(uint32_t) /* n_seq */ + sizeof(llama_seq_id)
+                               + sizeof(uint32_t) /* logical_token_count */ + sizeof(llama_pos) /* live_suffix_pos0 */;
+        v2.erase(v2.begin() + off_range, v2.begin() + off_range + sizeof(llama_pos));
+
+        restored.clear(true);
+        test_io_read_buffer v2_reader(v2);
+        if (!check(restored.state_read(v2_reader, 4), "a version 2 state should restore", rc)) return rc;
+        const auto * seq4 = restored.get_seq(4);
+        if (seq4 == nullptr) {
+            return fail("version 2 restore should create sequence 4");
+        }
+        if (!check(seq4->range_pos0 == 0 && seq4->live_suffix_pos0 == 8, "a version 2 state restores with range_pos0 = 0", rc)) return rc;
+        if (!check(seq4->logical_positions == std::vector<llama_pos>({ 1, 4, 7 }), "a version 2 state restores its positions", rc)) return rc;
+        if (!check(seq4->layers[0].k_data == seq2->layers[0].k_data, "a version 2 state restores its K payload", rc)) return rc;
+    }
+
+    return rc;
+}
+
+// the compacted tokens stand for [range_pos0, live_suffix_pos0): the sequence's bounds follow the
+// range, and removing a tail that holds the boundary moves the boundary to the start of the tail
+int test_range_and_bounds() {
+    int rc = 0;
+
+    llama_compacted_prefix_store store({
+        {
+            /* layer_id      = */ 0,
+            /* n_head_kv     = */ 1,
+            /* n_embd_head_k = */ 16,
+            /* n_embd_head_v = */ 16,
+            /* type_k        = */ GGML_TYPE_F16,
+            /* type_v        = */ GGML_TYPE_F16,
+        },
+    });
+
+    // a whole-prompt compaction that did not keep the last token
+    if (!check(store.configure_seq(0, 256, { 0, 1, 2 }, 256), "whole-prompt configure_seq should succeed", rc)) return rc;
+    if (!check(store.seq_pos_max(0) == 255, "pos_max should be the end of the compacted range, not the last kept token", rc)) return rc;
+    if (!check(store.seq_pos_min(0) == 0, "pos_min should be the start of the range", rc)) return rc;
+
+    // removing a tail inside the range: a decode continues at its start
+    store.seq_rm(0, 2, -1);
+    const auto * s0 = store.get_seq(0);
+    if (!check(s0 != nullptr && s0->live_suffix_pos0 == 2, "seq_rm should move the boundary to the start of the removed tail", rc)) return rc;
+    if (!check(store.seq_pos_max(0) == 1, "pos_max should follow the moved boundary", rc)) return rc;
+
+    // p0 > 0: the range starts after a prompt that stays live
+    if (!check(store.configure_seq(1, 100, { 40, 50 }, 80, false, 32), "configure_seq with range_pos0 = 32 should succeed", rc)) return rc;
+    if (!check(store.seq_pos_min(1) == 32, "pos_min should be range_pos0 when the first kept token is later", rc)) return rc;
+    if (!check(store.seq_pos_max(1) == 79, "pos_max should be live_suffix_pos0 - 1", rc)) return rc;
+
+    store.seq_add(1, 30, 200, 10);
+    const auto * s1 = store.get_seq(1);
+    if (!check(s1 != nullptr && s1->range_pos0 == 42 && s1->live_suffix_pos0 == 90, "seq_add should shift range_pos0 and the boundary", rc)) return rc;
+
+    store.seq_div(1, 0, 200, 2);
+    if (!check(s1->range_pos0 == 21 && s1->live_suffix_pos0 == 45, "seq_div should divide range_pos0 and the boundary", rc)) return rc;
+
+    store.seq_cp(1, 2, 25, -1);
+    const auto * s2 = store.get_seq(2);
+    if (!check(s2 != nullptr && s2->range_pos0 == 25 && s2->live_suffix_pos0 == 45, "seq_cp should start the copied range at the copy start", rc)) return rc;
+
+    if (!check(expect_throw([&]() { store.configure_seq(3, 8, { 1 }, 4, false, -1); }), "a negative range_pos0 should be rejected", rc)) return rc;
 
     return rc;
 }
@@ -691,6 +762,9 @@ int main() {
         return rc;
     }
     if (const int rc = test_sequence_edge_cases()) {
+        return rc;
+    }
+    if (const int rc = test_range_and_bounds()) {
         return rc;
     }
     if (const int rc = test_state_roundtrip()) {

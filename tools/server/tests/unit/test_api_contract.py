@@ -22,6 +22,7 @@ def create_server():
     server = ServerPreset.tinyllama2()
     server.server_slots = True
     server.server_metrics = True
+    server.endpoint_compact = True  # /compact is opt-in (--endpoint-compact)
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────

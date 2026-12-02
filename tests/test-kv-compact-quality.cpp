@@ -2,6 +2,7 @@
 #include "common.h"
 #include "llama.h"
 #include "src/llama-context.h"
+#include "src/llama-kv-compact-budget.h"
 #include "src/llama-kv-compact-pipeline.h"
 #include "src/llama-kv-compact-solver.h"
 #include "src/llama-kv-cache.h"
@@ -221,8 +222,39 @@ int main(int argc, char ** argv) {
         return fail("2x continuation-logit cosine should meet the 0.95 threshold");
     }
 
+    // nonuniform keeps at least LLAMA_KV_COMPACT_BUDGET_FLOOR_PER_HEAD tokens per KV head and refuses
+    // a smaller target (its warning names the largest ratio it accepts); where that applies, the
+    // refusal is what is checked
+    uint32_t nonuniform_floor = 0;
+    for (const auto & layout : kv->get_compacted_prefix()->get_layouts()) {
+        nonuniform_floor += layout.n_head_kv * LLAMA_KV_COMPACT_BUDGET_FLOOR_PER_HEAD;
+    }
+    // 1: refused as designed, skip the ratio; 0: run the ratio; -1: accepted a target below the floor;
+    // -2: the state could not be restored
+    auto nonuniform_refusal = [&](int target, const char * label) {
+        if (!use_nonuniform || (uint32_t) target >= nonuniform_floor) {
+            return 0;
+        }
+        if (llama_state_seq_set_data(ctx, seq_state.data(), seq_state.size(), 0) != seq_state.size()) {
+            return -2;
+        }
+        llama_kv_compact_pipeline_stats st = {};
+        if (kv->compacted_prefix_nonuniform_from_live_kv(0, target, live_suffix_pos0, &st)) {
+            return -1;
+        }
+        std::printf("\n  %s: nonuniform refuses %d tokens, below its floor of %u (%u per KV head), as designed\n",
+                    label, target, nonuniform_floor, LLAMA_KV_COMPACT_BUDGET_FLOOR_PER_HEAD);
+        return 1;
+    };
+
     // ---- 4x compression test ----
-    {
+    const int nonuniform_4x = nonuniform_refusal(live_suffix_pos0 / 4, "4x");
+    if (nonuniform_4x < 0) {
+        llama_batch_free(batch);
+        return fail(nonuniform_4x == -2 ? "failed to restore state for the 4x nonuniform check"
+                                        : "nonuniform should refuse a 4x target below its per-head floor");
+    }
+    if (nonuniform_4x == 0) {
         const int target_4x = live_suffix_pos0 / 4;  // 64 tokens
         std::printf("\n  Testing 4x compression (%d -> %d tokens)...\n",
                     live_suffix_pos0, target_4x);
@@ -271,7 +303,13 @@ int main(int argc, char ** argv) {
     }
 
     // ---- 8x compression test ----
-    {
+    const int nonuniform_8x = nonuniform_refusal(live_suffix_pos0 / 8, "8x");
+    if (nonuniform_8x < 0) {
+        llama_batch_free(batch);
+        return fail(nonuniform_8x == -2 ? "failed to restore state for the 8x nonuniform check"
+                                        : "nonuniform should refuse an 8x target below its per-head floor");
+    }
+    if (nonuniform_8x == 0) {
         const int target_8x = live_suffix_pos0 / 8;  // 32 tokens
         std::printf("\n  Testing 8x compression (%d -> %d tokens)...\n",
                     live_suffix_pos0, target_8x);

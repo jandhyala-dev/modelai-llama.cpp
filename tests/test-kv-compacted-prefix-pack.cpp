@@ -6,6 +6,7 @@
 #include "src/llama-kv-cache.h"
 #include "src/llama-kv-compact-utils.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -67,6 +68,9 @@ int main(int argc, char ** argv) {
         return fail("expected active n_kv before reclaim to exceed the 256 floor");
     }
 
+    // the pipelines read the KV cache from the host: the decode that wrote it must have finished
+    llama_synchronize(ctx);
+
     llama_kv_compact_pipeline_stats stats = {};
     if (!kv->compacted_prefix_fit_from_live_kv(0, 64, 256, &stats)) {
         llama_batch_free(batch);
@@ -98,10 +102,24 @@ int main(int argc, char ** argv) {
         return fail("expected active n_kv to fall to the padded 256 floor");
     }
 
-    llama_memory_t mem = llama_get_memory(ctx);
-    if (llama_memory_seq_pos_min(mem, 0) != 256 || llama_memory_seq_pos_max(mem, 0) != seed_tokens - 1) {
+    // the live cells are exactly the retained suffix [256, seed_tokens)
+    std::vector<llama_pos> live;
+    kv->compacted_prefix_seq_positions(0, 0, -1, live);
+    std::sort(live.begin(), live.end());
+    bool live_is_suffix = live.size() == size_t(seed_tokens - 256);
+    for (size_t i = 0; live_is_suffix && i < live.size(); ++i) {
+        live_is_suffix = live[i] == 256 + (llama_pos) i;
+    }
+    if (!live_is_suffix) {
         llama_batch_free(batch);
         return fail("live KV position range was not compacted to the retained suffix");
+    }
+
+    // the sequence still spans [0, seed_tokens): the compacted prefix stands for [0, 256)
+    llama_memory_t mem = llama_get_memory(ctx);
+    if (llama_memory_seq_pos_min(mem, 0) != 0 || llama_memory_seq_pos_max(mem, 0) != seed_tokens - 1) {
+        llama_batch_free(batch);
+        return fail("sequence position range should stay [0, seed_tokens) after reclamation");
     }
 
     if (!kv->compacted_prefix_reclaim_live_kv(0)) {

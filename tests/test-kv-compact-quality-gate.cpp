@@ -285,9 +285,9 @@ int main(int argc, char ** argv) {
     // GATE 3: State Serialization Round-Trip
     //
     // Compact -> save state -> restore state -> decode -> verify output matches
-    // the pre-save decode. Round-trip must be lossless (cosine >= 0.99).
+    // the pre-save decode. Round-trip must be lossless (cosine >= 0.99999).
     // =========================================================================
-    std::printf("\n=== GATE 3: State Serialization Round-Trip (cosine >= 0.99) ===\n");
+    std::printf("\n=== GATE 3: State Serialization Round-Trip (cosine >= 0.99999) ===\n");
     {
         const int target_2x = live_suffix_pos0 / 2;
 
@@ -309,18 +309,20 @@ int main(int argc, char ** argv) {
                 return fail("serialization: reclaim_live_kv failed");
             }
 
-            // Decode BEFORE save to get pre-save logits.
-            const std::vector<float> pre_save_logits =
-                decode_one_and_capture_logits(ctx, continuation, seed_tokens);
-            check(all_finite(pre_save_logits), "serialization: pre-save logits are finite");
-
-            // Save state with compacted prefix.
+            // Save the compacted state, decode one token from it, then clear, restore and decode
+            // the same token again: the restored state must give the same logits. (Decoding before
+            // the save would put the token's position in the saved state, and the second decode
+            // at that position would be rejected as non-consecutive.)
             std::vector<uint8_t> state_with_cp(llama_state_seq_get_size(ctx, 0));
             const size_t saved = llama_state_seq_get_data(
                     ctx, state_with_cp.data(), state_with_cp.size(), 0);
             check(saved == state_with_cp.size(), "serialization: save succeeds");
             check(saved > 0, "serialization: saved state is non-zero ("
                   + std::to_string(saved) + " bytes)");
+
+            const std::vector<float> pre_save_logits =
+                decode_one_and_capture_logits(ctx, continuation, seed_tokens);
+            check(all_finite(pre_save_logits), "serialization: logits from the saved state are finite");
 
             // Clear KV state completely.
             kv->seq_rm(0, -1, -1);
@@ -339,8 +341,8 @@ int main(int argc, char ** argv) {
             const float cos = llama_kv_compact_cosine_similarity(
                     pre_save_logits, post_restore_logits);
             std::printf("  serialization round-trip cosine=%.6f\n", cos);
-            check(cos >= 0.99f,
-                  "serialization: round-trip cosine >= 0.99 (actual="
+            check(cos >= 0.99999f,
+                  "serialization: round-trip cosine >= 0.99999 (actual="
                   + std::to_string(cos) + ")");
         }
     }

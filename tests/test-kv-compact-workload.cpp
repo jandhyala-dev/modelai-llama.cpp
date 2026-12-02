@@ -120,6 +120,7 @@ double decode_burst(llama_context * ctx, int n_tokens, int start_pos) {
         }
         llama_batch_free(batch);
     }
+    llama_synchronize(ctx);  // the decode is asynchronous: time it to completion
     const auto t1 = std::chrono::steady_clock::now();
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
@@ -261,6 +262,7 @@ int main(int argc, char ** argv) {
             llama_batch_free(batch);
             i = chunk_end;
         }
+        llama_synchronize(ctx);  // the decode is asynchronous: time it to completion
         const auto t1 = std::chrono::steady_clock::now();
         const double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         std::printf("prefill: %.1fms (%.1f tok/s)\n", prefill_ms, seed_tokens / (prefill_ms / 1000.0));
@@ -336,7 +338,8 @@ int main(int argc, char ** argv) {
             return fail("failed to restore state for compression test");
         }
 
-        // Run compaction.
+        // Run compaction; the pipelines read the KV cache from the host, so no decode may be in flight.
+        llama_synchronize(ctx);
         llama_kv_compact_pipeline_stats stats = {};
         const auto t_compact0 = std::chrono::steady_clock::now();
         if (!run_compaction(kv, pipeline, target, live_suffix_pos0, &stats)) {

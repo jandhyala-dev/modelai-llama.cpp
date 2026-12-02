@@ -12,6 +12,13 @@ struct llama_compacted_prefix_exec_candidate {
     bool zero_beta = false; // true when all beta values are zero (selection-only pipeline)
 };
 
+// relative-position attention bias (T5 buckets, inkling2): the bias depends on the query-key distance,
+// which a compacted key does not have, so the compaction gate refuses these models
+// ("relative_position_bias"). T5 requires n_rel_attn_bkts in its GGUF (src/models/t5.cpp).
+inline bool llama_compacted_prefix_has_relative_position_bias(const llama_hparams & hparams) {
+    return hparams.n_rel_attn_bkts > 0 || hparams.n_relative > 0;
+}
+
 bool llama_compacted_prefix_can_execute(
         llama_seq_id seq_id,
         const llama_compacted_prefix_store::sequence_state * state,

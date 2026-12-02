@@ -10,6 +10,7 @@ def create_server():
     server.server_slots = True
     server.server_metrics = True
     server.temperature = 0.0
+    server.endpoint_compact = True  # /compact is opt-in (--endpoint-compact)
 
 
 def test_compact_after_chat_completions():
@@ -41,10 +42,12 @@ def test_compact_continue_after_chat():
         "messages": [{"role": "user", "content": "Tell me a story about a cat."}],
         "max_tokens": 16,
     })
-    # Compact
-    server.make_request("POST", "/compact", data={
+    # Compact the whole slot (the server default keeps no live suffix)
+    res = server.make_request("POST", "/compact", data={
         "id_slot": 0, "method": "select", "ratio": 2.0,
     })
+    assert res.status_code == 200
+    assert res.body["compacted_tokens"] > 0
     # Continue chat
     res = server.make_request("POST", "/v1/chat/completions", data={
         "messages": [

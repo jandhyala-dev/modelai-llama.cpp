@@ -12,6 +12,7 @@ def create_server():
     server.server_slots = True
     server.server_metrics = True
     server.temperature = 0.0
+    server.endpoint_compact = True  # /compact is opt-in (--endpoint-compact); without it every /compact test sees a 404
 
 
 # ---------------------------------------------------------------------------
@@ -214,8 +215,9 @@ def test_compact_negative_slot_returns_400():
 # 6. /v1/chat/completions and /completion — id_slot in response
 # ---------------------------------------------------------------------------
 
-def test_chat_completion_contains_id_slot():
-    """/v1/chat/completions response includes id_slot as integer."""
+def test_chat_completion_omits_id_slot():
+    """/v1/chat/completions keeps id_slot internal (m-18): it appears only in verbose output,
+    as in snapshots/chat_completion.json; /completion and /compact report it."""
     global server
     server.start()
     res = server.make_request("POST", "/v1/chat/completions", data={
@@ -223,9 +225,7 @@ def test_chat_completion_contains_id_slot():
         "max_tokens": 4,
     })
     assert res.status_code == 200
-    assert "id_slot" in res.body, "missing id_slot in chat completion response"
-    assert isinstance(res.body["id_slot"], int), \
-        f"id_slot should be int, got {type(res.body['id_slot'])}"
+    assert "id_slot" not in res.body, "id_slot is internal to the OpenAI-compatible response"
 
 
 def test_completion_contains_id_slot():

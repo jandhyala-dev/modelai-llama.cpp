@@ -157,9 +157,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
 }
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+    // fork (modelai): a compacted prefix runs only in a ubatch that holds a single sequence
+    const bool split_by_seq = kv_base->compacted_prefix_needs_seq_split(balloc);
+
     // first try simple split
     do {
-        if (!unified) {
+        if (!unified || split_by_seq) {
             // requires equal splits, so we skip the simple split
             break;
         }
@@ -204,7 +207,7 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
+            auto ubatch = (embd_all || split_by_seq) ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
 
             if (ubatch.n_tokens == 0) {
                 break;

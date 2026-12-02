@@ -59,6 +59,10 @@ public:
         // new original logical-prefix length.
         uint32_t logical_token_count = 0;
         llama_pos live_suffix_pos0 = -1;
+        // First position of the range the compacted tokens replace: the sequence's cells in
+        // [range_pos0, live_suffix_pos0) are represented by them and are neither attended nor
+        // kept by a reclaim; cells below range_pos0 stay live (compaction with p0 > 0).
+        llama_pos range_pos0 = 0;
         std::vector<llama_pos> logical_positions;
         std::vector<layer_storage> layers;
 
@@ -88,7 +92,8 @@ public:
             uint32_t logical_token_count,
             const std::vector<llama_pos> & logical_positions,
             llama_pos live_suffix_pos0 = -1,
-            bool is_imrope = false);
+            bool is_imrope = false,
+            llama_pos range_pos0 = 0);
 
     void clear(bool data);
     void clear_seq(llama_seq_id seq_id, bool data = true);

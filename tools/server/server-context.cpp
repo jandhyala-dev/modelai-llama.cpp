@@ -3878,6 +3878,12 @@ private:
                     const uint32_t compactable = prompt_tokens - live_suffix;
                     const llama_pos live_suffix_pos0 = (llama_pos) compactable;
 
+                    if (cp.p0 < 0) {
+                        clear_pending();
+                        send_error(task, "p0 must be >= 0", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
                     // Capture active_n_kv before compaction (needed by both noop and normal paths).
                     const uint32_t n_kv_before = get_server_active_n_kv(ctx_tgt, seq_id, prompt_tokens);
 
