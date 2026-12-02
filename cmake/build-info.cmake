@@ -3,6 +3,8 @@ set(BUILD_COMMIT "unknown")
 set(BUILD_COMPILER "unknown")
 set(BUILD_TARGET "unknown")
 set(MODELAI_UPSTREAM_BASE_COMMIT "unknown")
+# upstream's build number (commit count) of that base: upstream names its releases b<N>
+set(MODELAI_UPSTREAM_BUILD_NUMBER "")
 
 # Look for git
 find_package(Git)
@@ -29,26 +31,54 @@ if(Git_FOUND)
         set(BUILD_COMMIT ${HEAD})
     endif()
 
+    set(UPSTREAM_BASE "")
     if(DEFINED ENV{MODELAI_UPSTREAM_BASE_COMMIT} AND NOT "$ENV{MODELAI_UPSTREAM_BASE_COMMIT}" STREQUAL "")
         set(MODELAI_UPSTREAM_BASE_COMMIT "$ENV{MODELAI_UPSTREAM_BASE_COMMIT}")
+        set(UPSTREAM_BASE "$ENV{MODELAI_UPSTREAM_BASE_COMMIT}")
     else()
         foreach(UPSTREAM_REF
                 origin/upstream-master
                 refs/remotes/origin/upstream-master
                 upstream-master
                 refs/heads/upstream-master)
+            # the last upstream commit merged into HEAD: the ref's tip is ahead of it while a sync is in progress
             execute_process(
-                COMMAND ${GIT_EXECUTABLE} rev-parse --short ${UPSTREAM_REF}
+                COMMAND ${GIT_EXECUTABLE} merge-base HEAD ${UPSTREAM_REF}
                 WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-                OUTPUT_VARIABLE UPSTREAM_HEAD
+                OUTPUT_VARIABLE UPSTREAM_BASE
                 OUTPUT_STRIP_TRAILING_WHITESPACE
                 RESULT_VARIABLE RES
+                ERROR_QUIET
             )
             if (RES EQUAL 0)
-                set(MODELAI_UPSTREAM_BASE_COMMIT ${UPSTREAM_HEAD})
-                break()
+                execute_process(
+                    COMMAND ${GIT_EXECUTABLE} rev-parse --short ${UPSTREAM_BASE}
+                    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                    OUTPUT_VARIABLE UPSTREAM_HEAD
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    RESULT_VARIABLE RES
+                )
+                if (RES EQUAL 0)
+                    set(MODELAI_UPSTREAM_BASE_COMMIT ${UPSTREAM_HEAD})
+                    break()
+                endif()
             endif()
+            set(UPSTREAM_BASE "")
         endforeach()
+    endif()
+
+    if(NOT "${UPSTREAM_BASE}" STREQUAL "")
+        execute_process(
+            COMMAND ${GIT_EXECUTABLE} rev-list --count ${UPSTREAM_BASE}
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            OUTPUT_VARIABLE UPSTREAM_COUNT
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            RESULT_VARIABLE RES
+            ERROR_QUIET
+        )
+        if (RES EQUAL 0)
+            set(MODELAI_UPSTREAM_BUILD_NUMBER ${UPSTREAM_COUNT})
+        endif()
     endif()
 
     execute_process(

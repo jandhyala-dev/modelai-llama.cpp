@@ -148,6 +148,12 @@ option(LLAMA_LLGUIDANCE "llama-common: include LLGuidance library for structured
 
 # KV cache compaction (arXiv:2602.16284 Attention Matching)
 option(LLAMA_KV_COMPACTION "Enable KV cache compaction (Attention Matching)" ON)
+if (NOT LLAMA_KV_COMPACTION)
+    # fork (modelai): the compacted prefix runs through the KV cache, graph, context and server
+    # (about 400 references in upstream files), so a build without it is not maintained
+    message(FATAL_ERROR "LLAMA_KV_COMPACTION=OFF is not supported: compaction is part of this fork's KV cache, "
+                        "graph and server. Build ggml-org/llama.cpp for llama.cpp without compaction.")
+endif()
 
 
 # Required for relocatable CMake package

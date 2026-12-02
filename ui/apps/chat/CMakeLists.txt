@@ -24,6 +24,11 @@ if(DEFINED ENV{HF_WEBUI_VERSION})
     message(DEPRECATION "HF_WEBUI_VERSION env var is deprecated, use HF_UI_VERSION instead")
 elseif(DEFINED ENV{HF_UI_VERSION})
     set(HF_UI_VERSION "$ENV{HF_UI_VERSION}")
+elseif(NOT "${MODELAI_UPSTREAM_BUILD_NUMBER}" STREQUAL "")
+    # fork (modelai): the fork's commit count is no upstream release, so take the UI release of the
+    # upstream base (cmake/build-info.cmake); without one the download falls back to 'latest'
+    set(HF_UI_VERSION "b${MODELAI_UPSTREAM_BUILD_NUMBER}")
+    message(STATUS "UI: prebuilt UI version of the upstream base: ${HF_UI_VERSION}")
 elseif(DEFINED LLAMA_BUILD_NUMBER)
     set(HF_UI_VERSION "b${LLAMA_BUILD_NUMBER}")
     # a shallow clone has no history, so the build number from git is wrong:
