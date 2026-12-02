@@ -44,8 +44,9 @@ static inline llama_kv_compact_active_prefix_counts llama_kv_compact_get_active_
 
     llama_kv_compact_active_prefix_counts out;
     out.compacted_tokens = state->compacted_token_count();
+    // the compacted tokens stand for [range_pos0, live_suffix_pos0)
     out.logical_tokens   = state->live_suffix_pos0 >= 0
-        ? (uint32_t) state->live_suffix_pos0
+        ? (uint32_t) std::max<llama_pos>(0, state->live_suffix_pos0 - state->range_pos0)
         : state->logical_token_count;
     return out;
 }

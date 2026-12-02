@@ -484,6 +484,14 @@ set_tests_properties(test-kv-compact-parallel-slots PROPERTIES FIXTURES_REQUIRED
 llama_build_and_test(test-kv-compact-shared-cache.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
 target_include_directories(test-kv-compact-shared-cache PRIVATE ${PROJECT_SOURCE_DIR})
 set_tests_properties(test-kv-compact-shared-cache PROPERTIES FIXTURES_REQUIRED test-download-model)
+# the same on generated models: plain KV cache, iSWA, hybrid, hybrid iSWA
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    foreach(arch llama-dense gemma3-dense qwen35-dense lfm3-dense)
+        llama_test(test-kv-compact-shared-cache NAME test-kv-compact-shared-cache-${arch} LABEL main
+            ARGS -m "${MODEL_DIR}/${arch}.gguf")
+        set_tests_properties(test-kv-compact-shared-cache-${arch} PROPERTIES FIXTURES_REQUIRED generate-models)
+    endforeach()
+endif()
 
 llama_build_and_test(test-kv-compact-quality-gate.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
 target_include_directories(test-kv-compact-quality-gate PRIVATE ${PROJECT_SOURCE_DIR})

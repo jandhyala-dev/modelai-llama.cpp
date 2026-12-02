@@ -3823,6 +3823,10 @@ private:
                         break;
                     }
 
+                    // the pipelines read the KV cache from the host, and the decode of another slot (a
+                    // prefill without outputs is not synchronized) can still be writing it
+                    llama_synchronize(ctx_tgt);
+
                     // Validate method
                     const std::string & method = cp.method;
 
@@ -3875,14 +3879,23 @@ private:
                     const uint32_t live_suffix = (cp.live_suffix_tokens > 0)
                         ? std::min((uint32_t) cp.live_suffix_tokens, prompt_tokens)
                         : 0u;
-                    const uint32_t compactable = prompt_tokens - live_suffix;
-                    const llama_pos live_suffix_pos0 = (llama_pos) compactable;
+                    const llama_pos live_suffix_pos0 = (llama_pos) (prompt_tokens - live_suffix);
 
                     if (cp.p0 < 0) {
                         clear_pending();
                         send_error(task, "p0 must be >= 0", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
+                    if (cp.p0 >= live_suffix_pos0) {
+                        clear_pending();
+                        send_error(task, "Nothing to compact: p0 must be below the live suffix (position "
+                                + std::to_string(live_suffix_pos0) + ")", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    // the compacted range is [p0, live_suffix_pos0): its size sets the target and the
+                    // reported counts
+                    const uint32_t compactable = (uint32_t) (live_suffix_pos0 - cp.p0);
 
                     // Capture active_n_kv before compaction (needed by both noop and normal paths).
                     const uint32_t n_kv_before = get_server_active_n_kv(ctx_tgt, seq_id, prompt_tokens);

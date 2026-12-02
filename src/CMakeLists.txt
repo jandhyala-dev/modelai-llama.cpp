@@ -119,8 +119,6 @@ if (LLAMA_KV_COMPACTION)
         set_source_files_properties(llama-kv-compact-solver-metal.mm
             PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     endif()
-else()
-    target_sources(llama PRIVATE llama-kv-compact-stubs.cpp)
 endif()
 
 if (BUILD_SHARED_LIBS)

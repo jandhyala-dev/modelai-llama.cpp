@@ -957,26 +957,42 @@ bool llama_kv_cache::compacted_prefix_reclaim_live_kv(llama_seq_id seq_id) {
     // drop the sequence from the cells its compacted prefix replaces; a cell that another sequence
     // shares (seq_cp) stays for that sequence. Cells below range_pos0 stay live.
     const uint32_t n_scan = cells.used_max_p1();
+    uint32_t first_freed = cells.size();
     for (uint32_t idx = 0; idx < n_scan; ++idx) {
         if (cells.is_empty(idx) || !cells.seq_has(idx, seq_id)) {
             continue;
         }
         const llama_pos pos = cells.pos_get(idx);
         if (pos >= state->range_pos0 && pos < state->live_suffix_pos0) {
-            cells.seq_rm(idx, seq_id);
+            if (cells.seq_rm(idx, seq_id) && first_freed == cells.size()) {
+                first_freed = idx;
+            }
         }
     }
 
-    // move the remaining cells of the stream, of every sequence, to its front so that the active
-    // window shrinks; cell indices are not kept across decodes, so moving cells is safe here
     std::vector<uint32_t> keep_idxs;
     keep_idxs.reserve(cells.get_used());
+    bool shared = false;
     for (uint32_t idx = 0; idx < n_scan; ++idx) {
-        if (!cells.is_empty(idx)) {
-            keep_idxs.push_back(idx);
+        if (cells.is_empty(idx)) {
+            continue;
         }
+        keep_idxs.push_back(idx);
+        shared = shared || cells.seq_count(idx) != 1 || !cells.seq_has(idx, seq_id);
     }
 
+    // another sequence holds cells in this stream (a unified cache): free the cells in place. Moving
+    // that sequence's cells would race with a decode of it still in flight and copy every cell of the
+    // stream; the freed cells are reused by the next allocations instead.
+    if (shared) {
+        if (first_freed < v_heads[strm]) {
+            v_heads[strm] = first_freed;
+        }
+        return true;
+    }
+
+    // the stream holds only this sequence: move its remaining cells to the front so that the active
+    // window shrinks
     bool already_dense = true;
     for (uint32_t i = 0; i < keep_idxs.size(); ++i) {
         if (keep_idxs[i] != i) {
@@ -1002,12 +1018,15 @@ bool llama_kv_cache::compacted_prefix_reclaim_live_kv(llama_seq_id seq_id) {
 }
 
 bool llama_kv_cache::compacted_prefix_needs_seq_split(const llama_batch_allocr & balloc) const {
+    uint32_t n_compacted = 0;
     for (llama_seq_id s = 0; s < (llama_seq_id) seq_to_stream.size(); ++s) {
         if (compacted_prefix.execution_enabled(s) && balloc.seq_pos_min(s) >= 0) {
-            return true;
+            ++n_compacted;
         }
     }
-    return false;
+    // one attention stream (a unified cache) runs one sequence's compacted prefix in a ubatch shared
+    // with other sequences; two compacted sequences, or several streams, need a ubatch per sequence
+    return n_stream == 1 ? n_compacted >= 2 : n_compacted >= 1;
 }
 
 void llama_kv_cache::compacted_prefix_hide_replaced_cells(
@@ -1596,14 +1615,36 @@ bool llama_kv_cache::resolve_compacted_prefix_exec(
         return false;
     }
 
-    if (ubatch.n_seqs_unq != 1 || ubatch.seq_id_unq == nullptr) {
+    if (ubatch.n_seqs_unq == 0 || ubatch.seq_id_unq == nullptr) {
         return false;
     }
 
-    const llama_seq_id seq_id = ubatch.seq_id_unq[0];
+    // one attention stream (a unified cache) runs the compacted prefix of one sequence in a ubatch that
+    // also holds other sequences; with several streams the ubatch must hold that sequence alone.
+    // init_batch splits a batch so that no ubatch holds two sequences that run a compacted prefix.
+    const bool allow_other_seqs = n_stream == 1;
+    if (ubatch.n_seqs_unq != 1 && !allow_other_seqs) {
+        return false;
+    }
+
+    llama_seq_id seq_id = -1;
+    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+        const llama_seq_id sid = ubatch.seq_id_unq[s];
+        if (!compacted_prefix.execution_enabled(sid)) {
+            continue;
+        }
+        if (seq_id >= 0) {
+            return false;
+        }
+        seq_id = sid;
+    }
+    if (seq_id < 0) {
+        return false;
+    }
+
     const auto * state = compacted_prefix.get_seq(seq_id);
 
-    return llama_compacted_prefix_can_execute(seq_id, state, ubatch, &out);
+    return llama_compacted_prefix_can_execute(seq_id, state, ubatch, &out, allow_other_seqs);
 }
 
 llama_memory_context_ptr llama_kv_cache::init_batch(
@@ -2877,7 +2918,7 @@ void llama_kv_cache::set_input_compacted_prefix_mask(
         throw std::runtime_error("compacted-prefix mask requested without an active execution state");
     }
 
-    llama_compacted_prefix_set_input_mask(dst, *state, *ubatch, hparams, causal_attn);
+    llama_compacted_prefix_set_input_mask(dst, *state, *ubatch, hparams, causal_attn, seq_id);
 }
 
 // m-19b: Shared helper — ensure cp_cache structure is initialized for the

@@ -39,7 +39,8 @@ bool llama_compacted_prefix_can_execute(
         llama_seq_id seq_id,
         const llama_compacted_prefix_store::sequence_state * state,
         const llama_ubatch & ubatch,
-        llama_compacted_prefix_exec_candidate * out) {
+        llama_compacted_prefix_exec_candidate * out,
+        bool allow_other_seqs) {
     if (out) {
         *out = {};
     }
@@ -52,7 +53,7 @@ bool llama_compacted_prefix_can_execute(
         return false;
     }
 
-    if (ubatch.n_tokens == 0 || ubatch.n_seqs_unq != 1) {
+    if (ubatch.n_tokens == 0 || ubatch.n_seqs_unq == 0 || (ubatch.n_seqs_unq != 1 && !allow_other_seqs)) {
         return false;
     }
 
@@ -63,17 +64,49 @@ bool llama_compacted_prefix_can_execute(
         return false;
     }
 
-    if (ubatch.seq_id_unq == nullptr || ubatch.seq_id_unq[0] != seq_id) {
+    if (ubatch.seq_id_unq == nullptr || ubatch.pos == nullptr) {
         return false;
     }
 
-    if (ubatch.pos == nullptr) {
-        return false;
-    }
+    if (ubatch.n_seqs_unq == 1) {
+        // every token belongs to seq_id
+        if (ubatch.seq_id_unq[0] != seq_id) {
+            return false;
+        }
+        if (state->live_suffix_pos0 >= 0) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                if (ubatch.pos[i] < state->live_suffix_pos0) {
+                    return false;
+                }
+            }
+        }
+    } else {
+        if (ubatch.n_seq_id == nullptr || ubatch.seq_id == nullptr) {
+            return false;
+        }
 
-    if (state->live_suffix_pos0 >= 0) {
+        bool has_seq = false;
+        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+            has_seq = has_seq || ubatch.seq_id_unq[s] == seq_id;
+        }
+        if (!has_seq) {
+            return false;
+        }
+
+        // the tokens of seq_id: each in no other sequence (a mask row cannot both see and hide the
+        // prefix), and at or after the live suffix
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-            if (ubatch.pos[i] < state->live_suffix_pos0) {
+            bool in_seq = false;
+            for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
+                in_seq = in_seq || ubatch.seq_id[i][k] == seq_id;
+            }
+            if (!in_seq) {
+                continue;
+            }
+            if (ubatch.n_seq_id[i] != 1) {
+                return false;
+            }
+            if (state->live_suffix_pos0 >= 0 && ubatch.pos[i] < state->live_suffix_pos0) {
                 return false;
             }
         }
@@ -93,7 +126,8 @@ void llama_compacted_prefix_set_input_mask(
         const llama_compacted_prefix_store::sequence_state & state,
         const llama_ubatch & ubatch,
         const llama_hparams & hparams,
-        bool causal_attn) {
+        bool causal_attn,
+        llama_seq_id seq_id) {
     const int64_t t0 = ggml_time_us();
     const bool is_f16 = (dst->type == GGML_TYPE_F16);
     if (!is_f16) {
@@ -117,11 +151,14 @@ void llama_compacted_prefix_set_input_mask(
             const int64_t i = s*n_tps + ii;
             const llama_pos p1 = ubatch.pos[i];
 
+            // a row of another sequence in the ubatch (a unified cache) does not see this prefix
+            const bool other_seq = seq_id >= 0 && ubatch.seq_id != nullptr && ubatch.seq_id[i][0] != seq_id;
+
             for (int64_t j = 0; j < n_prefix; ++j) {
                 const llama_pos p0 = state.logical_positions[j];
                 float value = 0.0f;
 
-                if (causal_attn && p0 > p1) {
+                if (other_seq || (causal_attn && p0 > p1)) {
                     value = -INFINITY;
                 } else if (hparams.use_alibi) {
                     value = -std::abs(float(p0 - p1));

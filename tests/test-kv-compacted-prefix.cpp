@@ -459,7 +459,7 @@ int test_state_roundtrip() {
     if (!check(restored.execution_enabled(2), "full-store restore should preserve execution flag", rc)) return rc;
 
     // a version 2 state (no range_pos0, which followed live_suffix_pos0 from version 3 on) still
-    // restores, as a range that starts at 0
+    // restores; its range starts at the first kept position, so live cells below a p0 > 0 stay visible
     {
         std::vector<uint8_t> v2 = writer.buf;
         const uint32_t version = 2;
@@ -475,7 +475,7 @@ int test_state_roundtrip() {
         if (seq4 == nullptr) {
             return fail("version 2 restore should create sequence 4");
         }
-        if (!check(seq4->range_pos0 == 0 && seq4->live_suffix_pos0 == 8, "a version 2 state restores with range_pos0 = 0", rc)) return rc;
+        if (!check(seq4->range_pos0 == 1 && seq4->live_suffix_pos0 == 8, "a version 2 state takes range_pos0 from its first kept position", rc)) return rc;
         if (!check(seq4->logical_positions == std::vector<llama_pos>({ 1, 4, 7 }), "a version 2 state restores its positions", rc)) return rc;
         if (!check(seq4->layers[0].k_data == seq2->layers[0].k_data, "a version 2 state restores its K payload", rc)) return rc;
     }
@@ -527,6 +527,40 @@ int test_range_and_bounds() {
     if (!check(s2 != nullptr && s2->range_pos0 == 25 && s2->live_suffix_pos0 == 45, "seq_cp should start the copied range at the copy start", rc)) return rc;
 
     if (!check(expect_throw([&]() { store.configure_seq(3, 8, { 1 }, 4, false, -1); }), "a negative range_pos0 should be rejected", rc)) return rc;
+
+    // a shift that takes only range_pos0 below 0 clamps it (it is a threshold, not a token)
+    if (!check(store.configure_seq(4, 64, { 20, 25 }, 50, false, 16), "configure_seq for the clamp check should succeed", rc)) return rc;
+    bool threw = false;
+    try {
+        store.seq_add(4, 10, 20, -17);
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    const auto * s4 = store.get_seq(4);
+    if (!check(!threw && s4 != nullptr && s4->range_pos0 == 0, "seq_add should clamp range_pos0 at 0 instead of throwing", rc)) return rc;
+    if (!check(s4->logical_positions == std::vector<llama_pos>({ 20, 25 }), "seq_add should leave positions outside the range alone", rc)) return rc;
+
+    // context shift: remove [0, 32) and shift [32, 192) by -32; the replaced range [16, 128) loses
+    // [16, 32) and moves to [0, 96) together with the kept positions
+    std::vector<llama_pos> kept;
+    for (llama_pos p = 16; p < 48; ++p) {
+        kept.push_back(p);
+    }
+    if (!check(store.configure_seq(5, 192, kept, 128, false, 16), "configure_seq for the context-shift check should succeed", rc)) return rc;
+    store.seq_rm(5, 0, 32);
+    const auto * s5 = store.get_seq(5);
+    if (!check(s5 != nullptr && s5->range_pos0 == 32 && s5->live_suffix_pos0 == 128, "seq_rm should move range_pos0 past a removed range that holds it", rc)) return rc;
+    store.seq_add(5, 32, 192, -32);
+    if (!check(s5->range_pos0 == 0 && s5->live_suffix_pos0 == 96 && s5->logical_positions.front() == 0 && s5->logical_positions.back() == 15,
+               "a context shift should move the range, the boundary and the kept positions together", rc)) return rc;
+
+    // a removed range that holds both bounds leaves an empty replaced range at its start
+    if (!check(store.configure_seq(6, 64, { 10, 12 }, 20, false, 10), "configure_seq for the empty-range check should succeed", rc)) return rc;
+    store.seq_rm(6, 11, 30);
+    const auto * s6 = store.get_seq(6);
+    if (!check(s6 != nullptr && s6->live_suffix_pos0 == 11 && s6->range_pos0 == 10, "a removed tail inside the range moves the boundary only", rc)) return rc;
+    store.seq_rm(6, 5, 30);
+    if (!check(!store.is_enabled(6), "removing every kept position should clear the sequence", rc)) return rc;
 
     return rc;
 }

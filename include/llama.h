@@ -886,9 +886,8 @@ extern "C" {
     //
     // KV cache compaction (arXiv:2602.16284)
     //
-    // When LLAMA_KV_COMPACTION is defined (default ON), the full compaction
-    // pipeline is compiled.  When OFF, stub implementations in
-    // llama-kv-compact-stubs.cpp return -1 / log a warning.
+    // LLAMA_KV_COMPACTION is always defined in this fork: configuring with
+    // LLAMA_KV_COMPACTION=OFF stops with an error (docs/kv-compaction-integration.md).
     //
 
     // Compact the KV cache for a sequence using Attention Matching.

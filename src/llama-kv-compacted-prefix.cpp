@@ -11,7 +11,7 @@
 #include <stdexcept>
 
 namespace {
-// 3: range_pos0 after live_suffix_pos0 (version 2 states read with range_pos0 = 0)
+// 3: range_pos0 after live_suffix_pos0 (a version 2 state takes it from its first kept position)
 constexpr uint32_t LLAMA_COMPACTED_PREFIX_STATE_VERSION = 3;
 
 bool is_supported_compacted_type(ggml_type type, uint32_t head_dim_k, uint32_t head_dim_v) {
@@ -453,6 +453,11 @@ bool llama_compacted_prefix_store::seq_rm(llama_seq_id seq_id, llama_pos p0, lla
         if (state.live_suffix_pos0 >= 0 && pos_in(state.live_suffix_pos0, p0, p1)) {
             state.live_suffix_pos0 = p0;
         }
+        // a removed range that holds range_pos0 leaves the replaced range starting after it (and
+        // empty when it also held the boundary); a context shift then moves both bounds together
+        if (pos_in(state.range_pos0, p0, p1)) {
+            state.range_pos0 = state.live_suffix_pos0 >= 0 ? std::min(p1, state.live_suffix_pos0) : p1;
+        }
 
         if (next_positions.empty()) {
             clear_seq(seq_id, false);
@@ -557,10 +562,8 @@ void llama_compacted_prefix_store::seq_add(llama_seq_id seq_id, llama_pos p0, ll
         }
     }
     if (pos_in(state.range_pos0, p0, p1)) {
-        state.range_pos0 += shift;
-        if (state.range_pos0 < 0) {
-            throw std::runtime_error("compacted-prefix range_pos0 became negative after seq_add");
-        }
+        // a threshold, not a token: a shift below 0 (cells shifted below 0 are dropped) clamps it
+        state.range_pos0 = std::max<llama_pos>(0, state.range_pos0 + shift);
     }
 
     validate_positions(state);
@@ -754,7 +757,7 @@ bool llama_compacted_prefix_store::state_read(llama_io_read_i & io, llama_seq_id
         io_read_pod(io, stored_seq_id);
         io_read_pod(io, logical_token_count);
         io_read_pod(io, live_suffix_pos0);
-        llama_pos range_pos0 = 0;
+        llama_pos range_pos0 = -1;
         if (version >= 3) {
             io_read_pod(io, range_pos0);
         }
@@ -783,6 +786,12 @@ bool llama_compacted_prefix_store::state_read(llama_io_read_i & io, llama_seq_id
             throw std::runtime_error("duplicate compacted-prefix sequence restore entry");
         }
 
+        if (range_pos0 < 0) {
+            // version 2 did not store where the replaced range starts: the first kept position bounds
+            // it from below (exact for select, which keeps the earliest positions), so cells below a
+            // p0 > 0 that a version 2 state left live stay attended
+            range_pos0 = logical_positions.empty() ? 0 : *std::min_element(logical_positions.begin(), logical_positions.end());
+        }
         if (!configure_seq(dst_seq_id, logical_token_count, logical_positions, live_suffix_pos0, imrope_flag != 0, range_pos0)) {
             throw std::runtime_error("failed to configure compacted-prefix sequence during restore");
         }

@@ -537,3 +537,53 @@ def test_compact_negative_p0_returns_400():
     # the server keeps serving
     res = server.make_request("GET", "/health")
     assert res.status_code == 200
+
+
+def test_compact_p0_counts_only_the_compacted_range():
+    """With p0 > 0 the compacted range is [p0, live suffix): its size sets the target and the reported
+    counts, also on a repeated (no-op) call."""
+    global server
+    server.start()
+    prompt = "Once upon a time there was a little cat named Whiskers who lived in a cozy house by the river"
+    # the same prompt at temperature 0 leaves the same tokens in both slots
+    for slot in (0, 1):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "id_slot": slot,
+            "cache_prompt": True,
+            "n_predict": 4,
+        })
+        assert res.status_code == 200
+
+    res = server.make_request("POST", "/compact", data={"id_slot": 0, "method": "select", "ratio": 2.0})
+    assert res.status_code == 200
+    n_all = res.body["original_tokens"]
+
+    p0 = 8
+    assert n_all > p0 + 4
+    res = server.make_request("POST", "/compact", data={"id_slot": 1, "method": "select", "ratio": 2.0, "p0": p0})
+    assert res.status_code == 200
+    n_range = n_all - p0
+    assert res.body["original_tokens"] == n_range
+    assert res.body["compacted_tokens"] == (n_range + 1) // 2
+    assert abs(res.body["compression_ratio"] - n_range / res.body["compacted_tokens"]) < 1e-6
+
+    res = server.make_request("POST", "/compact", data={"id_slot": 1, "method": "select", "ratio": 2.0, "p0": p0})
+    assert res.status_code == 200
+    assert res.body["original_tokens"] == n_range
+
+
+def test_compact_p0_at_or_after_the_live_suffix_returns_400():
+    """POST /compact with p0 at or past the live suffix has nothing to compact."""
+    global server
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "Once upon a time there was a little cat",
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 4,
+    })
+    assert res.status_code == 200
+    res = server.make_request("POST", "/compact", data={"id_slot": 0, "method": "select", "ratio": 2.0, "p0": 100000})
+    assert res.status_code == 400
+    assert "p0" in res.body["error"]["message"]

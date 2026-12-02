@@ -9,7 +9,14 @@
 //      the original cells it replaces (no prefix counted twice);
 //   4. seq 1 decodes as it did before seq 0 was compacted;
 //   5. in a batch that holds a token of each sequence (the server batches its slots), seq 0 still
-//      attends to its compacted prefix.
+//      attends to its compacted prefix (one compacted sequence shares a ubatch with others on a
+//      unified cache; two compacted sequences, or a multi-stream cache, split by sequence);
+//   6. a reclaim while another sequence's decode is still in flight leaves that sequence intact;
+//   7. a context shift keeps the replaced cells of an unreclaimed prefix hidden.
+// Every measurement uses fresh contexts, so no check removes decoded tokens except the oracle and
+// the context shift, which run only where the memory supports them: on generated iSWA and hybrid
+// models the oracle is skipped (sliding-window layers keep their own cells, a recurrent state cannot
+// drop tokens), and the context shift needs llama_memory_can_shift.
 //
 // Usage: ./test-kv-compact-shared-cache -m stories15M-q4_0.gguf
 
@@ -147,10 +154,10 @@ struct ctx_ptr {
 
 int main(int argc, char ** argv) {
     common_params params;
-    params.sampling.seed  = 1234;
-    params.n_ctx          = 1024;
-    params.n_parallel     = 2;
-    params.kv_unified     = true;
+    params.sampling.seed   = 1234;
+    params.n_ctx           = 1024;
+    params.n_parallel      = 2;
+    params.kv_unified      = true;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
@@ -160,41 +167,68 @@ int main(int argc, char ** argv) {
     common_init();
 
     common_init_result_ptr init = common_init_from_params(params);
-    llama_model   * model      = init->model();
-    llama_context * ctx_shared = init->context();
-    if (model == nullptr || ctx_shared == nullptr) {
+    llama_model   * model = init->model();
+    llama_context * ctx0  = init->context();
+    if (model == nullptr || ctx0 == nullptr) {
         return fail("failed to initialize model/context");
     }
 
-    auto * kv_shared = llama_kv_compact_get_cache(ctx_shared->get_memory());
-    if (kv_shared == nullptr) {
+    auto * kv0 = llama_kv_compact_get_cache(ctx0->get_memory());
+    if (kv0 == nullptr) {
         return fail("test requires a llama_kv_cache memory backend");
     }
-    if (!kv_shared->supports_compaction()) {
+    if (!kv0->supports_compaction()) {
         std::printf("SKIP: model does not support compaction\n");
         return 0;
     }
 
-    const auto text_a = tokenize_n(ctx_shared,
+    // the oracle removes tokens from the middle of an uncompacted cache: exact for a plain KV cache;
+    // a recurrent state cannot drop them, and sliding-window layers keep their own cells of them
+    const bool oracle_valid = !llama_model_is_recurrent(model) && !llama_model_is_hybrid(model) && llama_model_n_swa(model) == 0;
+    const bool can_shift    = llama_memory_can_shift(llama_get_memory(ctx0));
+    std::printf("oracle checks: %s, context shift: %s\n", oracle_valid ? "on" : "off", can_shift ? "on" : "off");
+
+    const auto text_a = tokenize_n(ctx0,
         "The quarterly letter reviewed liquidity, capital allocation, recurring revenue, customer retention, and operating leverage. "
         "Management discussed cash flow discipline, pricing pressure, inventory turns, software adoption, and regional demand. ", n_prompt);
-    const auto text_b = tokenize_n(ctx_shared,
+    const auto text_b = tokenize_n(ctx0,
         "Once upon a time there was a little cat named Whiskers who lived in a cozy house by the river. "
-        "Every morning she watched the boats and dreamed about the sea. ", n_prompt);
+        "Every morning she watched the boats and dreamed about the sea. ", 512);
+    const std::vector<llama_token> text_b_prompt(text_b.begin(), text_b.begin() + n_prompt);
 
-    auto make_ctx = [&](uint32_t n_seq_max) {
+    auto make_ctx = [&](uint32_t n_seq_max, bool unified = true) {
         llama_context_params cparams = common_context_params_to_llama(params);
-        cparams.n_seq_max = n_seq_max;
+        cparams.n_seq_max  = n_seq_max;
+        cparams.kv_unified = unified;
         return llama_init_from_model(model, cparams);
     };
-
-    // compact seq 0 to n_target tokens, keeping [suffix_pos0, n_prompt) live, and enable execution;
-    // the pipelines read the KV cache from the host, so the decode that wrote it must have finished
-    auto compact_seq0 = [&](llama_context * ctx, llama_kv_cache * kv) {
+    auto kv_of = [](llama_context * ctx) {
+        return ctx ? llama_kv_compact_get_cache(ctx->get_memory()) : nullptr;
+    };
+    // compact [p0, suffix_pos0) of seq to n_target tokens and enable execution; the pipelines read the
+    // KV cache from the host, so the decode that wrote it must have finished
+    auto compact = [&](llama_context * ctx, llama_kv_cache * kv, llama_seq_id seq, llama_pos p0 = 0) {
         llama_synchronize(ctx);
         llama_kv_compact_pipeline_stats stats = {};
-        return kv->compacted_prefix_select_from_live_kv(0, n_target, suffix_pos0, &stats) &&
-               kv->compacted_prefix_set_execution(0, true);
+        return kv->compacted_prefix_select_from_live_kv(seq, n_target, suffix_pos0, &stats, p0) &&
+               kv->compacted_prefix_set_execution(seq, true);
+    };
+    // logits of one token of seq 0 and one of seq 1, decoded in one batch
+    auto probe_mixed = [&](llama_context * ctx, llama_pos pos, std::vector<float> & m0, std::vector<float> & m1) {
+        llama_batch batch = llama_batch_init(2, 0, 1);
+        common_batch_add(batch, probe_token, pos, {0}, true);
+        common_batch_add(batch, probe_token, pos, {1}, true);
+        const bool ok = llama_decode(ctx, batch) == 0;
+        llama_batch_free(batch);
+        if (!ok) {
+            return false;
+        }
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        const float * l0 = llama_get_logits_ith(ctx, 0);
+        const float * l1 = llama_get_logits_ith(ctx, 1);
+        m0.assign(l0, l0 + n_vocab);
+        m1.assign(l1, l1 + n_vocab);
+        return true;
     };
 
     // ------------------------------------------------------------------
@@ -202,8 +236,8 @@ int main(int argc, char ** argv) {
     std::vector<float> logits_ref;
     {
         ctx_ptr c; c.ctx = make_ctx(1);
-        auto * kv = c.ctx ? llama_kv_compact_get_cache(c.ctx->get_memory()) : nullptr;
-        if (kv == nullptr || !decode_seq(c.ctx, text_a, 0, 0, false) || !compact_seq0(c.ctx, kv)) {
+        auto * kv = kv_of(c.ctx);
+        if (kv == nullptr || !decode_seq(c.ctx, text_a, 0, 0, false) || !compact(c.ctx, kv, 0)) {
             return fail("reference compaction failed");
         }
         if (!kv->compacted_prefix_reclaim_live_kv(0)) {
@@ -214,7 +248,6 @@ int main(int argc, char ** argv) {
         }
     }
 
-    // ------------------------------------------------------------------
     // select keeps the earliest tokens of the range verbatim with zero beta, so compacting
     // [p0, suffix_pos0) to n_target tokens equals removing [p0 + n_target, suffix_pos0) from an
     // uncompacted cache: an oracle that does not use the compaction code
@@ -224,89 +257,71 @@ int main(int argc, char ** argv) {
                llama_memory_seq_rm(llama_get_memory(c.ctx), 0, p0 + (llama_pos) n_target, suffix_pos0) &&
                probe(c.ctx, 0, n_prompt, out);
     };
-
-    std::printf("\n=== Oracle: the reference equals the uncompacted cache without the dropped tokens ===\n");
-    {
+    if (oracle_valid) {
+        std::printf("\n=== Oracle: the reference equals the uncompacted cache without the dropped tokens ===\n");
         std::vector<float> logits;
         const bool ok = oracle(0, logits);
         const auto d = compare(logits, logits_ref);
         check(ok && same(d), "compacted and reclaimed seq 0 matches the oracle (" + fmt(d) + ")");
     }
 
+    // ------------------------------------------------------------------
     std::printf("\n=== Compaction that starts at p0 > 0 (the tokens below p0 stay live) ===\n");
     {
         constexpr llama_pos p0 = 16;
-        ctx_ptr c; c.ctx = make_ctx(1);
-        auto * kv = c.ctx ? llama_kv_compact_get_cache(c.ctx->get_memory()) : nullptr;
-        bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false);
-        if (ok) {
-            llama_synchronize(c.ctx);
-            llama_kv_compact_pipeline_stats stats = {};
-            ok = kv->compacted_prefix_select_from_live_kv(0, n_target, suffix_pos0, &stats, p0) &&
-                 kv->compacted_prefix_set_execution(0, true);
+        std::vector<float> logits_nr, logits_rc;
+        {
+            ctx_ptr c; c.ctx = make_ctx(1);
+            auto * kv = kv_of(c.ctx);
+            const bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && compact(c.ctx, kv, 0, p0) &&
+                            probe(c.ctx, 0, n_prompt, logits_nr);
+            check(ok, "compaction from p0 succeeds; without a reclaim it decodes");
         }
-        std::vector<float> logits_no_reclaim, logits_reclaim, logits_oracle;
-        const bool ok_nr = ok && probe(c.ctx, 0, n_prompt, logits_no_reclaim);
-        if (ok_nr) {
-            llama_memory_seq_rm(llama_get_memory(c.ctx), 0, n_prompt, -1);
+        {
+            ctx_ptr c; c.ctx = make_ctx(1);
+            auto * kv = kv_of(c.ctx);
+            const bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && compact(c.ctx, kv, 0, p0) &&
+                            kv->compacted_prefix_reclaim_live_kv(0);
+            std::vector<llama_pos> expect;
+            for (llama_pos p = 0; p < p0; ++p) { expect.push_back(p); }
+            for (llama_pos p = suffix_pos0; p < n_prompt; ++p) { expect.push_back(p); }
+            check(ok && live_positions(kv, 0) == expect, "the reclaim keeps the cells below p0 and the live suffix");
+            check(ok && probe(c.ctx, 0, n_prompt, logits_rc), "after the reclaim it decodes");
         }
-        const bool ok_rc = ok_nr && kv->compacted_prefix_reclaim_live_kv(0);
-        check(ok_rc, "compaction from p0 and reclaim succeed");
-
-        std::vector<llama_pos> expect;
-        for (llama_pos p = 0; p < p0; ++p) { expect.push_back(p); }
-        for (llama_pos p = suffix_pos0; p < n_prompt; ++p) { expect.push_back(p); }
-        check(ok_rc && live_positions(kv, 0) == expect, "the reclaim keeps the cells below p0 and the live suffix");
-
-        const bool ok_probe = ok_rc && probe(c.ctx, 0, n_prompt, logits_reclaim);
-        const bool ok_or    = oracle(p0, logits_oracle);
-        const auto d_nr = compare(logits_no_reclaim, logits_oracle);
-        const auto d_rc = compare(logits_reclaim,    logits_oracle);
-        check(ok_nr && ok_or && same(d_nr), "before the reclaim it matches the oracle (" + fmt(d_nr) + ")");
-        check(ok_probe && ok_or && same(d_rc), "after the reclaim it matches the oracle (" + fmt(d_rc) + ")");
+        const auto d = compare(logits_nr, logits_rc);
+        check(same(d), "with and without the reclaim it decodes the same (" + fmt(d) + ")");
+        if (oracle_valid) {
+            std::vector<float> logits_or;
+            const bool ok_or = oracle(p0, logits_or);
+            const auto d_or = compare(logits_rc, logits_or);
+            check(ok_or && same(d_or), "it matches the oracle (" + fmt(d_or) + ")");
+        }
     }
 
     // ------------------------------------------------------------------
     std::printf("\n=== Control: the same in a two-sequence context with seq 1 empty ===\n");
     {
         ctx_ptr c; c.ctx = make_ctx(2);
-        auto * kv = c.ctx ? llama_kv_compact_get_cache(c.ctx->get_memory()) : nullptr;
+        auto * kv = kv_of(c.ctx);
         std::vector<float> logits;
-        const bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && compact_seq0(c.ctx, kv) &&
+        const bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && compact(c.ctx, kv, 0) &&
                         kv->compacted_prefix_reclaim_live_kv(0) && probe(c.ctx, 0, n_prompt, logits);
         const auto d = compare(logits, logits_ref);
         check(ok && same(d), "matches the reference (" + fmt(d) + ")");
     }
 
-    // ------------------------------------------------------------------
     std::printf("\n=== Compacted prefix enabled without a reclaim ===\n");
     {
         ctx_ptr c; c.ctx = make_ctx(1);
-        auto * kv = c.ctx ? llama_kv_compact_get_cache(c.ctx->get_memory()) : nullptr;
+        auto * kv = kv_of(c.ctx);
         std::vector<float> logits;
-        const bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && compact_seq0(c.ctx, kv) &&
+        const bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && compact(c.ctx, kv, 0) &&
                         probe(c.ctx, 0, n_prompt, logits);
         const auto d = compare(logits, logits_ref);
         check(ok && same(d), "the original prefix cells are not attended (" + fmt(d) + ")");
     }
 
-    // ------------------------------------------------------------------
-    std::printf("\n=== Library API rejects a negative p0 ===\n");
-    {
-        ctx_ptr c; c.ctx = make_ctx(1);
-        bool ok = c.ctx != nullptr && decode_seq(c.ctx, text_a, 0, 0, false);
-        if (ok) {
-            llama_compact_params cp = llama_compact_default_params();
-            cp.method        = LLAMA_COMPACT_METHOD_SELECT;
-            cp.target_tokens = n_target;
-            cp.p0            = -1;
-            ok = llama_kv_cache_compact(c.ctx, 0, cp) == -1;
-        }
-        check(ok, "llama_kv_cache_compact returns -1 for p0 = -1");
-    }
-
-    // ------------------------------------------------------------------
-    std::printf("\n=== Library API with reclaim = false ===\n");
+    std::printf("\n=== Library API ===\n");
     {
         ctx_ptr c; c.ctx = make_ctx(1);
         std::vector<float> logits;
@@ -316,78 +331,136 @@ int main(int argc, char ** argv) {
             cp.method             = LLAMA_COMPACT_METHOD_SELECT;
             cp.target_tokens      = n_target;
             cp.live_suffix_tokens = n_suffix;
-            cp.reclaim            = false;
+            cp.p0                 = -1;
+            check(llama_kv_cache_compact(c.ctx, 0, cp) == -1, "llama_kv_cache_compact returns -1 for p0 = -1");
+            cp.p0      = 0;
+            cp.reclaim = false;
             ok = llama_kv_cache_compact(c.ctx, 0, cp) == (int32_t) n_target && probe(c.ctx, 0, n_prompt, logits);
         }
         const auto d = compare(logits, logits_ref);
-        check(ok && same(d), "decodes like the reclaimed reference (" + fmt(d) + ")");
+        check(ok && same(d), "with reclaim = false it decodes like the reclaimed reference (" + fmt(d) + ")");
     }
 
     // ------------------------------------------------------------------
     std::printf("\n=== Shared cache: seq 0 compacted while seq 1 holds cells ===\n");
+    std::vector<float> logits_b_ref;  // seq 1 next to an uncompacted seq 0
     {
-        llama_memory_t mem = llama_get_memory(ctx_shared);
-        if (!decode_seq(ctx_shared, text_a, 0, 0, false) || !decode_seq(ctx_shared, text_b, 0, 1, false)) {
-            return fail("failed to fill the shared cache");
+        ctx_ptr c; c.ctx = make_ctx(2);
+        if (c.ctx == nullptr || !decode_seq(c.ctx, text_a, 0, 0, false) || !decode_seq(c.ctx, text_b_prompt, 0, 1, false) ||
+            !probe(c.ctx, 1, n_prompt, logits_b_ref)) {
+            return fail("seq 1 reference decode failed");
         }
-
-        std::vector<float> logits_b_before;
-        if (!probe(ctx_shared, 1, n_prompt, logits_b_before)) {
-            return fail("seq 1 baseline decode failed");
-        }
-        llama_memory_seq_rm(mem, 1, n_prompt, -1);
-
-        if (!compact_seq0(ctx_shared, kv_shared)) {
-            return fail("compaction of seq 0 failed");
-        }
-        const bool reclaim_ok = kv_shared->compacted_prefix_reclaim_live_kv(0);
+    }
+    {
+        ctx_ptr c; c.ctx = make_ctx(2);
+        auto * kv = kv_of(c.ctx);
+        bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && decode_seq(c.ctx, text_b_prompt, 0, 1, false) &&
+                  compact(c.ctx, kv, 0);
+        const bool reclaim_ok = ok && kv->compacted_prefix_reclaim_live_kv(0);
         check(reclaim_ok, "seq 0 reclaim succeeds while seq 1 holds cells");
-        if (reclaim_ok) {
-            check(is_range(live_positions(kv_shared, 0), suffix_pos0, n_prompt), "seq 0 keeps exactly its live suffix");
-            check(is_range(live_positions(kv_shared, 1), 0, n_prompt), "seq 1 keeps all of its cells");
-            check(kv_shared->compacted_prefix_reclaim_live_kv(0), "a second reclaim is a no-op success");
+        check(reclaim_ok && is_range(live_positions(kv, 0), suffix_pos0, n_prompt), "seq 0 keeps exactly its live suffix");
+        check(reclaim_ok && is_range(live_positions(kv, 1), 0, n_prompt), "seq 1 keeps all of its cells");
+        check(reclaim_ok && kv->compacted_prefix_reclaim_live_kv(0), "a second reclaim is a no-op success");
+
+        std::vector<float> l0, l1, tmp;
+        ok = reclaim_ok && probe(c.ctx, 0, n_prompt, l0) && probe(c.ctx, 1, n_prompt, l1);
+        const auto d0 = compare(l0, logits_ref);
+        const auto d1 = compare(l1, logits_b_ref);
+        check(ok && same(d0), "seq 0 decodes as when alone in the cache (" + fmt(d0) + ")");
+        check(ok && same(d1), "seq 1 decodes as next to an uncompacted seq 0 (" + fmt(d1) + ")");
+        check(ok && probe(c.ctx, 0, n_prompt + 1, tmp) && probe(c.ctx, 1, n_prompt + 1, tmp), "both sequences keep generating");
+    }
+
+    // ------------------------------------------------------------------
+    // one token of each sequence in one batch (the server batches its slots) against the same tokens
+    // decoded one sequence at a time, in two contexts set up alike
+    auto mixed_vs_alone = [&](const char * title, bool unified, bool compact_b) {
+        std::printf("\n=== %s ===\n", title);
+        auto setup = [&](llama_context * ctx) {
+            auto * kv = kv_of(ctx);
+            return kv != nullptr && decode_seq(ctx, text_a, 0, 0, false) && decode_seq(ctx, text_b_prompt, 0, 1, false) &&
+                   compact(ctx, kv, 0) && (!compact_b || compact(ctx, kv, 1)) &&
+                   kv->compacted_prefix_reclaim_live_kv(0) && (!compact_b || kv->compacted_prefix_reclaim_live_kv(1));
+        };
+        std::vector<float> a0, a1, m0, m1;
+        ctx_ptr ca; ca.ctx = make_ctx(2, unified);
+        ctx_ptr cm; cm.ctx = make_ctx(2, unified);
+        const bool ok_a = ca.ctx != nullptr && setup(ca.ctx) && probe(ca.ctx, 0, n_prompt, a0) && probe(ca.ctx, 1, n_prompt, a1);
+        const bool ok_m = cm.ctx != nullptr && setup(cm.ctx) && probe_mixed(cm.ctx, n_prompt, m0, m1);
+        const auto d0 = compare(m0, a0);
+        const auto d1 = compare(m1, a1);
+        check(ok_a && ok_m && same(d0), "seq 0 decodes as alone (" + fmt(d0) + ")");
+        check(ok_a && ok_m && same(d1), "seq 1 decodes as alone (" + fmt(d1) + ")");
+    };
+    mixed_vs_alone("One compacted sequence in a two-sequence batch (unified: one ubatch)", true,  false);
+    mixed_vs_alone("Two compacted sequences in one batch (split by sequence)",            true,  true);
+    mixed_vs_alone("Multi-stream cache, kv_unified = false (split by sequence)",          false, false);
+
+    std::printf("\n=== Multi-stream cache: reclaim in the sequence's own stream ===\n");
+    {
+        ctx_ptr c; c.ctx = make_ctx(2, false);
+        auto * kv = kv_of(c.ctx);
+        const bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && decode_seq(c.ctx, text_b_prompt, 0, 1, false) &&
+                        compact(c.ctx, kv, 0) && kv->compacted_prefix_reclaim_live_kv(0);
+        check(ok && is_range(live_positions(kv, 0), suffix_pos0, n_prompt) && is_range(live_positions(kv, 1), 0, n_prompt),
+              "seq 0 keeps its live suffix, seq 1 all of its cells");
+    }
+
+    // ------------------------------------------------------------------
+    std::printf("\n=== Reclaim while another sequence's decode is in flight ===\n");
+    {
+        const std::vector<llama_token> b_head(text_b.begin(), text_b.begin() + 128);
+        const std::vector<llama_token> b_tail(text_b.begin() + 128, text_b.end());
+
+        // seq 1 next to seq 0, decoded in the same chunks with no compaction: the reference
+        std::vector<float> ref1;
+        {
+            ctx_ptr r; r.ctx = make_ctx(2);
+            const bool ok = r.ctx != nullptr && decode_seq(r.ctx, text_a, 0, 0, false) && decode_seq(r.ctx, b_head, 0, 1, false) &&
+                            decode_seq(r.ctx, b_tail, 128, 1, false) && probe(r.ctx, 1, (llama_pos) text_b.size(), ref1);
+            if (!ok) {
+                return fail("in-flight reference decode failed");
+            }
         }
+        ctx_ptr c; c.ctx = make_ctx(2);
+        auto * kv = kv_of(c.ctx);
+        bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && decode_seq(c.ctx, b_head, 0, 1, false) &&
+                  compact(c.ctx, kv, 0);
+        // a decode without outputs returns before the backend finishes (the server does not
+        // synchronize after such a prefill); the reclaim of seq 0 runs while it writes seq 1's cells
+        ok = ok && decode_seq(c.ctx, b_tail, 128, 1, false);
+        ok = ok && kv->compacted_prefix_reclaim_live_kv(0);
+        std::vector<float> l1;
+        ok = ok && probe(c.ctx, 1, (llama_pos) text_b.size(), l1);
+        const auto d = compare(l1, ref1);
+        check(ok && same(d), "seq 1 is intact (" + fmt(d) + ")");
+    }
 
-        std::vector<float> logits_a;
-        const bool ok_a = probe(ctx_shared, 0, n_prompt, logits_a);
-        const auto d_a = compare(logits_a, logits_ref);
-        check(ok_a && same(d_a), "seq 0 decodes as when alone in the cache (" + fmt(d_a) + ")");
-
-        std::vector<float> logits_b_after;
-        const bool ok_b = probe(ctx_shared, 1, n_prompt, logits_b_after);
-        const auto d_b = compare(logits_b_after, logits_b_before);
-        check(ok_b && same(d_b), "seq 1 decodes as before seq 0 was compacted (" + fmt(d_b) + ")");
-
-        std::vector<float> tmp;
-        check(probe(ctx_shared, 0, n_prompt + 1, tmp) && probe(ctx_shared, 1, n_prompt + 1, tmp),
-              "both sequences keep generating");
-
-        // a batch with a token of each sequence (the server batches its slots): seq 0 must still
-        // attend to its compacted prefix, which runs only in a ubatch of a single sequence
-        const llama_pos pos_next = n_prompt + 2;
-        std::vector<float> alone_a, alone_b;
-        const bool ok_alone = probe(ctx_shared, 0, pos_next, alone_a) && probe(ctx_shared, 1, pos_next, alone_b);
-        llama_memory_seq_rm(mem, 0, pos_next, -1);
-        llama_memory_seq_rm(mem, 1, pos_next, -1);
-
-        llama_batch batch = llama_batch_init(2, 0, 1);
-        common_batch_add(batch, probe_token, pos_next, {0}, true);
-        common_batch_add(batch, probe_token, pos_next, {1}, true);
-        const bool ok_mixed = ok_alone && llama_decode(ctx_shared, batch) == 0;
-        llama_batch_free(batch);
-
-        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
-        std::vector<float> mixed_a, mixed_b;
-        if (ok_mixed) {
-            const float * la = llama_get_logits_ith(ctx_shared, 0);
-            const float * lb = llama_get_logits_ith(ctx_shared, 1);
-            mixed_a.assign(la, la + n_vocab);
-            mixed_b.assign(lb, lb + n_vocab);
-        }
-        const auto d_ma = compare(mixed_a, alone_a);
-        const auto d_mb = compare(mixed_b, alone_b);
-        check(ok_mixed && same(d_ma), "in a two-sequence batch seq 0 decodes as alone (" + fmt(d_ma) + ")");
-        check(ok_mixed && same(d_mb), "in a two-sequence batch seq 1 decodes as alone (" + fmt(d_mb) + ")");
+    if (can_shift) {
+        std::printf("\n=== Context shift with the replaced cells not reclaimed ===\n");
+        // compact [16, 128), then remove [0, 32) and shift [32, n_prompt) by -32; without a reclaim the
+        // replaced cells, now at [0, 96), must stay hidden, as after a reclaim
+        constexpr llama_pos p0 = 16;
+        auto run = [&](bool reclaim, std::vector<float> & out) {
+            ctx_ptr c; c.ctx = make_ctx(1);
+            auto * kv = kv_of(c.ctx);
+            if (kv == nullptr || !decode_seq(c.ctx, text_a, 0, 0, false) || !compact(c.ctx, kv, 0, p0)) {
+                return false;
+            }
+            if (reclaim && !kv->compacted_prefix_reclaim_live_kv(0)) {
+                return false;
+            }
+            llama_memory_t mem = llama_get_memory(c.ctx);
+            if (!llama_memory_seq_rm(mem, 0, 0, 32)) {
+                return false;
+            }
+            llama_memory_seq_add(mem, 0, 32, n_prompt, -32);
+            return probe(c.ctx, 0, n_prompt - 32, out);
+        };
+        std::vector<float> l_nr, l_rc;
+        const bool ok = run(false, l_nr) && run(true, l_rc);
+        const auto d = compare(l_nr, l_rc);
+        check(ok && same(d), "without a reclaim it decodes as with one (" + fmt(d) + ")");
     }
 
     std::printf("\n%s (%d failed)\n", n_failed == 0 ? "PASSED" : "FAILED", n_failed);

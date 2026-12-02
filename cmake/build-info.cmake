@@ -68,16 +68,26 @@ if(Git_FOUND)
     endif()
 
     if(NOT "${UPSTREAM_BASE}" STREQUAL "")
+        # a shallow clone counts only the history it fetched, which is no upstream build number
         execute_process(
-            COMMAND ${GIT_EXECUTABLE} rev-list --count ${UPSTREAM_BASE}
+            COMMAND ${GIT_EXECUTABLE} rev-parse --is-shallow-repository
             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-            OUTPUT_VARIABLE UPSTREAM_COUNT
+            OUTPUT_VARIABLE GIT_IS_SHALLOW
             OUTPUT_STRIP_TRAILING_WHITESPACE
-            RESULT_VARIABLE RES
             ERROR_QUIET
         )
-        if (RES EQUAL 0)
-            set(MODELAI_UPSTREAM_BUILD_NUMBER ${UPSTREAM_COUNT})
+        if(NOT GIT_IS_SHALLOW STREQUAL "true")
+            execute_process(
+                COMMAND ${GIT_EXECUTABLE} rev-list --count ${UPSTREAM_BASE}
+                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                OUTPUT_VARIABLE UPSTREAM_COUNT
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                RESULT_VARIABLE RES
+                ERROR_QUIET
+            )
+            if (RES EQUAL 0)
+                set(MODELAI_UPSTREAM_BUILD_NUMBER ${UPSTREAM_COUNT})
+            endif()
         endif()
     endif()
 
