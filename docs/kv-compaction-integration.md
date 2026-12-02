@@ -30,9 +30,13 @@
 |---------------|-------------------|-------------------|
 | `llama_kv_cache` (standard) | Direct | Supported |
 | `llama_kv_cache_iswa` (iSWA) | `get_base()` non-SWA cache | Supported (base layers only) |
-| `llama_memory_hybrid` (SSM+attention) | `get_mem_attn()` | Supported if standard RoPE |
-| `llama_memory_hybrid_iswa` (SSM+iSWA) | `get_mem_attn()->get_base()` | Supported if standard RoPE |
+| `llama_memory_hybrid` (SSM+attention) | `get_mem_attn()` | Supported if standard RoPE (compacted inputs uploaded by the hybrid input since `c11cfd786`) |
+| `llama_memory_hybrid_iswa` (SSM+iSWA) | `get_mem_attn()->get_base()` | Supported if standard RoPE (since `c11cfd786`) |
 | `llama_memory_recurrent` (pure SSM) | No KV cache | N/A |
+| K-only caches (MLA: no V tensors) | Direct | Refused: `k_only_cache` (the K-only attention path has no compacted-prefix input) |
+| Relative-position attention bias (Inkling2, T5) | Direct | Refused: `relative_position_bias` (a compacted key has no distance to the query) |
+
+Every generated test model is run through `test-kv-compact-beta-units` when the compaction graph changes: an architecture the gate accepts must show beta reaching its logits (or, for models whose logits barely depend on attention, its attention output).
 
 ## Store to KV Cache Integration
 

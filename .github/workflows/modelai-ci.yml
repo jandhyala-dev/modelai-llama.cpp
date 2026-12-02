@@ -98,7 +98,8 @@ jobs:
 
       - name: Test
         run: |
-          ctest --test-dir build -L main -E "test-llama-archs" --output-on-failure --timeout 900
+          # upstream moved many former main tests to "behavior"; model tests download models, python ones need torch/transformers/jinja2
+          ctest --test-dir build -L 'main|behavior' -LE 'model|python' -E "test-llama-archs" --output-on-failure --timeout 900
 
   build-linux-cpu:
     name: build-linux-cpu
@@ -136,7 +137,7 @@ jobs:
 
       - name: Test
         run: |
-          ctest --test-dir build -L main --output-on-failure --timeout 900
+          ctest --test-dir build -L 'main|behavior' -LE 'model|python' --output-on-failure --timeout 900
 
   backend-ops-macos:
     name: backend-ops-macos

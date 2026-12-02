@@ -22,7 +22,7 @@ Three long-lived branches, no sprawl. Feature work uses short-lived branches off
 ## What Gets Validated on Each Merge
 
 1. **Build on `upstream-sync`:** `cmake -B build -DGGML_METAL=ON && cmake --build build --config Release`
-2. **Tests on `upstream-sync`:** `ctest --test-dir build -L main --output-on-failure` — all CI-gated tests must pass
+2. **Tests on `upstream-sync`:** `ctest --test-dir build -L 'main|behavior' -LE 'model|python' --output-on-failure` — all CI-gated tests must pass; the full gate list is Appendix B (B7) of `docs/review-standards/hostile-review-protocol.md`
 3. **Fast-forward `modelai-main`:** The validated `upstream-sync` commit is promoted without a new merge commit
 4. **Rebuild on `modelai-main`:** CI reruns configure + build after the fast-forward so generated build metadata is refreshed on the stable branch
 5. **Binary stamp verification:** `./build/bin/llama-server --version` must report the current `modelai-main` `HEAD` SHA
@@ -69,6 +69,7 @@ If either check finds results, the workflow creates a GitHub Issue tagged `upstr
 
 | Date | Commits Synced | Notable Changes | Merge Commit |
 |------|---------------|-----------------|-------------|
+| 2026-12-02 | 2,808 upstream commits (`d67c0b410`..`7d58ebd90`) in 6 checkpoints of ~470 | llama_batch_ext / llama_process (old batch API deprecated), FP8 KV with scales, kv_rows attention, attention bias added to the KQ mask, KV-cell token IDs, SvelteKit UI, 20 new workflows disabled. Fork adaptations: compacted prefix on the new attention paths, beta divided by the ALiBi slope, Gemma 4 stringified containers, Qwen3-Coder repeated calls. Compaction fixes found on the way (`c11cfd786`): beta scale, NaN bias, missing synchronization, V overflow, F32 cache, hybrid inputs, MLA refusal | `2d3da676e` |
 | 2026-04-15 | 1 local compatibility fix | Qwen3.5 / OpenClaw repeated XML tool-call parsing and streaming diff recovery | `14600dfbe` |
 | 2026-04-14 | 34 upstream commits + 2 local compatibility fixes | Qwen/Gemma tool-call parser hardening, Qwen3.5 tokenizer crash fix, short-session checkpoint reuse, Metal mixed `q8_0/q4-q5` FA K/V support | `d9fa2c6ff` |
 | 2026-03-23 | 223 | Metal mul_mv_ext, CUDA bf16 flash attention, grammar fixes | `356b23be3` |
@@ -78,7 +79,7 @@ If either check finds results, the workflow creates a GitHub Issue tagged `upstr
 
 ## Upstream Issues Fixed Locally in This Fork
 
-These issues remain open upstream as of 2026-04-15, but the fork carries local fixes because they hit ModelAI / COT hot paths.
+The fork carries local fixes for these because they hit ModelAI / COT hot paths. Upstream status checked 2026-12-02: all were closed upstream without a fix (inactivity), except #21919, which upstream fixed on 2026-05-14; the fork's own change for #21919 is still in place and should be compared with upstream's and dropped if redundant.
 
 | Upstream Issue | Local Commit | Local Status | Notes |
 |----------------|--------------|--------------|-------|
@@ -86,7 +87,7 @@ These issues remain open upstream as of 2026-04-15, but the fork carries local f
 | [#20260](https://github.com/ggml-org/llama.cpp/issues/20260) | `edba5ae49` | Fixed locally | Required-tool PEG parsers now tolerate short bridge text before the first `<tool_call>` |
 | [#21384](https://github.com/ggml-org/llama.cpp/issues/21384) | `edba5ae49` | Fixed locally | Schema-declared arrays / objects are coerced back from stringified JSON on completed PEG parses |
 | [#21450](https://github.com/ggml-org/llama.cpp/issues/21450) | `d9fa2c6ff` | Fixed locally on Metal FA path | Practical mixed `q8_0` with `q4_0/q4_1/q5_0/q5_1` K/V pairs now work on `FLASH_ATTN_EXT` |
-| [#21919](https://github.com/ggml-org/llama.cpp/issues/21919) | `edba5ae49` | Fixed locally | Qwen3.5 long-input tokenization no longer falls through to the crashing `std::regex` path |
+| [#21919](https://github.com/ggml-org/llama.cpp/issues/21919) | `edba5ae49` | Fixed locally; fixed upstream 2026-05-14 (review for removal) | Qwen3.5 long-input tokenization no longer falls through to the crashing `std::regex` path |
 | [#21831](https://github.com/ggml-org/llama.cpp/issues/21831), [#21903](https://github.com/ggml-org/llama.cpp/issues/21903) | `edba5ae49` | Fixed locally | Short hybrid / SWA sessions keep reusable checkpoints instead of forcing full prompt re-processing next turn |
 
 ## Upstream Issues Verified Compatible
@@ -114,8 +115,8 @@ Before shipping compaction, we audited every upstream KV cache change that could
 
 | Issue | Severity | Description |
 |-------|----------|-------------|
-| [#19679](https://github.com/ggml-org/llama.cpp/issues/19679), [#19304](https://github.com/ggml-org/llama.cpp/issues/19304) | Critical | Grammar stack crash on Apple Metal (flash attention + jinja, or 86K context + 50 tool calls) |
-| [#11970](https://github.com/ggml-org/llama.cpp/issues/11970) | Medium | KV cache truncation on chat completions — silent context loss |
+| [#19679](https://github.com/ggml-org/llama.cpp/issues/19679), [#19304](https://github.com/ggml-org/llama.cpp/issues/19304) | Critical | Grammar stack crash on Apple Metal (flash attention + jinja, or 86K context + 50 tool calls). As of 2026-12-02: #19304 fixed upstream, #19679 closed for inactivity (not re-tested) |
+| [#11970](https://github.com/ggml-org/llama.cpp/issues/11970) | Medium | KV cache truncation on chat completions — silent context loss (still open 2026-12-02) |
 
 ## CI Workflow Management
 
@@ -127,3 +128,7 @@ Forking llama.cpp inherits all upstream GitHub Actions workflows. We disable inh
 **Disabled:** All inherited upstream workflows (renamed to `.disabled`)
 
 When upstream adds new workflow files (e.g., splitting `build.yml` into per-platform files), they are disabled in the next sync commit.
+
+The 2026-12 sync disabled 20 more: `behavior-check`, `build-apple-daily`, `build-wasi`, `build-wasm`, `ci-self-hosted-{cpu,cuda,kleidiai,metal,openvino,vulkan,webgpu}`, `make-release`, `models-check`, `pr-draft-label`, `pr-video-demo-label`, `release-publish`, `server-speculative`, `ui-chat-publish`, `ui-lib-publish`, `ui-storybook` (and upstream deleted `build-cmake-pkg`, `build-rpc`, `build-self-hosted`).
+
+`modelai-ci` runs `ctest -L 'main|behavior' -LE 'model|python'` (the same set as the local gate): upstream moved many former `main` tests to a `behavior` label; `model` tests download models, and the `python` ones need torch / transformers / jinja2, which the CI image does not install.

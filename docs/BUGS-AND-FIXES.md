@@ -4,7 +4,7 @@ This document tracks every bug discovered, investigated, and fixed in modelai-ll
 
 We believe transparency about bugs is a quality signal, not a weakness. Every entry below was found through adversarial testing, fixed with a root-cause analysis, and verified with regression tests.
 
-**Total: 31 fix commits across 34 distinct bugs (23 Critical/Major, 11 Minor/Infra).**
+**Total: 32 fix commits across 42 distinct bugs (31 Critical/Major, 11 Minor/Infra).**
 
 ---
 
@@ -175,6 +175,8 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 3. (Third fix in same commit — solver stabilization.)
 
 **Fix:** Unified shift computation, raised beta floor to paper's value.
+
+**Later:** The V2 solver returned to the reference implementation's NNLS floor (`1e-12`). With it, the V fit can exceed what an F16 cache holds; see "Fitted V Beyond the Cache Type's Range Produced NaN Logits".
 
 ---
 
@@ -369,6 +371,126 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 **What happened:** Qwen3.5 can emit multiple tagged XML tool calls in one assistant turn even when `parallel_tool_calls` was not explicitly enabled. The tagged PEG parser only accepted a single `<tool_call>...</tool_call>` block in that mode, and the partial parse path could backtrack far enough to "forget" the first completed call while the second one was still streaming. In practice this showed up as OpenClaw parse failures or `Invalid diff: now finding less tool calls!`.
 
 **Fix:** The tagged XML PEG parser now tolerates repeated `<tool_call>` blocks during parse, and partial parse recovery reparses the longest matched prefix so streaming tool-call diffs remain monotonic. Regression coverage was added in `tests/test-chat.cpp` using the exact OpenClaw-style `exec(command)` shape.
+
+---
+
+### Compacted-Prefix Beta Applied Before the Softmax Scale
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Major (wrong results) |
+| **Status** | Fixed |
+| **Affected** | Every compaction with non-zero beta (solver, omp, nonuniform, chunked, on-policy, self-study) |
+| **Commit** | `c11cfd786` |
+
+**What happened:** The solver fits beta as a logit added after the softmax scale: `kq_scale * (q . k) + beta` (`llama_kv_compact_fit_beta`, `llama_kv_compact_fit_values`). The graph added `kq_b` to `q . k` before `ggml_soft_max_ext` applied `kq_scale`, so the runtime used `kq_scale * beta` (beta / sqrt(d), about 1/11 of it for d = 128) with a V fitted for the full beta.
+
+**Fix:** The compacted part of `kq_b` is divided by `kq_scale` before it enters the graph; a live `kq_b` (T5's position bias) keeps its meaning. `test-kv-compact-beta-units` checks an identity that holds only when beta lands after the scale (a key carried twice with beta `c` must equal one copy at `c + ln 2` next to a copy at `-inf`): 7.2e-2 relative logit difference before, 2.3e-5 after (Metal; 0 on CPU).
+
+---
+
+### A Leading `-inf` Beta Turned the Live Keys' Bias Into NaN
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (NaN output) |
+| **Status** | Fixed |
+| **Affected** | Compactions whose first compacted entry is masked with beta `-inf` (per-head masking in the nonuniform pipeline) |
+| **Commit** | `c11cfd786` |
+
+**What happened:** With no live `kq_b`, the zeros for the live keys were built as `ggml_scale(first element of the compacted kq_b, 0)`, repeated. `-inf * 0` is NaN, which reached every live key and every logit. `USE_NONUNIFORM` quality runs returned a NaN cosine, on the pre-sync tree as well.
+
+**Fix:** The live part is zero padding (`ggml_pad`), not derived from beta. Variant W of `test-kv-compact-beta-units` (NaN before, equal to X after); the nonuniform 2x cosine went from NaN to 0.998995.
+
+---
+
+### `llama_kv_cache_compact()` Read the KV Cache Before the Backend Finished Writing It
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (corrupted compacted prefix) |
+| **Status** | Fixed |
+| **Affected** | Library callers that compact right after `llama_decode()` on an asynchronous backend (Metal, CUDA) without reading logits first. The server was not affected: it synchronizes before compacting. |
+| **Commit** | `c11cfd786` |
+
+**What happened:** `llama_decode()` can return while the backend still writes the KV cache, and compaction reads the cache from the host. On Metal the compacted prefix picked up partly written K/V, and the same run gave different logits from one execution to the next.
+
+**Fix:** `llama_kv_cache_compact()` synchronizes the context first. `test-kv-compact-beta-units` decodes its prompt without logits and compacts through the public API; a repeated run must reproduce itself exactly (before: intermittent differences up to 8.8e-3, and every comparison moved between executions).
+
+---
+
+### Fitted V Beyond the Cache Type's Range Produced NaN Logits
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (NaN output) |
+| **Status** | Fixed |
+| **Affected** | V fitting (solver, omp, nonuniform, chunked, on-policy, prefill-Q, self-study) with an F16 or quantized V cache. The server only allows `select` unless `LLAMA_COMPACT_ALLOWED_METHODS` enables more. |
+| **Commit** | `c11cfd786` |
+
+**What happened:** The V2 solver uses the reference implementation's NNLS floor of 1e-12, so near-zero weights leave some compacted values almost unconstrained, and the least-squares V fit can return values far beyond F16's 65504 (stories15M: thousands of entries per layer). Stored as F16 they became inf, and attention over them NaN. The existing fallback only caught non-finite F32 results, and only in self-study.
+
+**Fix:** `compacted_payload_representable()` round-trips a fitted V through the cache type; when any value does not come back finite, the head takes the existing fallback (original V at the selected positions), and the single-layer refit reports failure. On stories15M the solver went from NaN to 0.999851 / 0.999912 / 0.999960 (2x / 4x / 8x); omp, chunked and on-policy are now in ctest (`test-kv-compact-quality-*`).
+
+---
+
+### Compaction With an F32 KV Cache Aborted
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (crash) |
+| **Status** | Fixed |
+| **Affected** | Any compaction with `-ctk f32` / `-ctv f32` |
+| **Commit** | `c11cfd786` |
+
+**What happened:** The compacted-prefix store accepts F32 caches, but `write_compacted_payload()` converted through `from_float_ref`, which F32 does not have, and asserted.
+
+**Fix:** F32 rows are copied as they are. `test-kv-compact-quality-f32-cache` (aborted before).
+
+---
+
+### `test-kv-compact-quality` Passed on NaN
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Major (test gap) |
+| **Status** | Fixed |
+| **Affected** | `tests/test-kv-compact-quality.cpp` |
+| **Commit** | `c11cfd786` |
+
+**What happened:** The thresholds were checked as `cos < threshold`; a NaN cosine never satisfies that, so NaN passed. This is how the NaN output of every beta-fitting pipeline went unnoticed.
+
+**Fix:** The checks are `!(cos >= threshold)`, and the beta-fitting pipelines run under it in ctest.
+
+---
+
+### Hybrid Models Never Fed the Compacted Prefix to Attention
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (compacted context lost, wrong output) |
+| **Status** | Fixed |
+| **Affected** | Hybrid attention + recurrent models: Qwen3.5 / 3.6, Qwen3-Next, Jamba, Nemotron-H, Falcon-H1, Granite hybrid, PLaMo-2, LFM, MiniMax-01, Inkling2 (hybrid iSWA) |
+| **Commit** | `c11cfd786` |
+
+**What happened:** `build_inp_mem_hybrid()` created the compacted-prefix inputs (mask, K, V, beta), but `llm_graph_input_mem_hybrid::set_input()` never uploaded them, so attention read whatever the buffers held. `build_inp_mem_hybrid_iswa()` did not set the prefix up at all, so it was dropped. Either way, once the live cells were reclaimed, the compacted context was gone. `test-kv-compact-beta-units` showed it as beta having no effect at all (every variant bit-identical) on 16 hybrid architectures.
+
+**Fix:** The hybrid inputs upload the compacted prefix through the attention input's own `set_input_compacted_prefix()`, the hybrid iSWA builder sets it up with the same helper as the iSWA builder, and both hybrid inputs are rebuilt rather than reused while a prefix is active. `test-kv-compact-beta-units-{qwen35-dense,inkling2-moe}` (main label).
+
+---
+
+### K-only (MLA) Caches Accepted Compaction and Dropped the Prefix
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (compacted context lost; glm5-next crash) |
+| **Status** | Fixed (refused) |
+| **Affected** | Caches without V tensors: DeepSeek2 / V3, Kimi-K3 / K3.1 / Linear, Mistral4, GLM-5 Next, Xing4 |
+| **Commit** | `c11cfd786` |
+
+**What happened:** The gate checked SWA, M-RoPE, FP8 and n-gram history, but not caches without V. Their attention runs on the K-only graph path, which has no compacted-prefix input, so compaction succeeded and the prefix was ignored; on glm5-next the reclaimed cells then tripped an assertion in the hybrid index memory.
+
+**Fix:** The gate refuses caches with a layer that has no V tensor (`k_only_cache`). `test-kv-compact-arch-gate` checks deepseek2.
 
 ---
 

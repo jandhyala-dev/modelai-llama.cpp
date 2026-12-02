@@ -13,7 +13,7 @@ Production fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) a
 ```bash
 cmake -B build -DGGML_METAL=ON
 cmake --build build --config Release -j$(sysctl -n hw.ncpu)
-ctest --test-dir build -L main --output-on-failure
+ctest --test-dir build -L 'main|behavior' -LE 'model|python' --output-on-failure
 ```
 
 ## Code Conventions
@@ -89,6 +89,8 @@ Before any meaningful code or behavior change is committed:
 
 ## Support Matrix
 
-**Supported:** Standard causal models, iSWA (base layers), hybrid SSM+attention (attention layers, standard RoPE), IMROPE text-only (Qwen3.5), quantized K (Q8_0, Q4_K)
+**Supported:** Standard causal models, ALiBi, iSWA (base layers), hybrid SSM+attention and hybrid iSWA (attention layers, standard RoPE), IMROPE text-only (Qwen3.5/3.6), quantized K (Q8_0, Q4_K), F32 KV cache
 
 **Unsupported:** Flash attention with non-zero beta, M-RoPE (Qwen2-VL, GLM4), pure recurrent (Mamba/RWKV), SWA sub-cache
+
+**Refused by the gate** (`compaction_unsupported_reason()`): `swa_cache`, `mrope_positions`, `scaled_kv_type` (FP8 KV), `k_only_cache` (MLA: DeepSeek2/V3, Kimi-K3, Mistral4, GLM-5 Next), `relative_position_bias` (Inkling2, T5), `ngram_token_history` (qwen4exp). `test-kv-compact-beta-units` checks that an accepted architecture really feeds the compacted prefix to attention.

@@ -47,6 +47,7 @@ Key properties:
 - Regularization uses `lambda = 1e-6`.
 - Beta is stored in compacted-prefix payloads after fitting.
 - The `select` pipeline uses zero beta by design.
+- Beta is a logit added after the softmax scale: `kq_scale * (q . k) + beta`. At runtime it enters through the attention bias, which `build_attn_mha` adds to the KQ mask (after the scale); with ALiBi the mask is multiplied by each head's slope, so beta is divided by that slope when it is materialized. `test-kv-compact-beta-units` checks these units with weight-independent identities.
 
 ### 4. Value Fitting
 

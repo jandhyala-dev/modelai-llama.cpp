@@ -810,6 +810,13 @@ Each hazard class below has caused a real bug in this fork (details in `docs/BUG
 | Unbounded recursion on long input | `std::regex` fallback overflowed the stack | 3e with inputs of 100K+ characters |
 | Hard thresholds | A 64-token checkpoint threshold broke short hybrid/SWA sessions | 3b below, at, and above every threshold |
 | Inherited CI workflows | Upstream workflows consumed CI minutes on the fork | The B8 audit command |
+| Units where a fork value enters upstream math | Compacted-prefix beta was fitted after the softmax scale but added before it (beta/sqrt(d) at runtime); upstream later moved the bias after the scale and multiplies it by ALiBi slopes | Trace the value into the softmax: before or after the scale, softcap, and ALiBi slope; `test-kv-compact-beta-units` on a RoPE and an ALiBi model |
+| Zeros derived from values that can be -inf | Live-key bias built as `beta[0] * 0`: NaN whenever beta[0] = -inf | 3k: build zeros with `ggml_pad`/fill, never by scaling data |
+| Host reads after asynchronous backend work | `llama_kv_cache_compact()` read a partly written cache on Metal: nondeterministic logits | Every host read of backend tensors synchronizes first; run the same case twice in one process and require identical output |
+| Graph inputs created but never uploaded | Hybrid memory inputs created the compacted-prefix inputs but never set them; the hybrid iSWA builder never created them | For every input a change creates, find the `set_input` and `can_reuse` of every input class that can own it (plain, iSWA, hybrid, hybrid iSWA) |
+| Values beyond the storage type | Fitted V beyond F16's 65504 stored as inf; F32 caches have no `from_float_ref` | Round-trip every payload through its storage type; test F16, BF16, F32 and a quantized type |
+| Thresholds that NaN passes | `if (cos < t) fail` passed a NaN cosine | Write `if (!(x >= t)) fail`; feed one NaN through every quality check |
+| Features accepted where the graph cannot honor them | MLA (K-only) and relative-position-bias models accepted compaction and dropped the prefix | Gate every model family whose attention path lacks the feature; check acceptance against an output-level test, not the gate alone |
 
 ### Repository contracts (section 12)
 
@@ -821,7 +828,7 @@ Each hazard class below has caused a real bug in this fork (details in `docs/BUG
 ### Build and gates
 
 - Build the full target set: `cmake -B build -DGGML_METAL=ON -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=ON -DLLAMA_FATAL_WARNINGS=ON && cmake --build build --config Release -j`. Building only the library target is not enough: server and test breakages surface late.
-- Gate: `ctest --test-dir build -L main --output-on-failure`
+- Gate: `ctest --test-dir build -L 'main|behavior' -LE 'model|python' --output-on-failure`, plus the `python` tests run with an environment that has `requirements/requirements-convert_hf_to_gguf.txt` and jinja2 installed (ctest pins the configure-time interpreter)
 - Support matrix: `AGENTS.md`
 
 ## APPENDIX B — UPSTREAM SYNC (MERGE) REVIEW
@@ -849,6 +856,8 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
   ```
 
 - For each file, review every fork-owned region of the merged result against the upstream changes around it.
+- Check placement, not only presence. A merge can move a fork line into an upstream function with similar text (2026-12: the hybrid iSWA compacted-prefix setup landed in upstream's new `build_inp_mem_hybrid_iswa_rel` instead of `build_inp_mem_hybrid_iswa`). Comparing the fork's added lines before and after the merge as sets cannot see this. For every fork-added line, compare its enclosing function in the fork parent and in the merged result, and explain every difference.
+- For compaction, run `test-kv-compact-beta-units` on one generated model per attention input (plain, iSWA, hybrid, hybrid iSWA, ALiBi); after graph changes, on every generated model.
 
 ### B5. API and semantic drift audit
 - A full build catches changed signatures. It does not catch changed meaning that still compiles. For every upstream-changed function, struct, or field that fork code calls, extends, or initializes, read the upstream diff and check each fork call site. Known patterns:
@@ -871,7 +880,8 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
 
 ### B7. Runtime-only gates (all mandatory)
 - Full build of all targets with `LLAMA_FATAL_WARNINGS=ON`
-- `ctest --test-dir build -L main --output-on-failure`: all pass
+- `ctest --test-dir build -L 'main|behavior' -LE 'model|python' --output-on-failure`: all pass (upstream moved many former `main` tests to `behavior`)
+- the `python` tests (`test-jinja-py`, `test-conversion-fp8`, `test-kv-cache-scales`) with torch, transformers and jinja2 available: all pass
 - `ctest --test-dir build -L model -E 'perf|longctx|workload' --output-on-failure`: the failing set equals the known-failure table below, signatures included
 - Flash-attention compacted path: `USE_FLASH=1 ./build/bin/test-kv-compact-quality -m <model> -c 2048`. The non-flash tests do not cover it.
 - Vocab files are real files, not git-LFS pointers: `grep -rl '^version https://git-lfs' models/ggml-vocabs/` prints nothing. Fetch each hit from `https://huggingface.co/ggml-org/vocabs/resolve/main/<path>`.
@@ -893,7 +903,7 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
   3. every fork-owned file whose build or tests changed: TRACED
   4. all other upstream-only code: BUILD/TEST ONLY
 
-### Known test failures (as of the 2026-07-15 sync)
+### Known test failures (as of the 2026-12-02 sync)
 
 Update this table in the same commit that changes it, with proof of origin (for example, a worktree build of pure upstream or of the pre-merge fork).
 
@@ -903,11 +913,15 @@ Update this table in the same commit that changes it, with proof of origin (for 
 | `test-kv-compact-quality-multi` | rc=134, same abort | Fork code: open bug |
 | `test-kv-compacted-prefix-pack` | rc=1: `live KV position range was not compacted to the retained suffix` | Fork code: open bug |
 | `test-kv-compact-parallel-slots` | rc=1, same assertion class | Fork code: open bug |
-| `test-quant-type-selection` | `Qwen3.5-27B: 14/33 ftype sections passed` | Upstream `b3ce5cedf` (#24986); fails identically on pure upstream. Do not regenerate the snapshot locally. |
 
 ---
 
 ## CHANGE LOG
+
+**2026-12-02**, after the 2026-12 upstream sync:
+- Gate commands include the `behavior` label and run the `python` tests separately; the known-failure table drops `test-quant-type-selection`, which upstream fixed.
+- B4 checks where fork lines land, not only that they survive.
+- Appendix A: hazard rows for value units entering upstream math, zeros derived from -inf, host reads after asynchronous work, inputs created but never uploaded, values beyond the storage type, NaN-blind thresholds, and features accepted where the graph cannot honor them.
 
 **2026-12-01**, based on the 2026-04-12 protocol:
 - Added: implementer pre-flight, evidence standard, reviewer independence, independent risk list (0b), coverage ledger (0c), and the no-rationalization rule.
