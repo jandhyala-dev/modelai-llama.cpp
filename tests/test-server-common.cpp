@@ -42,6 +42,7 @@ static server_chat_params make_chat_params() {
         /* reasoning_budget_message */ "",
         /* media_path            */ "",
         /* parallel_tool_calls   */ false,
+        /* media_allow_private_urls */ false,
         /* force_pure_content    */ false,
     };
 }

@@ -2,6 +2,8 @@
 // compacted prefix cannot provide must be refused, both by the gate and by the public API.
 //
 // usage: test-kv-compact-arch-gate <qwen4exp model> <qwen35 model>
+//
+// also checks KV cache types the compacted prefix cannot serve (scaled FP8 K/V)
 
 #include "llama.h"
 #include "src/llama-context.h"
@@ -11,7 +13,8 @@
 #include <cstdio>
 #include <string>
 
-static int check_model(const char * path, bool expect_supported, const std::string & expect_reason) {
+static int check_model(const char * path, bool expect_supported, const std::string & expect_reason,
+                       ggml_type type_kv = GGML_TYPE_F16) {
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0; // only the cache configuration is checked
 
@@ -26,6 +29,12 @@ static int check_model(const char * path, bool expect_supported, const std::stri
     cparams.n_batch   = 64;
     cparams.n_ubatch  = 64;
     cparams.n_seq_max = 1;
+    cparams.type_k    = type_kv;
+    cparams.type_v    = type_kv;
+    if (type_kv != GGML_TYPE_F16) {
+        // quantized and scaled V caches need flash attention
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
 
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (ctx == nullptr) {
@@ -86,6 +95,9 @@ int main(int argc, char ** argv) {
 
     // qwen35: hybrid attention + recurrent layers, supported (control)
     rc |= check_model(argv[2], true, "");
+
+    // the same model with a scaled FP8 KV cache: K/s and V/s are stored, which the solver does not undo
+    rc |= check_model(argv[2], false, "scaled_kv_type", GGML_TYPE_F8_E4M3);
 
     llama_backend_free();
 

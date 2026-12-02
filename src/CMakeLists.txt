@@ -69,7 +69,8 @@ target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
-target_link_libraries(llama PUBLIC ggml)
+find_package(Threads REQUIRED)
+target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
 # KV cache compaction (arXiv:2602.16284 Attention Matching)
 if (LLAMA_KV_COMPACTION)
@@ -94,6 +95,15 @@ if (LLAMA_KV_COMPACTION)
     # helpers with the same names (e.g. dot_row) that collide when batched into one unit
     set_source_files_properties(${LLAMA_KV_COMPACTION_SOURCES} llama-kv-compact-solver-metal.mm
         PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
+    # fork (modelai): prefill-Q capture and self-study still decode through the llama_batch /
+    # llama_decode API that upstream deprecated in #32306. llama_batch_ext needs explicit
+    # positions where llama_batch_get_one assigns them, so the migration is a behavior change
+    # of its own; until then keep -Werror builds (CI) from failing on it. TODO: migrate.
+    if (NOT MSVC)
+        set_property(SOURCE llama-kv-compact-prefill-q.cpp llama-kv-compact-self-study.cpp
+            APPEND PROPERTY COMPILE_OPTIONS -Wno-deprecated-declarations)
+    endif()
     target_compile_definitions(llama PUBLIC LLAMA_KV_COMPACTION)
 
     # Link Accelerate framework on macOS for LAPACK sgels (V2 solver core)
