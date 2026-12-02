@@ -201,6 +201,42 @@ void io_read_floats(llama_io_read_i & io, std::vector<float> & data) {
         io.read(data.data(), (size_t) n_elem * sizeof(float));
     }
 }
+// a beta is -inf (a masked entry) or a finite logit offset; real fits stay far below the bound, which
+// keeps beta finite after the ALiBi slope is divided out (llama_compacted_prefix_set_input_beta)
+constexpr float compacted_beta_max = 1e4f;
+
+bool beta_valid(float b) {
+    return b == -INFINITY || (std::isfinite(b) && std::fabs(b) <= compacted_beta_max);
+}
+
+// every element of rows of n_elem values of the given type is finite once converted to float
+bool payload_finite(const std::vector<uint8_t> & data, ggml_type type, uint32_t n_elem) {
+    if (data.empty() || n_elem == 0) {
+        return true;
+    }
+    const size_t row_size = ggml_row_size(type, n_elem);
+    if (row_size == 0 || data.size() % row_size != 0) {
+        return false;
+    }
+    const auto * traits = ggml_get_type_traits(type);
+    std::vector<float> row(n_elem);
+    for (size_t off = 0; off < data.size(); off += row_size) {
+        if (type == GGML_TYPE_F32) {
+            std::memcpy(row.data(), data.data() + off, size_t(n_elem) * sizeof(float));
+        } else if (traits != nullptr && traits->to_float != nullptr) {
+            traits->to_float(data.data() + off, row.data(), n_elem);
+        } else {
+            return false;
+        }
+        for (const float x : row) {
+            if (!std::isfinite(x)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 void llama_compacted_prefix_store::layer_storage::configure(uint32_t n_tokens) {
@@ -326,6 +362,21 @@ bool llama_compacted_prefix_store::sequence_state::set_execution_enabled(bool en
     int32_t n_zero_beta = 0;
     for (auto & layer : layers) {
         if (layer.n_compacted_tokens != n_tokens) {
+            return false;
+        }
+        // a compaction and a restored state both pass here. In a ubatch shared with other sequences the
+        // compacted K and V enter their attention and beta is added to their rows (masked with -inf), so
+        // a non-finite value, or a beta that overflows once the ALiBi slope is divided out, would reach
+        // their logits: refuse to run such a prefix
+        bool beta_ok = true;
+        for (const float b : layer.beta_data) {
+            beta_ok = beta_ok && beta_valid(b);
+        }
+        if (!beta_ok ||
+            !payload_finite(layer.k_data, layer.layout.type_k, layer.layout.n_embd_head_k) ||
+            !payload_finite(layer.v_data, layer.layout.type_v, layer.layout.n_embd_head_v)) {
+            LLAMA_LOG_WARN("%s: compacted prefix of layer %u holds a non-finite value or a beta beyond +/-%g; not enabled\n",
+                           __func__, layer.layout.layer_id, (double) compacted_beta_max);
             return false;
         }
         // Update per-layer zero-beta cache before execution begins.
@@ -854,10 +905,10 @@ bool llama_compacted_prefix_store::state_read(llama_io_read_i & io, llama_seq_id
                 throw std::runtime_error("compacted-prefix payload size mismatch during restore");
             }
             // beta is added to every row of a ubatch, also to the rows of other sequences (masked with
-            // -inf there): a NaN or +inf would reach their logits. -inf masks an entry and is valid.
+            // -inf there): a NaN, +inf or overflowing beta would reach their logits. -inf masks an entry.
             for (const float b : layer.beta_data) {
-                if (std::isnan(b) || b == INFINITY) {
-                    throw std::runtime_error("compacted-prefix restore: beta is NaN or +inf");
+                if (!beta_valid(b)) {
+                    throw std::runtime_error("compacted-prefix restore: beta is NaN, +inf or beyond the allowed range");
                 }
             }
         }

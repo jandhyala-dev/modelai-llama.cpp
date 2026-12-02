@@ -826,6 +826,48 @@ int test_negative_quantized_v_non_aligned() {
 
 } // namespace
 
+// one sequence's compacted payload enters the attention of the others in a shared ubatch: a non-finite
+// K or V value, or a beta beyond the bound, keeps the prefix from running
+static int test_payload_validation() {
+    int rc = 0;
+
+    llama_compacted_prefix_store store({
+        {
+            /* layer_id      = */ 0,
+            /* n_head_kv     = */ 1,
+            /* n_embd_head_k = */ 16,
+            /* n_embd_head_v = */ 16,
+            /* type_k        = */ GGML_TYPE_F16,
+            /* type_v        = */ GGML_TYPE_F16,
+        },
+    });
+    const ggml_fp16_t nan16 = ggml_fp32_to_fp16(NAN);
+    auto fresh = [&]() {
+        return store.configure_seq(0, 8, { 0, 1 }, 4);
+    };
+
+    if (!check(fresh() && store.set_execution(0, true), "a finite payload should run", rc)) return rc;
+
+    if (!check(fresh(), "configure_seq should succeed", rc)) return rc;
+    std::memcpy(store.get_seq(0)->layers[0].k_data.data() + 6, &nan16, sizeof(nan16));
+    if (!check(!store.set_execution(0, true), "a NaN in the compacted K should keep the prefix from running", rc)) return rc;
+
+    if (!check(fresh(), "configure_seq should succeed", rc)) return rc;
+    std::memcpy(store.get_seq(0)->layers[0].v_data.data() + 2, &nan16, sizeof(nan16));
+    if (!check(!store.set_execution(0, true), "a NaN in the compacted V should keep the prefix from running", rc)) return rc;
+
+    if (!check(fresh(), "configure_seq should succeed", rc)) return rc;
+    store.get_seq(0)->layers[0].beta_data[0] = 3e38f;
+    if (!check(!store.set_execution(0, true), "a beta beyond the bound should keep the prefix from running", rc)) return rc;
+
+    if (!check(fresh(), "configure_seq should succeed", rc)) return rc;
+    store.get_seq(0)->layers[0].beta_data[0] = -INFINITY;
+    store.get_seq(0)->layers[0].beta_data[1] = 25.0f;
+    if (!check(store.set_execution(0, true), "-inf (a masked entry) and an ordinary beta should run", rc)) return rc;
+
+    return rc;
+}
+
 int main() {
     if (const int rc = test_basic_shape_and_ops()) {
         return rc;
@@ -834,6 +876,9 @@ int main() {
         return rc;
     }
     if (const int rc = test_sequence_edge_cases()) {
+        return rc;
+    }
+    if (const int rc = test_payload_validation()) {
         return rc;
     }
     if (const int rc = test_range_and_bounds()) {
