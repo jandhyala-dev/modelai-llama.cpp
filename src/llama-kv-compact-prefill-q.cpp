@@ -296,7 +296,8 @@ bool llama_kv_compact_prefill_q_with_captured_state(
                             llama_kv_compact_fit_values(
                             entry.queries, entry.k, full_v,
                             compacted_k, beta, solver_opts,
-                            compacted_v);
+                            compacted_v) &&
+                            compacted_payload_representable(layout.type_v, compacted_v);
                 if (!v_ok) {
                     // Fall back to original V values at selected positions.
                     if (beta_ok && !llama_kv_compact_skip_cv_fit()) {
@@ -494,7 +495,8 @@ bool llama_kv_compact_refit_single_layer(
             llama_kv_compact_matrix compacted_v;
             if (!llama_kv_compact_fit_values(queries, full_k, full_v,
                                               compacted_k, beta, solver_opts,
-                                              compacted_v)) {
+                                              compacted_v) ||
+                !compacted_payload_representable(layout.type_v, compacted_v)) {
                 return false;
             }
             write_compacted_payload(dst_layer.v_data, layout.type_v,

@@ -1,9 +1,9 @@
 // Compaction support gate on generated models: architectures whose graph reads state that a
 // compacted prefix cannot provide must be refused, both by the gate and by the public API.
 //
-// usage: test-kv-compact-arch-gate <qwen4exp model> <qwen35 model>
+// usage: test-kv-compact-arch-gate <qwen4exp model> <qwen35 model> <deepseek2 model>
 //
-// also checks KV cache types the compacted prefix cannot serve (scaled FP8 K/V)
+// also checks caches the compacted prefix cannot serve: scaled FP8 K/V, and K-only (MLA) caches
 
 #include "llama.h"
 #include "src/llama-context.h"
@@ -81,8 +81,8 @@ static int check_model(const char * path, bool expect_supported, const std::stri
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s <qwen4exp model> <qwen35 model>\n", argv[0]);
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s <qwen4exp model> <qwen35 model> <deepseek2 model>\n", argv[0]);
         return 1;
     }
 
@@ -98,6 +98,9 @@ int main(int argc, char ** argv) {
 
     // the same model with a scaled FP8 KV cache: K/s and V/s are stored, which the solver does not undo
     rc |= check_model(argv[2], false, "scaled_kv_type", GGML_TYPE_F8_E4M3);
+
+    // deepseek2 (MLA): the cache has no V, and the K-only attention path has no compacted-prefix input
+    rc |= check_model(argv[3], false, "k_only_cache");
 
     llama_backend_free();
 

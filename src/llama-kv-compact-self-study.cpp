@@ -805,15 +805,8 @@ bool llama_kv_compact_self_study_from_live_kv(
                                 entry.queries, entry.k, full_v,
                                 compacted_k, beta, solver_opts,
                                 compacted_v);
-                    // Check fitted V for NaN/Inf
-                    if (v_fit_ok) {
-                        for (float val : compacted_v.data) {
-                            if (!std::isfinite(val)) {
-                                v_fit_ok = false;
-                                break;
-                            }
-                        }
-                    }
+                    // the fitted V must be finite, also once stored in the cache type
+                    v_fit_ok = v_fit_ok && compacted_payload_representable(layout.type_v, compacted_v);
                 }
 
                 if (!v_fit_ok) {
@@ -1344,14 +1337,8 @@ bool llama_kv_compact_chunked_self_study_from_live_kv(
                                 q_entry.queries, full_k, full_v,
                                 compacted_k, beta, solver_opts,
                                 compacted_v);
-                    if (v_fit_ok) {
-                        for (float val : compacted_v.data) {
-                            if (!std::isfinite(val)) {
-                                v_fit_ok = false;
-                                break;
-                            }
-                        }
-                    }
+                    // the fitted V must be finite, also once stored in the cache type
+                    v_fit_ok = v_fit_ok && compacted_payload_representable(layout.type_v, compacted_v);
                 }
 
                 if (!v_fit_ok) {

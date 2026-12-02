@@ -6,6 +6,7 @@
 
 #include "llama-kv-compact-solver.h"   // llama_kv_compact_matrix, ggml.h
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -53,6 +54,42 @@ static inline bool gather_matrix_rows(
 
 // ---- Quantised payload writer -----------------------------------------------
 
+// True when every value survives conversion to `type` as a finite number. A fitted payload
+// can be finite in F32 and still beyond what the cache type holds (F16 tops out at 65504):
+// stored, it turns into inf, and every attention row that reads it into NaN.
+static inline bool compacted_payload_representable(ggml_type type, const llama_kv_compact_matrix & rows) {
+    for (uint32_t r = 0; r < rows.rows; ++r) {
+        const float * src = rows.row(r);
+        for (uint32_t c = 0; c < rows.cols; ++c) {
+            if (!std::isfinite(src[c])) {
+                return false;
+            }
+        }
+    }
+    if (type == GGML_TYPE_F32) {
+        return true; // stored as is
+    }
+
+    const auto * traits = ggml_get_type_traits(type);
+    if (traits == nullptr || traits->from_float_ref == nullptr || traits->to_float == nullptr) {
+        return false;
+    }
+
+    std::vector<uint8_t> packed(ggml_row_size(type, rows.cols));
+    std::vector<float>   unpacked(rows.cols);
+
+    for (uint32_t r = 0; r < rows.rows; ++r) {
+        traits->from_float_ref(rows.row(r), packed.data(), rows.cols);
+        traits->to_float(packed.data(), unpacked.data(), rows.cols);
+        for (float x : unpacked) {
+            if (!std::isfinite(x)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // Write solver output (float rows) into the compacted prefix store's quantised
 // KV payload.  The n_head_kv parameter is accepted for call-site uniformity but
 // is not used in the computation.
@@ -67,10 +104,21 @@ static inline void write_compacted_payload(
     GGML_ASSERT(rows.rows == n_tokens);
     GGML_ASSERT(rows.cols == dim);
 
+    const size_t token_bytes = ggml_row_size(type, dim);
+
+    // F32 has no from_float_ref: an F32 cache stores the rows as they are
+    if (type == GGML_TYPE_F32) {
+        for (uint32_t token = 0; token < n_tokens; ++token) {
+            void * dst_ptr = dst.data() + (size_t(head) * n_tokens + token) * token_bytes;
+            std::memcpy(dst_ptr, rows.row(token), token_bytes);
+        }
+        (void) n_head_kv;
+        return;
+    }
+
     auto from_float = ggml_get_type_traits(type)->from_float_ref;
     GGML_ASSERT(from_float != nullptr);
 
-    const size_t token_bytes = ggml_row_size(type, dim);
     for (uint32_t token = 0; token < n_tokens; ++token) {
         void * dst_ptr = dst.data() + (size_t(head) * n_tokens + token) * token_bytes;
         from_float(rows.row(token), dst_ptr, dim);

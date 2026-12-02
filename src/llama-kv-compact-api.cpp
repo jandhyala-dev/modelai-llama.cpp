@@ -44,6 +44,10 @@ int32_t llama_kv_cache_compact(
         return -1;
     }
 
+    // llama_decode() can return before the backend has finished writing the KV cache, and
+    // compaction reads the cache from the host: wait for the in-flight work first
+    ctx->synchronize();
+
     auto * kv = get_kv_cache(ctx);
     if (!kv) {
         LLAMA_LOG_ERROR("%s: no KV cache available\n", __func__);

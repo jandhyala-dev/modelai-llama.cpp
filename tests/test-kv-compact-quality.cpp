@@ -215,7 +215,8 @@ int main(int argc, char ** argv) {
     std::printf("n_prefix_tokens=%u\n", stats.n_prefix_tokens);
     std::printf("n_selected_tokens=%u\n", stats.n_selected_tokens);
 
-    if (logits_cos < llama_kv_compact_thresholds::COS_2X) {
+    // written as !(x >= t): a NaN cosine compares false either way, and must fail
+    if (!(logits_cos >= llama_kv_compact_thresholds::COS_2X)) {
         llama_batch_free(batch);
         return fail("2x continuation-logit cosine should meet the 0.95 threshold");
     }
@@ -263,7 +264,7 @@ int main(int argc, char ** argv) {
         const float cos_4x = llama_kv_compact_cosine_similarity(baseline_logits, logits_4x);
         std::printf("  4x logit_cosine_similarity=%.6f (threshold >= 0.90)\n", cos_4x);
 
-        if (cos_4x < llama_kv_compact_thresholds::COS_4X) {
+        if (!(cos_4x >= llama_kv_compact_thresholds::COS_4X)) {
             llama_batch_free(batch);
             return fail("4x continuation-logit cosine should meet the 0.90 threshold");
         }
@@ -312,7 +313,7 @@ int main(int argc, char ** argv) {
         const float cos_8x = llama_kv_compact_cosine_similarity(baseline_logits, logits_8x);
         std::printf("  8x logit_cosine_similarity=%.6f (threshold >= 0.85)\n", cos_8x);
 
-        if (cos_8x < llama_kv_compact_thresholds::COS_8X) {
+        if (!(cos_8x >= llama_kv_compact_thresholds::COS_8X)) {
             llama_batch_free(batch);
             return fail("8x continuation-logit cosine should meet the 0.85 threshold");
         }

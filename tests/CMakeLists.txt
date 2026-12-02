@@ -275,7 +275,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(
         test-kv-compact-arch-gate
         LABEL main
-        ARGS "${MODEL_DIR}/qwen4exp-moe.gguf" "${MODEL_DIR}/qwen35-dense.gguf"
+        ARGS "${MODEL_DIR}/qwen4exp-moe.gguf" "${MODEL_DIR}/qwen35-dense.gguf" "${MODEL_DIR}/deepseek2-moe.gguf"
     )
     set_tests_properties(test-kv-compact-arch-gate PROPERTIES
         FIXTURES_REQUIRED generate-models
@@ -438,6 +438,21 @@ llama_build_and_test(test-kv-compact-quality.cpp LABEL "model" ARGS -m "${MODEL_
 target_include_directories(test-kv-compact-quality PRIVATE ${PROJECT_SOURCE_DIR})
 set_tests_properties(test-kv-compact-quality PROPERTIES FIXTURES_REQUIRED test-download-model)
 
+# the same quality bar for the pipelines that fit beta and V (the default run above is select, zero beta).
+# nonuniform is left out: it cannot compact this prompt at 4x (pre-existing, tracked in docs/BUGS-AND-FIXES.md)
+foreach(mode SOLVER OMP CHUNKED ON_POLICY)
+    string(TOLOWER "${mode}" mode_name)
+    string(REPLACE "_" "-" mode_name "${mode_name}")
+    llama_test(test-kv-compact-quality NAME test-kv-compact-quality-${mode_name} LABEL "model" ARGS -m "${MODEL_DEST}")
+    set_tests_properties(test-kv-compact-quality-${mode_name} PROPERTIES
+        ENVIRONMENT "USE_${mode}=1"
+        FIXTURES_REQUIRED test-download-model)
+endforeach()
+
+# an F32 KV cache: the compacted rows are stored without conversion (F32 has no from_float_ref)
+llama_test(test-kv-compact-quality NAME test-kv-compact-quality-f32-cache LABEL "model" ARGS -m "${MODEL_DEST}" -ctk f32 -ctv f32)
+set_tests_properties(test-kv-compact-quality-f32-cache PROPERTIES FIXTURES_REQUIRED test-download-model)
+
 llama_build_and_test(test-kv-compact-quality-multi.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
 target_include_directories(test-kv-compact-quality-multi PRIVATE ${PROJECT_SOURCE_DIR})
 set_tests_properties(test-kv-compact-quality-multi PROPERTIES FIXTURES_REQUIRED test-download-model)
@@ -457,6 +472,22 @@ set_tests_properties(test-kv-compact-parallel-slots PROPERTIES FIXTURES_REQUIRED
 llama_build_and_test(test-kv-compact-quality-gate.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
 target_include_directories(test-kv-compact-quality-gate PRIVATE ${PROJECT_SOURCE_DIR})
 set_tests_properties(test-kv-compact-quality-gate PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+# compacted-prefix beta enters the logits after the softmax scale, as the solver fits it
+llama_build_and_test(test-kv-compact-beta-units.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
+target_include_directories(test-kv-compact-beta-units PRIVATE ${PROJECT_SOURCE_DIR})
+set_tests_properties(test-kv-compact-beta-units PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+# the same identities on generated models, one per attention input that carries a compacted prefix:
+# KV cache with GQA, iSWA, hybrid (attention + recurrent), hybrid iSWA, and ALiBi
+# (uses internal functions, which Windows shared builds do not export)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    foreach(arch llama-dense gemma3-dense qwen35-dense inkling2-moe bloom-dense)
+        llama_test(test-kv-compact-beta-units NAME test-kv-compact-beta-units-${arch} LABEL main
+            ARGS -m "${MODEL_DIR}/${arch}.gguf")
+        set_tests_properties(test-kv-compact-beta-units-${arch} PROPERTIES FIXTURES_REQUIRED generate-models)
+    endforeach()
+endif()
 
 # F-C-12: register model-dependent tests (previously built but never registered)
 llama_build_and_test(test-kv-compact-workload.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
@@ -539,7 +570,7 @@ foreach(t
         test-state-restore-compacted-prefix test-kv-compacted-prefix-pack test-kv-compact-quality
         test-kv-compact-quality-multi test-kv-compact-pipeline-integration test-kv-compact-exhaustion
         test-kv-compact-parallel-slots test-kv-compact-quality-gate test-kv-compact-workload
-        test-kv-compact-longctx test-kv-compacted-prefix-perf)
+        test-kv-compact-longctx test-kv-compacted-prefix-perf test-kv-compact-beta-units)
     if (TARGET ${t} AND NOT MSVC)
         target_compile_options(${t} PRIVATE -Wno-deprecated-declarations)
     endif()

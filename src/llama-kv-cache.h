@@ -521,6 +521,8 @@ private:
     bool compacted_prefix_runtime_supported() const;
     // true if any layer stores K or V in a scaled type (FP8); K-only (MLA) layers have no V tensor
     bool compacted_prefix_has_scaled_kv() const;
+    // true if any layer has no V tensor (MLA): the K-only attention path has no compacted-prefix input
+    bool compacted_prefix_has_k_only_layers() const;
     bool compacted_prefix_stream_owned_by_seq(uint32_t strm, llama_seq_id seq_id, std::vector<uint32_t> & live_cell_idxs) const;
     void compacted_prefix_pack_stream_tensors(uint32_t strm, const std::vector<uint32_t> & live_cell_idxs);
 #endif // LLAMA_KV_COMPACTION

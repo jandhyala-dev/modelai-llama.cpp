@@ -49,6 +49,7 @@ static compacted_prefix_concat_result build_compacted_prefix_concat(
         ggml_tensor * v,
         ggml_tensor * kq_b,
         ggml_tensor * kq_mask,
+        float kq_scale,
         int il) {
     ggml_context * ctx0 = gctx.ctx0;
     const auto & hparams = gctx.hparams;
@@ -100,28 +101,24 @@ static compacted_prefix_concat_result build_compacted_prefix_concat(
         if (cparams.flash_attn && kq_b_combined == nullptr && kq_mask_combined->type != GGML_TYPE_F16) {
             kq_mask_combined = ggml_cast(ctx0, kq_mask_combined, GGML_TYPE_F16);
         }
-    } else if (kq_b) {
-        GGML_ASSERT(kq_b->ne[1] == compacted->kq_b->ne[1] && "compacted-prefix kq_b concat does not support broadcast token dimensions");
-        GGML_ASSERT(kq_b->ne[2] == compacted->kq_b->ne[2] && "compacted-prefix kq_b concat requires matching head dimensions");
-        GGML_ASSERT(kq_b->ne[3] == compacted->kq_b->ne[3] && "compacted-prefix kq_b concat requires matching stream dimensions");
-        kq_b_combined = ggml_concat(ctx0, compacted->kq_b, kq_b, 0);
     } else {
-        // No live kq_b but compacted prefix has one: create a zero tensor for the live portion.
-        // m-20 fix: 3 graph nodes (view + scale + repeat) instead of the original 4 (view + cont + scale + repeat).
-        // The ggml_cont was unnecessary — a 1-element ggml_view_1d at offset 0 is already contiguous.
-        ggml_tensor * live_kq_b_shape = ggml_new_tensor_4d(
-                ctx0,
-                GGML_TYPE_F32,
-                live_n_kv,
-                compacted->kq_b->ne[1],
-                compacted->kq_b->ne[2],
-                compacted->kq_b->ne[3]);
-        ggml_tensor * zero_scalar = ggml_scale(
-                ctx0,
-                ggml_view_1d(ctx0, compacted->kq_b, 1, 0),
-                0.0f);
-        ggml_tensor * live_kq_b_zero = ggml_repeat(ctx0, zero_scalar, live_kq_b_shape);
-        kq_b_combined = ggml_concat(ctx0, compacted->kq_b, live_kq_b_zero, 0);
+        GGML_ASSERT(compacted->kq_b != nullptr && "non-zero compacted-prefix beta without a kq_b input");
+
+        // Beta is fitted as a logit added after the softmax scale (logit = kq_scale*(q.k) + beta,
+        // see llama_kv_compact_fit_beta), but build_attn_mha adds kq_b to q.k before scaling,
+        // so divide it by kq_scale. Only the compacted part: a live kq_b keeps its own meaning.
+        ggml_tensor * compacted_kq_b = ggml_scale(ctx0, compacted->kq_b, 1.0f/kq_scale);
+
+        if (kq_b) {
+            GGML_ASSERT(kq_b->ne[1] == compacted->kq_b->ne[1] && "compacted-prefix kq_b concat does not support broadcast token dimensions");
+            GGML_ASSERT(kq_b->ne[2] == compacted->kq_b->ne[2] && "compacted-prefix kq_b concat requires matching head dimensions");
+            GGML_ASSERT(kq_b->ne[3] == compacted->kq_b->ne[3] && "compacted-prefix kq_b concat requires matching stream dimensions");
+            kq_b_combined = ggml_concat(ctx0, compacted_kq_b, kq_b, 0);
+        } else {
+            // No live kq_b: the live keys get zeros. Pad rather than derive the zeros from beta:
+            // beta may be -inf (masked entries), and -inf * 0 is NaN.
+            kq_b_combined = ggml_pad(ctx0, compacted_kq_b, live_n_kv, 0, 0, 0);
+        }
     }
 
     gctx.cb(k, "k_compacted_plus_live", il);
@@ -757,16 +754,22 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
 
-    if (compacted_prefix_active) {
-        GGML_ASSERT(compacted_kq_mask);
-        mctx->set_input_compacted_prefix_mask(compacted_kq_mask, ubatch, cparams.causal_attn);
+    set_input_compacted_prefix(mctx, ubatch);
+}
 
-        for (auto & layer : compacted_prefix_layers) {
-            mctx->set_input_compacted_prefix_k(layer.k, layer.il);
-            mctx->set_input_compacted_prefix_v(layer.v, layer.il);
-            if (layer.kq_b) {
-                mctx->set_input_compacted_prefix_kq_b(layer.kq_b, layer.il);
-            }
+void llm_graph_input_attn_kv::set_input_compacted_prefix(const llama_kv_cache_context * attn, const llama_ubatch * ubatch) const {
+    if (!compacted_prefix_active) {
+        return;
+    }
+
+    GGML_ASSERT(compacted_kq_mask);
+    attn->set_input_compacted_prefix_mask(compacted_kq_mask, ubatch, cparams.causal_attn);
+
+    for (const auto & layer : compacted_prefix_layers) {
+        attn->set_input_compacted_prefix_k(layer.k, layer.il);
+        attn->set_input_compacted_prefix_v(layer.v, layer.il);
+        if (layer.kq_b) {
+            attn->set_input_compacted_prefix_kq_b(layer.kq_b, layer.il);
         }
     }
 }
@@ -972,16 +975,22 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
 
     mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
 
-    if (compacted_prefix_active) {
-        GGML_ASSERT(compacted_kq_mask);
-        mctx->get_base()->set_input_compacted_prefix_mask(compacted_kq_mask, ubatch, cparams.causal_attn);
+    set_input_compacted_prefix(mctx, ubatch);
+}
 
-        for (auto & layer : compacted_prefix_layers) {
-            mctx->get_base()->set_input_compacted_prefix_k(layer.k, layer.il);
-            mctx->get_base()->set_input_compacted_prefix_v(layer.v, layer.il);
-            if (layer.kq_b) {
-                mctx->get_base()->set_input_compacted_prefix_kq_b(layer.kq_b, layer.il);
-            }
+void llm_graph_input_attn_kv_iswa::set_input_compacted_prefix(const llama_kv_cache_iswa_context * attn, const llama_ubatch * ubatch) const {
+    if (!compacted_prefix_active) {
+        return;
+    }
+
+    GGML_ASSERT(compacted_kq_mask);
+    attn->get_base()->set_input_compacted_prefix_mask(compacted_kq_mask, ubatch, cparams.causal_attn);
+
+    for (const auto & layer : compacted_prefix_layers) {
+        attn->get_base()->set_input_compacted_prefix_k(layer.k, layer.il);
+        attn->get_base()->set_input_compacted_prefix_v(layer.v, layer.il);
+        if (layer.kq_b) {
+            attn->get_base()->set_input_compacted_prefix_kq_b(layer.kq_b, layer.il);
         }
     }
 }
@@ -1455,6 +1464,9 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
 
+    // fork (modelai): the attention layers read the compacted prefix from these inputs
+    inp_attn->set_input_compacted_prefix(mctx->get_attn(), ubatch);
+
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
     if (inp_rs->s_copy) {
@@ -1472,6 +1484,11 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_hybrid_context *>(params.mctx);
 
     this->mctx = mctx;
+
+    // fork (modelai): a graph with a compacted prefix is rebuilt every time, as for llm_graph_input_attn_kv
+    if (inp_attn->has_compacted_prefix() || mctx->get_attn()->compacted_prefix_active()) {
+        return false;
+    }
 
     bool res = true;
 
@@ -1548,6 +1565,9 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
         attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
 
+    // fork (modelai): the base attention layers read the compacted prefix from these inputs
+    inp_attn->set_input_compacted_prefix(attn_ctx, ubatch);
+
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
@@ -1575,6 +1595,11 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     const auto * mctx = static_cast<const llama_memory_hybrid_iswa_context *>(params.mctx);
 
     this->mctx = mctx;
+
+    // fork (modelai): a graph with a compacted prefix is rebuilt every time, as for llm_graph_input_attn_kv_iswa
+    if (inp_attn->has_compacted_prefix() || mctx->get_attn()->get_base()->compacted_prefix_active()) {
+        return false;
+    }
 
     bool res = true;
 
@@ -3649,7 +3674,7 @@ ggml_tensor * llm_graph_context::build_attn(
         const bool layer_zb = inp->mctx->compacted_prefix_layer_zero_beta(il);
         const bool zero_beta = inp->compacted_prefix_is_zero_beta || layer_zb;
 
-        const auto r = build_compacted_prefix_concat(*this, inp, layer_zb, zero_beta, k, v, kq_b, kq_mask, il);
+        const auto r = build_compacted_prefix_concat(*this, inp, layer_zb, zero_beta, k, v, kq_b, kq_mask, kq_scale, il);
         k              = r.k;
         v              = r.v;
         kq_b_combined  = r.kq_b_combined;
@@ -3975,7 +4000,7 @@ ggml_tensor * llm_graph_context::build_attn(
         const bool layer_zb = mctx_cur->compacted_prefix_layer_zero_beta(il);
         const bool zero_beta = inp->compacted_prefix_is_zero_beta || layer_zb;
 
-        const auto r = build_compacted_prefix_concat(*this, inp, layer_zb, zero_beta, k, v, kq_b, kq_mask_combined, il);
+        const auto r = build_compacted_prefix_concat(*this, inp, layer_zb, zero_beta, k, v, kq_b, kq_mask_combined, kq_scale, il);
         k              = r.k;
         v              = r.v;
         kq_b_combined  = r.kq_b_combined;
@@ -4216,6 +4241,30 @@ llm_graph_input_attn_kv_msa * llm_graph_context::build_attn_inp_kv_msa(bool msa_
 // TODO: maybe separate the inner implementation into a separate function
 //       like with the non-sliding window equivalent
 //       once sliding-window hybrid caches are a thing.
+// fork (modelai): the compacted-prefix inputs of the base (non-SWA) layers of an iSWA attention input
+static void build_attn_inp_compacted_prefix_iswa(
+           ggml_context * ctx0,
+           llm_graph_input_attn_kv_iswa * inp,
+     const llama_kv_cache_context * base,
+     const llama_ubatch & ubatch,
+    const llama_cparams & cparams) {
+    if (!base->compacted_prefix_active()) {
+        return;
+    }
+
+    const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+    GGML_ASSERT(n_stream == 1 && "iSWA compacted-prefix execution currently supports a single attention stream");
+
+    inp->compacted_prefix_active       = true;
+    inp->compacted_prefix_is_zero_beta = base->compacted_prefix_zero_beta();
+    inp->compacted_prefix_n_tokens     = base->compacted_prefix_n_tokens();
+
+    inp->compacted_kq_mask = ggml_new_tensor_4d(
+            ctx0, GGML_TYPE_F32,
+            inp->compacted_prefix_n_tokens, ubatch.n_tokens / n_stream, 1, n_stream);
+    ggml_set_input(inp->compacted_kq_mask);
+}
+
 llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_iswa_context *>(mctx);
 
@@ -4227,21 +4276,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
 
-        if (mctx_cur->get_base()->compacted_prefix_active()) {
-            const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
-            GGML_ASSERT(n_stream == 1 && "iSWA compacted-prefix execution currently supports a single attention stream");
-
-            const bool zero_beta = mctx_cur->get_base()->compacted_prefix_zero_beta();
-
-            inp->compacted_prefix_active = true;
-            inp->compacted_prefix_is_zero_beta = zero_beta;
-            inp->compacted_prefix_n_tokens = mctx_cur->get_base()->compacted_prefix_n_tokens();
-
-            inp->compacted_kq_mask = ggml_new_tensor_4d(
-                    ctx0, GGML_TYPE_F32,
-                    inp->compacted_prefix_n_tokens, ubatch.n_tokens / n_stream, 1, n_stream);
-            ggml_set_input(inp->compacted_kq_mask);
-        }
+        build_attn_inp_compacted_prefix_iswa(ctx0, inp.get(), mctx_cur->get_base(), ubatch, cparams);
     }
 
     {
@@ -4544,6 +4579,9 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
         inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
 
         inp_attn->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+
+        // fork (modelai): without this the base layers never see the compacted prefix
+        build_attn_inp_compacted_prefix_iswa(ctx0, inp_attn.get(), attn_ctx->get_base(), ubatch, cparams);
     }
 
     {

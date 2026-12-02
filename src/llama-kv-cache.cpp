@@ -1393,6 +1393,9 @@ std::string llama_kv_cache::compaction_unsupported_reason() const {
     if (compacted_prefix_has_scaled_kv()) {
         return "scaled_kv_type";
     }
+    if (compacted_prefix_has_k_only_layers()) {
+        return "k_only_cache";
+    }
     if (hparams.ple_ngram_size > 1) {
         return "ngram_token_history";
     }
@@ -1459,6 +1462,15 @@ bool llama_kv_cache::compacted_prefix_has_scaled_kv() const {
     return false;
 }
 
+bool llama_kv_cache::compacted_prefix_has_k_only_layers() const {
+    for (const auto & layer : layers) {
+        if (layer.v == nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool llama_kv_cache::compacted_prefix_runtime_supported() const {
     // Check instance-level SWA config, not model-level hparams.
     // When used as kv_base inside llama_kv_cache_iswa, this instance has
@@ -1494,6 +1506,16 @@ bool llama_kv_cache::compacted_prefix_runtime_supported() const {
         static std::atomic<bool> warned_scaled{false};
         if (!warned_scaled.exchange(true)) {
             LLAMA_LOG_WARN("%s: compacted prefix not supported for scaled (FP8) KV cache types\n", __func__);
+        }
+        return false;
+    }
+
+    // K-only caches (MLA): attention reads V from the cached K through the K-only graph path, which
+    // has no compacted-prefix input, so a compacted prefix would be dropped without a word
+    if (compacted_prefix_has_k_only_layers()) {
+        static std::atomic<bool> warned_k_only{false};
+        if (!warned_k_only.exchange(true)) {
+            LLAMA_LOG_WARN("%s: compacted prefix not supported for K-only (MLA) KV caches\n", __func__);
         }
         return false;
     }

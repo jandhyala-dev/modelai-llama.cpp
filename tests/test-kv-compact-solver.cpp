@@ -1,4 +1,5 @@
 #include "src/llama-kv-compact-select.h"
+#include "src/llama-kv-compact-shared.h"
 #include "src/llama-kv-compact-solver.h"
 #include "kv-compact-test-helpers.h"
 #include "kv-compact-thresholds.h"
@@ -19,6 +20,27 @@ static const std::string test_prefix = "test-kv-compact-solver";
 
 int main() {
     int rc = 0;
+
+    {
+        // a fitted payload is only usable if it stays finite once stored in the cache type
+        llama_kv_compact_matrix m(2, 32);
+        for (auto & x : m.data) {
+            x = 1.5f;
+        }
+        if (!check(test_prefix, compacted_payload_representable(GGML_TYPE_F16, m), "ordinary values should be representable in F16", rc)) return rc;
+
+        m(1, 3) = 70000.0f; // beyond the F16 maximum of 65504
+        if (!check(test_prefix, !compacted_payload_representable(GGML_TYPE_F16, m), "a value beyond 65504 should not be representable in F16", rc)) return rc;
+        if (!check(test_prefix,  compacted_payload_representable(GGML_TYPE_F32, m), "the same value should be representable in F32", rc)) return rc;
+        if (!check(test_prefix,  compacted_payload_representable(GGML_TYPE_BF16, m), "the same value should be representable in BF16", rc)) return rc;
+        if (!check(test_prefix,  compacted_payload_representable(GGML_TYPE_Q8_0, m), "Q8_0 should hold it through its F16 block scale (70000/127)", rc)) return rc;
+
+        m(1, 3) = 1.0e7f; // Q8_0 block scale 1e7/127 overflows F16
+        if (!check(test_prefix, !compacted_payload_representable(GGML_TYPE_Q8_0, m), "a Q8_0 block whose scale overflows F16 should not be representable", rc)) return rc;
+
+        m(1, 3) = NAN;
+        if (!check(test_prefix, !compacted_payload_representable(GGML_TYPE_F32, m), "NaN should never be representable", rc)) return rc;
+    }
 
     {
         const std::vector<float> scores = { 0.1f, 0.9f, 0.3f, 0.8f };

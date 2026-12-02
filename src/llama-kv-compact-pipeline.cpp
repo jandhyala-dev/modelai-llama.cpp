@@ -240,7 +240,8 @@ bool llama_kv_compact_fit_from_live_kv(
                             llama_kv_compact_fit_values(
                             entry.queries, entry.k, full_v,
                             compacted_k, beta, solver_opts,
-                            compacted_v);
+                            compacted_v) &&
+                            compacted_payload_representable(layout.type_v, compacted_v);
                 if (!v_ok) {
                     // NaN guard / no-cv ablation: fall back to original V at selected positions.
                     if (beta_ok && !llama_kv_compact_skip_cv_fit()) {
@@ -467,7 +468,8 @@ bool llama_kv_compact_omp_from_live_kv(
                             llama_kv_compact_fit_values(
                             entry.queries, entry.k, full_v,
                             compacted_k, beta, solver_opts,
-                            compacted_v);
+                            compacted_v) &&
+                            compacted_payload_representable(layout.type_v, compacted_v);
                 if (!v_ok) {
                     if (beta_ok && !llama_kv_compact_skip_cv_fit()) {
                         LLAMA_LOG_WARN("%s: V fitting failed for layer %zu head %u — using original V\n",
@@ -1002,7 +1004,8 @@ bool llama_kv_compact_nonuniform_from_live_kv(
                            !llama_kv_compact_fit_values(
                             hd.queries, hd.k, full_v,
                             compacted_k, beta, solver_opts,
-                            compacted_v)) {
+                            compacted_v) ||
+                           !compacted_payload_representable(layout.type_v, compacted_v)) {
                     if (!llama_kv_compact_skip_cv_fit()) {
                         LLAMA_LOG_WARN("%s: V fitting failed for layer %zu head %u — using original V\n",
                                        __func__, li, head);
@@ -1343,7 +1346,8 @@ bool llama_kv_compact_chunked_from_live_kv(
                             llama_kv_compact_fit_values(
                             queries, full_k, full_v,
                             compacted_k, beta, solver_opts,
-                            compacted_v);
+                            compacted_v) &&
+                            compacted_payload_representable(layout.type_v, compacted_v);
                 if (!v_ok) {
                     if (beta_ok && !llama_kv_compact_skip_cv_fit()) {
                         LLAMA_LOG_WARN("%s: V fitting failed for layer %zu head %u — using original V\n",

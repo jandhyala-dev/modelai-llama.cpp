@@ -391,6 +391,10 @@ public:
 
     bool has_compacted_prefix() const { return compacted_prefix_active; }
 
+    // fork (modelai): uploads the compacted-prefix inputs through `attn`; a hybrid memory input
+    // owns this attention input and passes its own, current, attention context
+    void set_input_compacted_prefix(const llama_kv_cache_context * attn, const llama_ubatch * ubatch) const;
+
     compacted_prefix_layer_input * ensure_compacted_prefix_layer(
             ggml_context * ctx,
             int32_t il,
@@ -568,6 +572,9 @@ public:
 
     bool has_compacted_prefix() const { return compacted_prefix_active; }
     ggml_tensor * get_compacted_kq_mask() const { return compacted_kq_mask; }
+
+    // fork (modelai): as llm_graph_input_attn_kv::set_input_compacted_prefix, for the base cache of `attn`
+    void set_input_compacted_prefix(const llama_kv_cache_iswa_context * attn, const llama_ubatch * ubatch) const;
 
     // Compacted prefix layer tensors for base (non-SWA) layers.
     using compacted_prefix_layer_input = llm_graph_input_attn_kv::compacted_prefix_layer_input;
