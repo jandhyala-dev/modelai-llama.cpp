@@ -813,6 +813,7 @@ Each hazard class below has caused a real bug in this fork (details in `docs/BUG
 | Units where a fork value enters upstream math | Compacted-prefix beta was fitted after the softmax scale but added before it (beta/sqrt(d) at runtime); upstream later moved the bias after the scale and multiplies it by ALiBi slopes | Trace the value into the softmax: before or after the scale, softcap, and ALiBi slope; `test-kv-compact-beta-units` on a RoPE and an ALiBi model |
 | Zeros derived from values that can be -inf | Live-key bias built as `beta[0] * 0`: NaN whenever beta[0] = -inf | 3k: build zeros with `ggml_pad`/fill, never by scaling data |
 | Host reads after asynchronous backend work | `llama_kv_cache_compact()` read a partly written cache on Metal: nondeterministic logits | Every host read of backend tensors synchronizes first; run the same case twice in one process and require identical output |
+| Host writes to data another request's decode may still use | A reclaim packed a shared cache, moving another slot's cells while its prefill ran; `/compact` did not synchronize | Synchronize before host writes to shared backend data, or do not move what others own; test with an unsynchronized decode of another sequence in flight |
 | Graph inputs created but never uploaded | Hybrid memory inputs created the compacted-prefix inputs but never set them; the hybrid iSWA builder never created them | For every input a change creates, find the `set_input` and `can_reuse` of every input class that can own it (plain, iSWA, hybrid, hybrid iSWA) |
 | Values beyond the storage type | Fitted V beyond F16's 65504 stored as inf; F32 caches have no `from_float_ref` | Round-trip every payload through its storage type; test F16, BF16, F32 and a quantized type |
 | Thresholds that NaN passes | `if (cos < t) fail` passed a NaN cosine | Write `if (!(x >= t)) fail`; feed one NaN through every quality check |
@@ -922,7 +923,7 @@ None. The four compaction failures listed after the 2026-12 sync were fixed in `
 - B4 checks where fork lines land, not only that they survive.
 - Appendix A: hazard rows for value units entering upstream math, zeros derived from -inf, host reads after asynchronous work, inputs created but never uploaded, values beyond the storage type, NaN-blind thresholds, and features accepted where the graph cannot honor them.
 - B8 also audits workflows enabled at the repository level before `upstream-master` is pushed: that branch keeps upstream's workflow files, and five of them run on any branch push.
-- The known-failure table is empty after `a74ef05a5`; Appendix A has rows for replacements still read before cleanup, features that run only in some batch shapes, and tests that pass because a feature is off.
+- The known-failure table is empty after `a74ef05a5`; Appendix A has rows for replacements still read before cleanup, features that run only in some batch shapes, tests that pass because a feature is off, and host writes to data another request's decode may still use.
 
 **2026-12-01**, based on the 2026-04-12 protocol:
 - Added: implementer pre-flight, evidence standard, reviewer independence, independent risk list (0b), coverage ledger (0c), and the no-rationalization rule.

@@ -4,7 +4,7 @@ This document tracks every bug discovered, investigated, and fixed in modelai-ll
 
 We believe transparency about bugs is a quality signal, not a weakness. Every entry below was found through adversarial testing, fixed with a root-cause analysis, and verified with regression tests.
 
-**Total: 34 fix commits across 56 distinct bugs (36 Critical/Major, 20 Minor/Infra).**
+**Total: 35 fix commits across 57 distinct bugs (36 Critical/Major, 21 Minor/Infra).**
 
 ---
 
@@ -414,7 +414,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 |-------|-------|
 | **Severity** | Critical (corrupted compacted prefix) |
 | **Status** | Fixed |
-| **Affected** | Library callers that compact right after `llama_decode()` on an asynchronous backend (Metal, CUDA) without reading logits first. The server was not affected: it synchronizes before compacting. |
+| **Affected** | Library callers that compact right after `llama_decode()` on an asynchronous backend (Metal, CUDA) without reading logits first; and the server, whose `/compact` did not synchronize either (fixed in f564acde5: the server does not synchronize after a prefill without outputs, so another slot's decode could still be running). |
 | **Commit** | `c11cfd786` |
 
 **What happened:** `llama_decode()` can return while the backend still writes the KV cache, and compaction reads the cache from the host. On Metal the compacted prefix picked up partly written K/V, and the same run gave different logits from one execution to the next.
@@ -524,7 +524,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **What happened:** `compacted_prefix_reclaim_live_kv()` packed the stream only if every used cell belonged to the compacted sequence and returned false otherwise. The server reported `"reclaimed": false` and left compaction on, so the slot attended its prefix twice; the library API ignored the result. `test-kv-compact-parallel-slots` failed on it (a known failure since 2026-06).
 
-**Fix:** The reclaim removes the sequence from the cells of its replaced range (a cell shared with another sequence stays for it) and packs the stream's remaining cells, of every sequence, to its front. It refuses only while a K-shift is pending, and the library API logs that. `test-kv-compact-shared-cache` checks that seq 0 keeps exactly its live suffix, seq 1 all of its cells, and that both decode as when alone.
+**Fix:** The reclaim removes the sequence from the cells of its replaced range (a cell shared with another sequence stays for it). In a stream other sequences share, it frees the cells in place; only a stream the sequence owns is packed to its front, as before. (An intermediate version, `a74ef05a5`, packed shared streams too: that moved other slots' cells while their decode could still be in flight, and copied every cell of the cache; the independent review caught it before release, and f564acde5 frees in place and makes `/compact` synchronize first.) It refuses only while a K-shift is pending, and the library API logs that. `test-kv-compact-shared-cache` checks that seq 0 keeps exactly its live suffix, seq 1 all of its cells, that both decode as when alone, and that a reclaim during another sequence's unsynchronized decode leaves it intact (0.37 with the packing version).
 
 ---
 
@@ -539,7 +539,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **What happened:** The compacted prefix runs only in a ubatch of a single sequence, but a unified cache split batches with `split_simple` (and a multi-stream cache with `split_equal`), which put tokens of several slots in one ubatch. For those ubatches the compacted prefix was skipped, and after a reclaim the slot attended only its live suffix.
 
-**Fix:** When a batch has tokens of a sequence that runs a compacted prefix, `init_batch` of every memory type (KV cache, iSWA, hybrid, hybrid iSWA) splits it by sequence. `test-kv-compact-shared-cache` decodes a batch with a token of each sequence; with the split disabled seq 0 differs by 0.118, with it the logits are identical.
+**Fix:** On a unified cache (one attention stream) the compacted prefix of one sequence now runs in a ubatch shared with other sequences: their rows get -inf on its columns. `init_batch` of every memory type (KV cache, iSWA, hybrid, hybrid iSWA) splits by sequence only for a batch with two sequences that run a compacted prefix, or on a multi-stream cache. (`a74ef05a5` split every such batch by sequence, which made each slot's decode several times slower while one slot was compacted; f564acde5.) `test-kv-compact-shared-cache` decodes a batch with a token of each sequence, with one and with two compacted sequences and on a multi-stream cache, and compares it with the same tokens decoded one sequence at a time (0.20 with the shared ubatch disabled); it runs on stories15M and on generated llama, gemma3 (iSWA), qwen35 (hybrid) and lfm3 (hybrid iSWA) models.
 
 ---
 
@@ -554,7 +554,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **What happened:** The sequence's last position was the highest kept token, and removing a tail that held the live-suffix boundary reset the boundary to -1. The next token, at the original next position, failed the batch check `Y = X + 1` (`decode: failed to initialize batch`). On the server, chat → `/compact` → next chat returned HTTP 500 "Invalid input batch". `test-kv-compact-quality-multi` failed on it (a known failure since 2026-06), and `test_compact_continue_after_chat` passed only because the endpoint was not enabled in its fixture.
 
-**Fix:** The compacted range bounds the sequence: its last position is at least `live_suffix_pos0 - 1`, and removing a tail that holds the boundary moves the boundary to the start of the removed range. `test_compact_continue_after_chat` (HTTP 500 with the old rules, 200 now), `test-kv-compact-quality-multi`, and the store unit test (`test_range_and_bounds`).
+**Fix:** The compacted range bounds the sequence: its last position is at least `live_suffix_pos0 - 1`, and removing a tail that holds the boundary moves the boundary to the start of the removed range; removing a range that holds `range_pos0` moves it past that range, so a context shift keeps the replaced cells hidden (f564acde5). `test_compact_continue_after_chat` (HTTP 500 with the old rules, 200 now), `test-kv-compact-quality-multi`, and the store unit test (`test_range_and_bounds`).
 
 ---
 
@@ -569,7 +569,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **What happened:** The pipelines compact `[p0, live_suffix_pos0)`, but the reclaim kept only cells at or after `live_suffix_pos0`, so the tokens before `p0`, which no compacted token stands for, were deleted.
 
-**Fix:** The compacted state stores `range_pos0` (saved states are version 3; version 2 still loads); the reclaim and the mask leave cells below it alone. `test-kv-compact-shared-cache` checks `p0 = 16` against an oracle that does not use the compaction code: `select` with zero beta equals the uncompacted cache with the dropped tokens removed (max difference 7e-6 after the reclaim; 0.061 with the range ignored).
+**Fix:** The compacted state stores `range_pos0` (saved states are version 3; a version 2 state takes it from its first kept position, which leaves live cells below a `p0 > 0` visible); the reclaim and the mask leave cells below it alone. `/compact` computes its target and reports `original_tokens` and `compression_ratio` from `[p0, live_suffix_pos0)`, and rejects a `p0` at or after the live suffix (f564acde5). `test-kv-compact-shared-cache` checks `p0 = 16` against an oracle that does not use the compaction code: `select` with zero beta equals the uncompacted cache with the dropped tokens removed (max difference 7e-6 after the reclaim; 0.061 with the range ignored).
 
 ---
 
@@ -666,6 +666,10 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 ### The Web UI Version Came From the Fork's Commit Count
 
 **Commit:** `5ee193d9c` | The prebuilt UI was requested as `b<fork commit count>` (b13291), which upstream never publishes, so it always fell back to `latest`, which can be newer than the server. It is now `b<commit count of the upstream base>` (b12930), the merge-base with `upstream-master`, which `/props` also reports as the upstream base.
+
+### Fixes From the Independent Review of `a74ef05a5`
+
+**Commit:** `f564acde5` | Besides the entries above: `seq_add` aborted when a shift took only `range_pos0` below 0 (it is a threshold and now clamps at 0); in a shallow clone the web UI version was the shallow commit count (the build number is now skipped there); `include/llama.h` still described the `OFF` build, and its stub file was dead; the shared-cache test now also runs on generated iSWA, hybrid and hybrid iSWA models.
 
 ### Documentation Described `select` as Attention-Score Selection
 
