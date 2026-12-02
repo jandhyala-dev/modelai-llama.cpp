@@ -888,6 +888,7 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
 
 ### B8. CI workflow audit
 - `git ls-files .github/workflows | grep -vE '\.disabled$' | grep -v '/modelai-'` prints nothing. Rename every hit to `.disabled` in the sync.
+- Before pushing `upstream-master`, whose tree keeps upstream's workflows: `gh workflow list -R jandhyala-dev/modelai-llama.cpp --all --json path,state -q '.[] | select(.state=="active") | .path' | grep -v '/modelai-'` prints nothing (disable hits with `gh workflow disable`). Also check workflows that are new in the window for a `push` trigger without a branch filter (docs/UPSTREAM-SYNC.md, CI Workflow Management).
 
 ### B9. Performance gate
 - On the same machine and model, before and after: prompt processing and generation throughput (`llama-bench`) and compacted decode throughput. A regression beyond run-to-run spread is a finding unless explained.
@@ -922,6 +923,7 @@ Update this table in the same commit that changes it, with proof of origin (for 
 - Gate commands include the `behavior` label and run the `python` tests separately; the known-failure table drops `test-quant-type-selection`, which upstream fixed.
 - B4 checks where fork lines land, not only that they survive.
 - Appendix A: hazard rows for value units entering upstream math, zeros derived from -inf, host reads after asynchronous work, inputs created but never uploaded, values beyond the storage type, NaN-blind thresholds, and features accepted where the graph cannot honor them.
+- B8 also audits workflows enabled at the repository level before `upstream-master` is pushed: that branch keeps upstream's workflow files, and five of them run on any branch push.
 
 **2026-12-01**, based on the 2026-04-12 protocol:
 - Added: implementer pre-flight, evidence standard, reviewer independence, independent risk list (0b), coverage ledger (0c), and the no-rationalization rule.

@@ -381,11 +381,11 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 | **Severity** | Major (wrong results) |
 | **Status** | Fixed |
 | **Affected** | Every compaction with non-zero beta (solver, omp, nonuniform, chunked, on-policy, self-study) |
-| **Commit** | `c11cfd786` |
+| **Commit** | `c11cfd786`, then `2d3da676e` |
 
 **What happened:** The solver fits beta as a logit added after the softmax scale: `kq_scale * (q . k) + beta` (`llama_kv_compact_fit_beta`, `llama_kv_compact_fit_values`). The graph added `kq_b` to `q . k` before `ggml_soft_max_ext` applied `kq_scale`, so the runtime used `kq_scale * beta` (beta / sqrt(d), about 1/11 of it for d = 128) with a V fitted for the full beta.
 
-**Fix:** The compacted part of `kq_b` is divided by `kq_scale` before it enters the graph; a live `kq_b` (T5's position bias) keeps its meaning. `test-kv-compact-beta-units` checks an identity that holds only when beta lands after the scale (a key carried twice with beta `c` must equal one copy at `c + ln 2` next to a copy at `-inf`): 7.2e-2 relative logit difference before, 2.3e-5 after (Metal; 0 on CPU).
+**Fix:** `c11cfd786` divided the compacted part of `kq_b` by `kq_scale` before it entered the graph. The last sync checkpoint (`2d3da676e`) replaced that: upstream now adds the attention bias to the KQ mask after the scale, so beta goes in unscaled. With ALiBi, `ggml_soft_max_ext` multiplies the mask, and so the bias, by each head's slope, so beta is divided by that slope when it is materialized. Models whose attention has a relative-position bias of its own (T5, Inkling2) are refused (`relative_position_bias`). `test-kv-compact-beta-units` checks an identity that holds only when beta lands after the scale and unscaled by the slope: a key carried twice with beta `c` must equal one copy at `c + ln 2` next to a copy at `-inf` (with ALiBi the expected value includes the slope's distance term). It runs on stories15M and bloom-dense (ALiBi). Before the fix: 7.2e-2 relative logit difference; after: 2.3e-5 (Metal; 0 on CPU).
 
 ---
 
@@ -581,6 +581,12 @@ Compaction time at 8K: 518ms, 16K: ~1.1s, 32K: ~3.7s. The attention score comput
 **Severity:** Minor | **Status:** Investigation deferred
 
 Cosine similarity of 0.973 at 8K/8x — the lowest of 33 test points but still above the 0.95 production threshold. All other points > 0.99.
+
+### Nonuniform Pipeline Cannot Compact a 256-Token Prefix at 4x
+
+**Severity:** Major (method unusable at that ratio; fails with an error, no wrong output) | **Status:** Open, cause not yet investigated
+
+`USE_NONUNIFORM=1 test-kv-compact-quality` on stories15M compacts at 2x (logit cosine 0.998995) but stops with `failed to compact at 4x`. It fails the same way before the 2026-12 sync. The server only runs `select` unless `LLAMA_COMPACT_ALLOWED_METHODS` enables other methods. Nonuniform is therefore left out of the `test-kv-compact-quality-*` ctest runs.
 
 ---
 

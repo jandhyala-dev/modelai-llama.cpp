@@ -129,6 +129,16 @@ Forking llama.cpp inherits all upstream GitHub Actions workflows. We disable inh
 
 When upstream adds new workflow files (e.g., splitting `build.yml` into per-platform files), they are disabled in the next sync commit.
 
+Renaming only covers `modelai-main` and `upstream-sync`. The `upstream-master` branch carries upstream's workflows unchanged, and a push to it runs every workflow with a `push` trigger that has no branch filter (in the 2026-12 window: `copilot-setup-steps`, `pre-tokenizer-hashes`, `python-check-requirements`, `python-type-check`, `update-ops-docs`). Before pushing `upstream-master`, disable every inherited workflow at the repository level, which applies on every branch:
+
+```bash
+R=jandhyala-dev/modelai-llama.cpp
+gh workflow list -R $R --all --json path,state -q '.[] | select(.state=="active") | .path' \
+  | grep -v '/modelai-' | xargs -n1 basename | xargs -I{} gh workflow disable {} -R $R
+```
+
+A workflow that upstream adds in the window is not registered until its first push, so check the new tree first: a new workflow with a `push` trigger and no branch filter needs a decision before the push.
+
 The 2026-12 sync disabled 20 more: `behavior-check`, `build-apple-daily`, `build-wasi`, `build-wasm`, `ci-self-hosted-{cpu,cuda,kleidiai,metal,openvino,vulkan,webgpu}`, `make-release`, `models-check`, `pr-draft-label`, `pr-video-demo-label`, `release-publish`, `server-speculative`, `ui-chat-publish`, `ui-lib-publish`, `ui-storybook` (and upstream deleted `build-cmake-pkg`, `build-rpc`, `build-self-hosted`).
 
 `modelai-ci` runs `ctest -L 'main|behavior' -LE 'model|python'` (the same set as the local gate): upstream moved many former `main` tests to a `behavior` label; `model` tests download models, and the `python` ones need torch / transformers / jinja2, which the CI image does not install.
