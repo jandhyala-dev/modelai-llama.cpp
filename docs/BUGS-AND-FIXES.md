@@ -569,7 +569,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **What happened:** The pipelines compact `[p0, live_suffix_pos0)`, but the reclaim kept only cells at or after `live_suffix_pos0`, so the tokens before `p0`, which no compacted token stands for, were deleted.
 
-**Fix:** The compacted state stores `range_pos0` (saved states are version 3; a version 2 state takes it from its first kept position, which leaves live cells below a `p0 > 0` visible); the reclaim and the mask leave cells below it alone. `/compact` computes its target and reports `original_tokens` and `compression_ratio` from `[p0, live_suffix_pos0)`, and rejects a `p0` at or after the live suffix (f564acde5). `test-kv-compact-shared-cache` checks `p0 = 16` against an oracle that does not use the compaction code: `select` with zero beta equals the uncompacted cache with the dropped tokens removed (max difference 7e-6 after the reclaim; 0.061 with the range ignored).
+**Fix:** The compacted state stores `range_pos0` (saved states are version 3; a version 2 state loads only if its first kept position is 0, where the range certainly started, and is rejected otherwise, 7a164e2ab); the reclaim and the mask leave cells below it alone. `/compact` computes its target and reports `original_tokens` and `compression_ratio` from `[p0, live_suffix_pos0)`, and rejects a `p0 > 0` at or after the live suffix (f564acde5; an empty range at `p0 = 0` stays the no-op it was, 7a164e2ab). `test-kv-compact-shared-cache` checks `p0 = 16` against an oracle that does not use the compaction code: `select` with zero beta equals the uncompacted cache with the dropped tokens removed (max difference 7e-6 after the reclaim; 0.061 with the range ignored).
 
 ---
 
@@ -669,7 +669,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 ### Fixes From the Independent Review of `a74ef05a5`
 
-**Commit:** `f564acde5` | Besides the entries above: `seq_add` aborted when a shift took only `range_pos0` below 0 (it is a threshold and now clamps at 0); in a shallow clone the web UI version was the shallow commit count (the build number is now skipped there); `include/llama.h` still described the `OFF` build, and its stub file was dead; the shared-cache test now also runs on generated iSWA, hybrid and hybrid iSWA models.
+**Commit:** `f564acde5`, `7a164e2ab` | Besides the entries above: `seq_add` aborted when a shift took only `range_pos0` below 0 (it is a threshold: it now moves to 0, or to the end of the shifted range when every shifted replaced cell is dropped, so live cells below it stay visible); a restored beta of NaN or +inf is rejected (beta reaches every row of a shared ubatch); in a shallow clone the web UI version was the shallow commit count (the build number is now skipped there); `include/llama.h` still described the `OFF` build, and its stub file was dead; the shared-cache test now also runs on generated iSWA, hybrid and hybrid iSWA models.
 
 ### Documentation Described `select` as Attention-Score Selection
 
