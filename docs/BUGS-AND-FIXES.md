@@ -669,7 +669,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 ### Fixes From the Independent Review of `a74ef05a5`
 
-**Commit:** `f564acde5`, `7a164e2ab` | Besides the entries above: `seq_add` aborted when a shift took only `range_pos0` below 0 (it is a threshold: it now moves to 0, or to the end of the shifted range when every shifted replaced cell is dropped, so live cells below it stay visible); a restored beta of NaN or +inf is rejected (beta reaches every row of a shared ubatch); in a shallow clone the web UI version was the shallow commit count (the build number is now skipped there); `include/llama.h` still described the `OFF` build, and its stub file was dead; the shared-cache test now also runs on generated iSWA, hybrid and hybrid iSWA models.
+**Commit:** `f564acde5`, `7a164e2ab`, `56cd3c2d7` | Besides the entries above: `seq_add` aborted when a shift took only `range_pos0` below 0 (it is a threshold: it now moves to 0, or to the end of the shifted range when every shifted replaced cell is dropped, so live cells below it stay visible); a compacted prefix runs only if its K and V are finite and every beta is -inf or within +/-1e4 (checked when it is enabled, after a compaction or a restore, 56cd3c2d7): in a ubatch shared with other sequences its K, V and beta reach their attention; in a shallow clone the web UI version was the shallow commit count (the build number is now skipped there); `include/llama.h` still described the `OFF` build, and its stub file was dead; the shared-cache test now also runs on generated iSWA, hybrid and hybrid iSWA models.
 
 ### Documentation Described `select` as Attention-Score Selection
 
@@ -694,6 +694,12 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 **Severity:** Minor | **Status:** Profiling in place, optimization deferred
 
 Compaction time at 8K: 518ms, 16K: ~1.1s, 32K: ~3.7s. The attention score computation is O(n_prefix × n_queries × n_heads × n_layers). Per-stage timing instrumentation is in place to guide future optimization.
+
+### Compacted-Prefix `seq_add` / `seq_div` Abort on Negative or Colliding Positions
+
+**Severity:** Minor (library API only) | **Status:** Open
+
+`seq_add` that shifts kept compacted positions below 0, and `seq_div` that makes two kept positions equal (self-extend on consecutive `select` positions), throw from the compacted-prefix store, and the exception aborts the process through the C API. The cells drop positions below 0 instead (upstream), and allow equal positions. Neither the server nor the tools that use these calls (llama-completion self-extend, passkey) compacts, so only a library user who combines the two reaches it. Found by the independent review of the 2026-12-02 compaction fixes; it predates them.
 
 ### BUG-I05: Qwen3-14B Quality Dip at 8K/8x
 
