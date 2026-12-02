@@ -3,6 +3,7 @@
 
 #include "ggml.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -458,26 +459,56 @@ int test_state_roundtrip() {
     }
     if (!check(restored.execution_enabled(2), "full-store restore should preserve execution flag", rc)) return rc;
 
-    // a version 2 state (no range_pos0, which followed live_suffix_pos0 from version 3 on) still
-    // restores; its range starts at the first kept position, so live cells below a p0 > 0 stay visible
-    {
-        std::vector<uint8_t> v2 = writer.buf;
+    // a version 2 state (no range_pos0, which followed live_suffix_pos0 from version 3 on) loads only
+    // when it starts at position 0; a later first kept position leaves the replaced range unknown
+    auto to_v2 = [](std::vector<uint8_t> buf) {
         const uint32_t version = 2;
-        std::memcpy(v2.data(), &version, sizeof(version));
+        std::memcpy(buf.data(), &version, sizeof(version));
         const size_t off_range = sizeof(uint32_t) /* version */ + sizeof(uint32_t) /* n_seq */ + sizeof(llama_seq_id)
                                + sizeof(uint32_t) /* logical_token_count */ + sizeof(llama_pos) /* live_suffix_pos0 */;
-        v2.erase(v2.begin() + off_range, v2.begin() + off_range + sizeof(llama_pos));
-
+        buf.erase(buf.begin() + off_range, buf.begin() + off_range + sizeof(llama_pos));
+        return buf;
+    };
+    {
+        const std::vector<uint8_t> v2 = to_v2(writer.buf);  // first kept position 1
         restored.clear(true);
         test_io_read_buffer v2_reader(v2);
-        if (!check(restored.state_read(v2_reader, 4), "a version 2 state should restore", rc)) return rc;
+        if (!check(expect_throw([&]() { restored.state_read(v2_reader, 4); }), "a version 2 state that starts after position 0 should be rejected", rc)) return rc;
+    }
+    {
+        if (!check(store.configure_seq(3, 12, { 0, 4, 7 }, 8), "configure_seq for the version 2 check should succeed", rc)) return rc;
+        test_io_write_buffer writer0;
+        store.state_write(writer0, 3);
+        const std::vector<uint8_t> v2 = to_v2(writer0.buf);
+        restored.clear(true);
+        test_io_read_buffer v2_reader(v2);
+        if (!check(restored.state_read(v2_reader, 4), "a version 2 state that starts at position 0 should restore", rc)) return rc;
         const auto * seq4 = restored.get_seq(4);
         if (seq4 == nullptr) {
             return fail("version 2 restore should create sequence 4");
         }
-        if (!check(seq4->range_pos0 == 1 && seq4->live_suffix_pos0 == 8, "a version 2 state takes range_pos0 from its first kept position", rc)) return rc;
-        if (!check(seq4->logical_positions == std::vector<llama_pos>({ 1, 4, 7 }), "a version 2 state restores its positions", rc)) return rc;
-        if (!check(seq4->layers[0].k_data == seq2->layers[0].k_data, "a version 2 state restores its K payload", rc)) return rc;
+        if (!check(seq4->range_pos0 == 0 && seq4->live_suffix_pos0 == 8, "a version 2 state restores with range_pos0 = 0", rc)) return rc;
+        if (!check(seq4->logical_positions == std::vector<llama_pos>({ 0, 4, 7 }), "a version 2 state restores its positions", rc)) return rc;
+    }
+
+    // beta reaches every row of a ubatch: a restored NaN or +inf is rejected, -inf (a masked entry) is not
+    for (const float bad : { NAN, INFINITY }) {
+        if (!check(store.configure_seq(5, 12, { 0, 4 }, 8), "configure_seq for the beta check should succeed", rc)) return rc;
+        store.get_seq(5)->layers[0].beta_data[0] = bad;
+        test_io_write_buffer wb;
+        store.state_write(wb, 5);
+        restored.clear(true);
+        test_io_read_buffer rb(wb.buf);
+        if (!check(expect_throw([&]() { restored.state_read(rb, 6); }), std::string("a restored beta of ") + (std::isnan(bad) ? "NaN" : "+inf") + " should be rejected", rc)) return rc;
+    }
+    {
+        if (!check(store.configure_seq(5, 12, { 0, 4 }, 8), "configure_seq for the -inf beta check should succeed", rc)) return rc;
+        store.get_seq(5)->layers[0].beta_data[0] = -INFINITY;
+        test_io_write_buffer wb;
+        store.state_write(wb, 5);
+        restored.clear(true);
+        test_io_read_buffer rb(wb.buf);
+        if (!check(restored.state_read(rb, 6), "a restored beta of -inf (a masked entry) should be accepted", rc)) return rc;
     }
 
     return rc;
@@ -539,6 +570,13 @@ int test_range_and_bounds() {
     const auto * s4 = store.get_seq(4);
     if (!check(!threw && s4 != nullptr && s4->range_pos0 == 0, "seq_add should clamp range_pos0 at 0 instead of throwing", rc)) return rc;
     if (!check(s4->logical_positions == std::vector<llama_pos>({ 20, 25 }), "seq_add should leave positions outside the range alone", rc)) return rc;
+
+    // a shift that drops all of the shifted replaced cells (all below 0) starts the range at p1: the
+    // live cells below range_pos0 are not replaced and must stay visible
+    if (!check(store.configure_seq(7, 200, { 23, 30 }, 128, false, 16), "configure_seq for the drop check should succeed", rc)) return rc;
+    store.seq_add(7, 10, 17, -17);
+    const auto * s7 = store.get_seq(7);
+    if (!check(s7 != nullptr && s7->range_pos0 == 17 && s7->live_suffix_pos0 == 128, "a shift that drops the shifted replaced cells should start the range at p1", rc)) return rc;
 
     // context shift: remove [0, 32) and shift [32, 192) by -32; the replaced range [16, 128) loses
     // [16, 32) and moves to [0, 96) together with the kept positions

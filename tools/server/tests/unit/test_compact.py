@@ -587,3 +587,25 @@ def test_compact_p0_at_or_after_the_live_suffix_returns_400():
     res = server.make_request("POST", "/compact", data={"id_slot": 0, "method": "select", "ratio": 2.0, "p0": 100000})
     assert res.status_code == 400
     assert "p0" in res.body["error"]["message"]
+
+
+def test_compact_live_suffix_covering_the_prompt_is_a_noop():
+    """POST /compact whose live suffix covers the whole prompt has nothing to compact: a 200 no-op."""
+    global server
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "Once upon a time there was a little cat",
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 4,
+    })
+    assert res.status_code == 200
+    res = server.make_request("POST", "/compact", data={
+        "id_slot": 0,
+        "method": "select",
+        "ratio": 2.0,
+        "live_suffix_tokens": 100000,
+    })
+    assert res.status_code == 200
+    assert res.body["compacted_tokens"] == 0
+    assert res.body["reclaimed"] is False

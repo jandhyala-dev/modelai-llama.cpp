@@ -3886,16 +3886,16 @@ private:
                         send_error(task, "p0 must be >= 0", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (cp.p0 >= live_suffix_pos0) {
+                    if (cp.p0 > 0 && cp.p0 >= live_suffix_pos0) {
                         clear_pending();
-                        send_error(task, "Nothing to compact: p0 must be below the live suffix (position "
+                        send_error(task, "p0 (" + std::to_string(cp.p0) + ") must be below the live suffix (position "
                                 + std::to_string(live_suffix_pos0) + ")", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
 
                     // the compacted range is [p0, live_suffix_pos0): its size sets the target and the
-                    // reported counts
-                    const uint32_t compactable = (uint32_t) (live_suffix_pos0 - cp.p0);
+                    // reported counts (an empty range at p0 = 0 is the no-op it always was)
+                    const uint32_t compactable = (uint32_t) std::max<llama_pos>(0, live_suffix_pos0 - cp.p0);
 
                     // Capture active_n_kv before compaction (needed by both noop and normal paths).
                     const uint32_t n_kv_before = get_server_active_n_kv(ctx_tgt, seq_id, prompt_tokens);
