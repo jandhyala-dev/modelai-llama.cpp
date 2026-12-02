@@ -1,5 +1,5 @@
-import { NEW_CHAT_TAB_ID, ROUTES } from '$lib/constants';
-import { RouterService } from '$lib/services/router.service';
+import { NEW_CHAT_TAB_ID, ROUTES } from '#lib/constants/index.ts';
+import { RouterService } from '#lib/services/router.service.ts';
 
 interface TabRoute {
 	params: Partial<Record<string, string>>;
@@ -35,4 +35,14 @@ export function resolveTabView(page: TabRoute, openTabs: string[]): TabView {
 		hrefFor: (id) => (id === NEW_CHAT_TAB_ID ? ROUTES.START : RouterService.chat(id)),
 		ids: openTabs
 	};
+}
+
+/**
+ * Tab the browser's close shortcut closes in place of the window: the active
+ * one, while other tabs stay open. Null leaves the shortcut to the browser.
+ */
+export function resolveWindowCloseTab(page: TabRoute, openTabs: string[]): string | null {
+	const { activeId, ids } = resolveTabView(page, openTabs);
+
+	return activeId && ids.length > 1 && ids.includes(activeId) ? activeId : null;
 }

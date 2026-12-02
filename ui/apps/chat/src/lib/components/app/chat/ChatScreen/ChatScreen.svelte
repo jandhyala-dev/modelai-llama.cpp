@@ -3,8 +3,6 @@
 	import ChatScreenDialogsAndAlerts from './ChatScreenDialogsAndAlerts.svelte';
 	import ChatScreenGreeting from './ChatScreenGreeting.svelte';
 	import ChatScreenMobileHeader from './ChatScreenMobileHeader.svelte';
-	import { disableScrollHandling, onNavigate } from '$app/navigation';
-	import { page } from '$app/state';
 	import {
 		ChatFormContextGauge,
 		ChatMessages,
@@ -13,7 +11,7 @@
 		ChatScreenServerError,
 		ChatScreenStreamResumeStatus,
 		ServerLoadingSplash
-	} from '$lib/components/app';
+	} from '#lib/components/app/index.ts';
 	import {
 		CHAT_FORM_BOTTOM_OFFSET,
 		CHAT_FORM_CHROME_FADE_MS,
@@ -27,13 +25,13 @@
 		CHAT_FORM_MOVE_TO_BOTTOM_IN_MS,
 		CHAT_FORM_MOVE_TO_BOTTOM_OUT_MS,
 		ROUTES
-	} from '$lib/constants';
-	import { useChatScreenActiveModel } from '$lib/hooks/use-chat-screen-active-model.svelte';
-	import { useChatScreenDragAndDrop } from '$lib/hooks/use-chat-screen-drag-and-drop.svelte';
-	import { useChatScreenFileUpload } from '$lib/hooks/use-chat-screen-file-upload.svelte';
-	import { useShowContextGauge } from '$lib/hooks/use-context-gauge.svelte';
-	import { useKeyboardShortcuts } from '$lib/hooks/use-keyboard-shortcuts.svelte';
-	import { createStickToBottom } from '$lib/hooks/use-stick-to-bottom.svelte';
+	} from '#lib/constants/index.ts';
+	import { useChatScreenActiveModel } from '#lib/hooks/use-chat-screen-active-model.svelte.ts';
+	import { useChatScreenDragAndDrop } from '#lib/hooks/use-chat-screen-drag-and-drop.svelte.ts';
+	import { useChatScreenFileUpload } from '#lib/hooks/use-chat-screen-file-upload.svelte.ts';
+	import { useShowContextGauge } from '#lib/hooks/use-context-gauge.svelte.ts';
+	import { useKeyboardShortcuts } from '#lib/hooks/use-keyboard-shortcuts.svelte.ts';
+	import { createStickToBottom } from '#lib/hooks/use-stick-to-bottom.svelte.ts';
 	import {
 		chatStore,
 		conversationsStore,
@@ -41,8 +39,10 @@
 		serverStore,
 		settingsStore,
 		uiStore
-	} from '$lib/stores';
-	import { parseFilesToMessageExtras } from '$lib/utils/browser-only';
+	} from '#lib/stores/index.ts';
+	import { parseFilesToMessageExtras } from '#lib/utils/browser-only.ts';
+	import { disableScrollHandling, onNavigate } from '$app/navigation';
+	import { page } from '$app/state';
 	import { tick, untrack } from 'svelte';
 	import { fade } from 'svelte/transition';
 
@@ -148,8 +148,9 @@
 			return false;
 		}
 
-		// Sending re-arms following: the reply streams in under the message.
-		stick.scrollToBottom();
+		// Sending re-arms following: the message glides to the top of the screen
+		// and the reply streams in under it.
+		stick.glideToBottom();
 
 		await chatStore.sendMessage(message, result?.extras);
 
@@ -257,10 +258,6 @@
 		}
 	}
 
-	async function handleSystemPromptAdd(draft: { message: string; files: ChatUploadedFile[] }) {
-		await chatStore.addSystemPrompt(draft);
-	}
-
 	$effect(() => {
 		stick.setEnabled(!settingsStore.config.disableAutoScroll);
 	});
@@ -302,7 +299,7 @@
 		{#if deviceStore.isMobile && showContextGauge.current && !uiStore.isComposerExpanded}
 			<div transition:fade={{ duration: CHAT_FORM_CHROME_FADE_MS }}>
 				<ChatFormContextGauge
-					class="sidebar-reveal-pin-top fixed top-(--corner-control-top) right-4 z-20 size-10 rounded-full bg-muted/60 border border-border/20 shadow-sm backdrop-blur-sm"
+					class="sidebar-reveal-pin-top fixed top-(--corner-control-top) right-4 z-20"
 					corner
 				/>
 			</div>
@@ -336,7 +333,7 @@
 			class={[
 				// moves between the centered and bottom positions with a fade (see moveForm), at
 				// the same height in the page, so the messages never shift
-				'pointer-events-none md:sticky fixed mt-auto max-md:z-10',
+				'group/chat-form-host pointer-events-none md:sticky fixed mt-auto max-md:z-10',
 				// a phone holds it in place on screen while the page is slid aside
 				deviceStore.isMobile && 'sidebar-reveal-pin-bottom',
 				// on a phone the expanded form is a sheet: flush with the screen's sides and bottom
@@ -357,6 +354,7 @@
 				!isFormMoving &&
 					'transition-[left,right,bottom] duration-400 ease-[var(--chat-form-resize-ease,cubic-bezier(0.3,1.12,0.5,1))] max-md:transition-none motion-reduce:transition-none'
 			]}
+			data-chat-form-lifted={isFormLifted || undefined}
 		>
 			<ChatScreenGreeting
 				faded={uiStore.isComposerExpanded}
@@ -386,7 +384,6 @@
 				onFileUpload={fileUpload.handleFileUpload}
 				onSend={handleSendMessage}
 				onStop={() => chatStore.stopGeneration()}
-				onSystemPromptAdd={handleSystemPromptAdd}
 			/>
 		</div>
 	</div>

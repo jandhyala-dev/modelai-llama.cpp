@@ -1,13 +1,17 @@
 <script lang="ts">
+	import { Input } from '@ggml-org/llama-ui/ui/input';
+	import { Textarea } from '@ggml-org/llama-ui/ui/textarea';
 	import { Plus, Trash2 } from '@lucide/svelte';
-	import { Input } from '$lib/components/ui/input';
-	import { KEY_VALUE_PAIR_KEY_MAX_LENGTH, KEY_VALUE_PAIR_VALUE_MAX_LENGTH } from '$lib/constants';
-	import type { KeyValuePair } from '$lib/types';
+	import {
+		KEY_VALUE_PAIR_KEY_MAX_LENGTH,
+		KEY_VALUE_PAIR_VALUE_MAX_LENGTH
+	} from '#lib/constants/index.ts';
+	import type { KeyValuePair } from '#lib/types/index.ts';
 	import {
 		autoResizeTextarea,
 		sanitizeKeyValuePairKey,
 		sanitizeKeyValuePairValue
-	} from '$lib/utils';
+	} from '#lib/utils/index.ts';
 	import { tick } from 'svelte';
 
 	interface Props {
@@ -104,7 +108,7 @@
 <div class={className}>
 	<div class="mb-2 flex items-center justify-between">
 		{#if sectionLabel}
-			<span class="text-xs font-medium select-none">
+			<span class="text-label-sm select-none">
 				{sectionLabel}
 				{#if sectionLabelOptional}
 					<span class="text-muted-foreground">(optional)</span>
@@ -113,11 +117,11 @@
 		{/if}
 
 		<button
-			class="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+			class="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-caption text-muted-foreground hover:bg-muted hover:text-foreground"
 			onclick={addPair}
 			type="button"
 		>
-			<Plus class="h-3 w-3" />
+			<Plus class="size-icon-xs" />
 			{addButtonLabel}
 		</button>
 	</div>
@@ -137,9 +141,9 @@
 						value={pair.key}
 					/>
 
-					<textarea
-						use:autoResizeTextarea
-						class="flex-1 resize-none rounded-md border border-input bg-transparent px-3 py-2 text-base leading-5 md:text-sm placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+					<Textarea
+						{@attach autoResizeTextarea}
+						class="min-h-0 flex-1 resize-none leading-5"
 						maxlength={KEY_VALUE_PAIR_VALUE_MAX_LENGTH}
 						onblur={(e) => trimPairValue(index, e.currentTarget.value)}
 						oninput={(e) => {
@@ -147,9 +151,9 @@
 							autoResizeTextarea(e.currentTarget);
 						}}
 						placeholder={valuePlaceholder}
-						rows="1"
+						rows={1}
 						value={pair.value}
-					></textarea>
+					/>
 
 					<button
 						aria-label="Remove item"
@@ -157,12 +161,12 @@
 						onclick={() => removePair(index)}
 						type="button"
 					>
-						<Trash2 class="h-3.5 w-3.5" />
+						<Trash2 class="size-icon-sm" />
 					</button>
 				</div>
 			{/each}
 		</div>
 	{:else}
-		<p class="select-none text-xs text-muted-foreground">{emptyMessage}</p>
+		<p class="select-none text-caption text-muted-foreground">{emptyMessage}</p>
 	{/if}
 </div>

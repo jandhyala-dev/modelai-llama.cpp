@@ -3,6 +3,7 @@
  * Organized by category with TypeScript enums for better type safety
  */
 
+import { FileExtensionVideo, FileTypeVideo } from '#lib/enums/files.enums.ts';
 import {
 	FileExtensionAudio,
 	FileExtensionImage,
@@ -17,8 +18,7 @@ import {
 	MimeTypeImage,
 	MimeTypeText,
 	MimeTypeVideo
-} from '$lib/enums';
-import { FileExtensionVideo, FileTypeVideo } from '$lib/enums/files.enums';
+} from '#lib/enums/index.ts';
 
 // File type configuration using enums
 export const AUDIO_FILE_TYPES = {
@@ -72,6 +72,14 @@ export const IMAGE_FILE_TYPES = {
 		extensions: [FileExtensionImage.WEBP],
 		mimeTypes: [MimeTypeImage.WEBP]
 	}
+} as const;
+
+/** Rendering defaults for PDF pages converted to images. PDF.js maps 1.0 scale to 72 DPI. */
+export const PDF_RENDERING = {
+	DEFAULT_DPI: 108,
+	MAX_DPI: 600,
+	MIN_DPI: 72,
+	POINTS_PER_INCH: 72
 } as const;
 
 /** `content` that messages stored before the text was kept carry for a PDF sent as images. */

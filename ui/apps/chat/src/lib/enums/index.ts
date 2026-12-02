@@ -10,6 +10,8 @@ export {
 	AgenticSectionType,
 	ContinueIntentKind,
 	DiffLineKind,
+	HarnessEventType,
+	InferenceEventType,
 	ToolResultKind,
 	ToolCallType
 } from './agentic.enums';
@@ -20,6 +22,7 @@ export {
 	StreamConnectionState,
 	ContentPartType,
 	ConversationSelectionMode,
+	ConversationShareScope,
 	ErrorDialogType,
 	MessageRole,
 	MessageType,
@@ -29,7 +32,7 @@ export {
 	FileMentionEntryType
 } from './chat.enums';
 
-export { SessionRecordType } from './conversation-import.enums';
+export { DataExportScope, SessionRecordType } from './conversation-import.enums';
 
 export { BooleanString } from './boolean-string.enums';
 
@@ -90,9 +93,15 @@ export {
 	ServerModelSource,
 	ServerModelStatus,
 	ServerModelsSseEventType
-} from './server.enums';
+} from './llama-server.enums';
 
-export { ParameterSource, SyncableParameterType, SettingsFieldType } from './settings.enums';
+export {
+	ParameterSource,
+	SettingsFieldBlock,
+	SettingsFieldType,
+	SettingsPlatform,
+	SyncableParameterType
+} from './settings.enums';
 
 export {
 	ColorLevel,
@@ -100,6 +109,8 @@ export {
 	HtmlInputType,
 	McpPromptVariant,
 	MenuKind,
+	MouseButton,
+	PointerType,
 	ScrollCarouselVariant,
 	SidebarAction,
 	SidebarSectionKind,
@@ -110,6 +121,8 @@ export {
 export { KeyboardKey } from './keyboard.enums';
 
 export {
+	BackgroundTaskStatus,
+	BackgroundTasksServerEvent,
 	BuiltInTool,
 	GlobSearchType,
 	SearchChatsMessageSelection,
@@ -120,3 +133,7 @@ export {
 } from './tools.enums';
 
 export { SplashOrientation } from './splash.enums';
+
+export { ChatFormVoiceState, VoiceInputMode, VoiceMode, VoiceModelRole } from './voice.enums';
+
+export { AddSheetPage, ModelsSheetPage, SettingsSheetPage } from './sheet.enums';

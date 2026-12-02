@@ -225,6 +225,17 @@ int test_materialization_and_mask() {
                "query head 3 should repeat KV-head 1 beta values",
                rc)) return rc;
 
+    // ALiBi (max_bias 8, 4 query heads): ggml_soft_max_ext scales the mask, and so this bias, by the
+    // head's slope (1/4, 1/16, 1/64, 1/256), which the materialization divides out
+    llama_compacted_prefix_set_input_beta(b, layer, 4, /* max_alibi_bias = */ 8.0f);
+    if (!check(tensor_f32_at(b, 1, 0, 0, 0) == 1.0f * 4.0f && tensor_f32_at(b, 1, 0, 1, 0) == 1.0f * 16.0f,
+               "ALiBi: query heads 0 and 1 should divide KV-head 0 beta by slopes 1/4 and 1/16",
+               rc)) return rc;
+    if (!check(tensor_f32_at(b, 0, 0, 2, 0) == 100.0f * 64.0f && tensor_f32_at(b, 1, 0, 3, 0) == 101.0f * 256.0f,
+               "ALiBi: query heads 2 and 3 should divide KV-head 1 beta by slopes 1/64 and 1/256",
+               rc)) return rc;
+    llama_compacted_prefix_set_input_beta(b, layer, 4); // restore for the checks below
+
     if (!check(tensor_f32_at(m, 0, 0, 0, 0) == 0.0f && tensor_f32_at(m, 1, 0, 0, 0) == 0.0f,
                "causal mask should allow prefix positions at or before query pos",
                rc)) return rc;

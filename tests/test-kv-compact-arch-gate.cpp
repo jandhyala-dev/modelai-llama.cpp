@@ -1,9 +1,10 @@
 // Compaction support gate on generated models: architectures whose graph reads state that a
 // compacted prefix cannot provide must be refused, both by the gate and by the public API.
 //
-// usage: test-kv-compact-arch-gate <qwen4exp model> <qwen35 model> <deepseek2 model>
+// usage: test-kv-compact-arch-gate <qwen4exp model> <qwen35 model> <deepseek2 model> <inkling2 model>
 //
-// also checks caches the compacted prefix cannot serve: scaled FP8 K/V, and K-only (MLA) caches
+// also checks caches the compacted prefix cannot serve: scaled FP8 K/V, K-only (MLA) caches, and
+// models whose attention bias depends on the query-key distance
 
 #include "llama.h"
 #include "src/llama-context.h"
@@ -81,8 +82,8 @@ static int check_model(const char * path, bool expect_supported, const std::stri
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 4) {
-        fprintf(stderr, "usage: %s <qwen4exp model> <qwen35 model> <deepseek2 model>\n", argv[0]);
+    if (argc < 5) {
+        fprintf(stderr, "usage: %s <qwen4exp model> <qwen35 model> <deepseek2 model> <inkling2 model>\n", argv[0]);
         return 1;
     }
 
@@ -101,6 +102,9 @@ int main(int argc, char ** argv) {
 
     // deepseek2 (MLA): the cache has no V, and the K-only attention path has no compacted-prefix input
     rc |= check_model(argv[3], false, "k_only_cache");
+
+    // inkling2: no RoPE, a relative-position bias carries the positions, and a compacted key has none
+    rc |= check_model(argv[4], false, "relative_position_bias");
 
     llama_backend_free();
 

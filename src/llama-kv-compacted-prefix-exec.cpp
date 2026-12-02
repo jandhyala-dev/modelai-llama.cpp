@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -205,7 +206,8 @@ void llama_compacted_prefix_set_input_v(
 void llama_compacted_prefix_set_input_beta(
         ggml_tensor * dst,
         const llama_compacted_prefix_store::layer_storage & layer,
-        uint32_t n_head) {
+        uint32_t n_head,
+        float max_alibi_bias) {
     const int64_t t0 = ggml_time_us();
     require_tensor_type(dst, GGML_TYPE_F32, "beta");
     // Note: require_host_or_direct_data removed — caller guarantees dst->data
@@ -229,6 +231,19 @@ void llama_compacted_prefix_set_input_beta(
     const uint32_t n_rep = n_head / layer.layout.n_head_kv;
     auto * base = reinterpret_cast<uint8_t *>(dst->data);
 
+    // with ALiBi, ggml_soft_max_ext multiplies the KQ mask (which carries this bias) by the head's
+    // slope; divide it out, with the same slopes, so that beta reaches the logits as it was fitted
+    std::vector<float> inv_slope(n_head, 1.0f);
+    if (max_alibi_bias > 0.0f) {
+        const uint32_t n_head_log2 = 1u << (uint32_t) std::floor(std::log2((float) n_head));
+        const float m0 = std::pow(2.0f, -(max_alibi_bias)        / n_head_log2);
+        const float m1 = std::pow(2.0f, -(max_alibi_bias / 2.0f) / n_head_log2);
+        for (uint32_t h = 0; h < n_head; ++h) {
+            const float slope = h < n_head_log2 ? std::pow(m0, (float) (h + 1)) : std::pow(m1, (float) (2*(h - n_head_log2) + 1));
+            inv_slope[h] = 1.0f / slope;
+        }
+    }
+
     for (int64_t s = 0; s < n_stream; ++s) {
         for (uint32_t head = 0; head < n_head; ++head) {
             const uint32_t kv_head = head / n_rep;
@@ -236,7 +251,7 @@ void llama_compacted_prefix_set_input_beta(
                 const size_t src_row = size_t(kv_head) * layer.n_compacted_tokens;
                 for (uint32_t j = 0; j < layer.n_compacted_tokens; ++j) {
                     auto * dst_ptr = reinterpret_cast<float *>(base + size_t(s) * dst->nb[3] + size_t(head) * dst->nb[2] + size_t(t) * dst->nb[1] + size_t(j) * dst->nb[0]);
-                    *dst_ptr = layer.beta_data[src_row + j];
+                    *dst_ptr = layer.beta_data[src_row + j] * inv_slope[head];
                 }
             }
         }
