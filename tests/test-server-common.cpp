@@ -93,13 +93,16 @@ int main(int argc, char ** argv) {
 
         std::vector<raw_buffer> out_files_serial;
         std::vector<raw_buffer> out_files_parallel;
-        auto serial = oaicompat_chat_params_parse(serial_body, make_chat_params(), out_files_serial);
-        auto parallel = oaicompat_chat_params_parse(parallel_body, make_chat_params(), out_files_parallel);
+        common_chat_session session_serial;
+        common_chat_session session_parallel;
+        auto serial = oaicompat_chat_params_parse(nullptr, serial_body, make_chat_params(), out_files_serial, session_serial);
+        auto parallel = oaicompat_chat_params_parse(nullptr, parallel_body, make_chat_params(), out_files_parallel, session_parallel);
 
-        t.assert_true("serial grammar exists", serial.contains("grammar"));
-        t.assert_true("parallel grammar exists", parallel.contains("grammar"));
+        // upstream moved grammar generation into the chat session
+        t.assert_true("serial grammar exists", !session_serial.grammar().empty());
+        t.assert_true("parallel grammar exists", !session_parallel.grammar().empty());
         t.assert_true("explicit parallel tool-calls changes the generated grammar",
-            serial.at("grammar").get<std::string>() != parallel.at("grammar").get<std::string>());
+            session_serial.grammar() != session_parallel.grammar());
     });
 
     return t.summary();
