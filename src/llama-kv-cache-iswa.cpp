@@ -95,14 +95,14 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     kv_base = std::make_unique<llama_kv_cache>(
             model, hparams, type_k, type_v,
             v_trans, offload, unified, size_base, n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share, true);
+            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share, /*name_tag =*/ "", /*enable_compacted_prefix =*/ true);
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
     kv_swa = std::make_unique<llama_kv_cache>(
             model, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max, n_pad,
-            hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share, false);
+            hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share, /*name_tag =*/ "", /*enable_compacted_prefix =*/ false);
 }
 
 void llama_kv_cache_iswa::clear(bool data) {
