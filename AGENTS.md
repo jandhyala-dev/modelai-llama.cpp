@@ -27,6 +27,8 @@ ctest --test-dir build -L main --output-on-failure
 
 ## Review Protocol
 
+The full protocol is [`docs/review-standards/hostile-review-protocol.md`](docs/review-standards/hostile-review-protocol.md). This section summarizes it; where they differ, the protocol wins. Upstream syncs also follow its Appendix B.
+
 All code entering this repo is reviewed using an adversarial, failure-seeking review protocol. The reviewer's job is to try to break the code, not confirm it looks reasonable. If there is any plausible correctness bug, the review must FAIL.
 
 ### Review Discipline
@@ -65,17 +67,17 @@ All code entering this repo is reviewed using an adversarial, failure-seeking re
 
 Before any meaningful code or behavior change is committed:
 1. the implementing session MUST complete a hostile self-review using this repo's adversarial review standard
-2. all Critical and Major findings from that self-review MUST be fixed
+2. all findings from that self-review MUST be fixed (Critical, Major, and in-scope Minor)
 3. validation MUST be rerun after those fixes
 4. for risky, stateful, async, protocol, persistence, cross-repo, or security-sensitive slices, external hostile review is required before the next slice proceeds
 
 ### Severities
 
-| Severity | Meaning | Blocks? |
-|----------|---------|---------|
+| Severity | Meaning | Blocks PASS? |
+|----------|---------|--------------|
 | Critical | Data corruption, security, crash | Yes |
 | Major | Correctness bug, wrong results | Yes |
-| Minor | Suboptimal but correct | No |
+| Minor | Suboptimal but correct | Yes: in-scope Minor findings are fixed in the same cycle |
 
 ## Key Documentation
 
