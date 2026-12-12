@@ -35,6 +35,8 @@
 | `llama_memory_recurrent` (pure SSM) | No KV cache | N/A |
 | K-only caches (MLA: no V tensors) | Direct | Refused: `k_only_cache` (the K-only attention path has no compacted-prefix input) |
 | Relative-position attention bias (Inkling2, T5) | Direct | Refused: `relative_position_bias` (a compacted key has no distance to the query) |
+| Hybrid with every attention layer in the sliding window (LFM2) | Empty base KV cache | Refused: `no_attention_layers` |
+| Qwen4Exp sparse attention without PLE | Hybrid | Refused: `qsa_attention` (the indexer selects live KV rows) |
 
 Every generated test model is run through `test-kv-compact-beta-units` when the compaction graph changes: an architecture the gate accepts must show beta reaching its logits (or, for models whose logits barely depend on attention, its attention output).
 

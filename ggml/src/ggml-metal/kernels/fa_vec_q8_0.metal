@@ -10,14 +10,6 @@
     float, \
     float
 
-#define FA_TYPES_F32 \
-    half, \
-    float, \
-    float, \
-    float, \
-    float, \
-    float
-
 typedef decltype(kernel_flash_attn_ext_vec<FA_TYPES, half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 128, 128, 4>) flash_attn_ext_vec_t;
 
 template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk32_dv32")]]   kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 32, 32, 4>;
@@ -103,6 +95,7 @@ M(KNAME, KTYPE, KNL, KDEQ, VNAME, VTYPE, VNL, VDEQ, 64, 64, 2) \
 M(KNAME, KTYPE, KNL, KDEQ, VNAME, VTYPE, VNL, VDEQ, 96, 96, 4) \
 M(KNAME, KTYPE, KNL, KDEQ, VNAME, VTYPE, VNL, VDEQ, 96, 64, 4) \
 M(KNAME, KTYPE, KNL, KDEQ, VNAME, VTYPE, VNL, VDEQ, 128, 128, 1) \
+M(KNAME, KTYPE, KNL, KDEQ, VNAME, VTYPE, VNL, VDEQ, 128, 96, 4) \
 M(KNAME, KTYPE, KNL, KDEQ, VNAME, VTYPE, VNL, VDEQ, 192, 192, 2) \
 M(KNAME, KTYPE, KNL, KDEQ, VNAME, VTYPE, VNL, VDEQ, 192, 128, 2) \
 M(KNAME, KTYPE, KNL, KDEQ, VNAME, VTYPE, VNL, VDEQ, 256, 256, 1) \
@@ -123,5 +116,4 @@ FA_EXT_VEC_MIXED_DIMS(FA_EXT_VEC_MIXED_TEMPLATE, q5_1, block_q5_1, 8, dequantize
 #undef FA_EXT_VEC_MIXED_TEMPLATE
 
 #undef FA_TYPES
-#undef FA_TYPES_F32
 

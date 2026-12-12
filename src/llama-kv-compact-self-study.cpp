@@ -397,13 +397,13 @@ bool llama_q_capture_eval_callback(struct ggml_tensor * t, bool ask, void * user
         return true;  // not active — pass through, don't abort
     }
 
-    // Filter: name must start with "Qcur"
-    if (strncmp(t->name, "Qcur", 4) != 0) {
+    // Fit against the self-attention KV cache. Cross-attention queries address the encoder.
+    if (strncmp(t->name, "Qcur", 4) != 0 || strncmp(t->name, "Qcur_cross-", 11) == 0) {
         return true;  // not interested, continue
     }
 
     if (ask) {
-        // Ask phase: accept all Qcur-prefixed tensors.
+        // Ask phase: accept candidate self-attention queries.
         // ggml_n_dims(t) >= 3 does NOT work for single-token decode because
         // ne[2]=1 makes ggml report 2D even for post-RoPE [n_embd_head, n_head_q, 1].
         // The receive phase (append_from_tensor) validates dimensions and rejects

@@ -69,6 +69,7 @@ If either check finds results, the workflow creates a GitHub Issue tagged `upstr
 
 | Date | Commits Synced | Notable Changes | Merge Commit |
 |------|---------------|-----------------|-------------|
+| 2026-12-12 | 293 upstream commits (`7d58ebd90`..`e73bdeb34`), atop 10 staged fork commits | Metal mixed K/V kernel dispatch and alignment, Qwen4Exp sparse-attention and LFM2 empty-cache gates, Cohere ASR self-attention query capture, COT version stamp. Disabled the inherited HRX workflow. | Merge parents `e91879d2c` and `e73bdeb34` |
 | 2026-12-02 | 2,808 upstream commits (`d67c0b410`..`7d58ebd90`) in 6 checkpoints of ~470 | llama_batch_ext / llama_process (old batch API deprecated), FP8 KV with scales, kv_rows attention, attention bias added to the KQ mask, KV-cell token IDs, SvelteKit UI, 20 new workflows disabled. Fork adaptations: compacted prefix on the new attention paths, beta divided by the ALiBi slope, Gemma 4 stringified containers, Qwen3-Coder repeated calls. Compaction fixes found on the way (`c11cfd786`): beta scale, NaN bias, missing synchronization, V overflow, F32 cache, hybrid inputs, MLA refusal | `2d3da676e` |
 | 2026-04-15 | 1 local compatibility fix | Qwen3.5 / OpenClaw repeated XML tool-call parsing and streaming diff recovery | `14600dfbe` |
 | 2026-04-14 | 34 upstream commits + 2 local compatibility fixes | Qwen/Gemma tool-call parser hardening, Qwen3.5 tokenizer crash fix, short-session checkpoint reuse, Metal mixed `q8_0/q4-q5` FA K/V support | `d9fa2c6ff` |
@@ -79,7 +80,7 @@ If either check finds results, the workflow creates a GitHub Issue tagged `upstr
 
 ## Upstream Issues Fixed Locally in This Fork
 
-The fork carries local fixes for these because they hit ModelAI / COT hot paths. Upstream status checked 2026-12-02: all were closed upstream without a fix (inactivity), except #21919, which upstream fixed on 2026-05-14 with a splitter equivalent to the fork's; `7443c3856` dropped the fork's version and kept its regression test.
+The fork carries local fixes for these because they hit ModelAI / COT hot paths. Upstream status checked 2026-12-12: all were closed upstream without a fix (inactivity), except #21919, which upstream fixed on 2026-05-14 with a splitter equivalent to the fork's; `7443c3856` dropped the fork's version and kept its regression test.
 
 | Upstream Issue | Local Commit | Local Status | Notes |
 |----------------|--------------|--------------|-------|

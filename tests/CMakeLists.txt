@@ -282,7 +282,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         test-kv-compact-arch-gate
         LABEL main
         ARGS "${MODEL_DIR}/qwen4exp-moe.gguf" "${MODEL_DIR}/qwen35-dense.gguf" "${MODEL_DIR}/deepseek2-moe.gguf"
-             "${MODEL_DIR}/inkling2-moe.gguf"
+             "${MODEL_DIR}/inkling2-moe.gguf" "${MODEL_DIR}/qwen4exp-qsa-no-ple.gguf" "${MODEL_DIR}/qwen4exp-dense-no-ple.gguf"
+             "${MODEL_DIR}/lfm2-dense.gguf"
     )
     set_tests_properties(test-kv-compact-arch-gate PROPERTIES
         FIXTURES_REQUIRED generate-models
@@ -398,6 +399,9 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+
+# the internal ops of the MoE expert cache, on the devices that have them
+llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
@@ -547,6 +551,8 @@ endif()
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
+
+llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)

@@ -1461,6 +1461,12 @@ std::string llama_kv_cache::compaction_unsupported_reason() const {
     if (hparams.ple_ngram_size > 1) {
         return "ngram_token_history";
     }
+    if (compacted_prefix_has_qsa_layers()) {
+        return "qsa_attention";
+    }
+    if (layers.empty()) {
+        return "no_attention_layers";
+    }
     return "";
 }
 
@@ -1527,6 +1533,19 @@ bool llama_kv_cache::compacted_prefix_has_scaled_kv() const {
 bool llama_kv_cache::compacted_prefix_has_k_only_layers() const {
     for (const auto & layer : layers) {
         if (layer.v == nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool llama_kv_cache::compacted_prefix_has_qsa_layers() const {
+    if (model.arch != LLM_ARCH_QWEN4EXP || hparams.indexer_kpool == 0) {
+        return false;
+    }
+    // Only attention layers own KV entries. QSA selects rows of the live cache directly.
+    for (const auto & layer : layers) {
+        if (hparams.dsv4_compress_ratios[layer.il] > 0) {
             return true;
         }
     }
@@ -1603,7 +1622,8 @@ bool llama_kv_cache::compacted_prefix_runtime_supported() const {
         return false;
     }
 
-    return true;
+    // An iSWA base cache can be empty when all attention layers use the sliding window.
+    return !layers.empty() && !compacted_prefix_has_qsa_layers();
 }
 
 bool llama_kv_cache::resolve_compacted_prefix_exec(
@@ -3252,6 +3272,27 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
             }
 
             res[i*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
+        }
+    }
+}
+
+void llama_kv_cache::get_cells_in_pos_range(
+        llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const {
+    res.clear();
+    if (p0 >= p1) {
+        return;
+    }
+
+    const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+    const uint32_t lim = std::min<uint32_t>(n_kv, cells.size());
+
+    for (uint32_t c = 0; c < lim; ++c) {
+        if (cells.is_empty(c) || !cells.seq_has(c, seq_id)) {
+            continue;
+        }
+        const llama_pos p = cells.pos_get(c);
+        if (p >= p0 && p < p1) {
+            res.push_back(c);
         }
     }
 }

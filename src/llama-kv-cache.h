@@ -446,6 +446,9 @@ public:
     // note: used by n-gram input embeddings
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
+    // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
+    void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
+
 private:
 #ifdef LLAMA_KV_COMPACTION
     std::string compacted_prefix_last_method = "none";
@@ -541,6 +544,7 @@ private:
     bool compacted_prefix_has_scaled_kv() const;
     // true if any layer has no V tensor (MLA): the K-only attention path has no compacted-prefix input
     bool compacted_prefix_has_k_only_layers() const;
+    bool compacted_prefix_has_qsa_layers() const;
     void compacted_prefix_pack_stream_tensors(uint32_t strm, const std::vector<uint32_t> & live_cell_idxs);
 #endif // LLAMA_KV_COMPACTION
 

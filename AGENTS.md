@@ -93,6 +93,6 @@ Before any meaningful code or behavior change is committed:
 
 **Unsupported:** Flash attention with non-zero beta, M-RoPE (Qwen2-VL, GLM4), pure recurrent (Mamba/RWKV), SWA sub-cache
 
-**Refused by the gate** (`compaction_unsupported_reason()`): `swa_cache`, `mrope_positions`, `scaled_kv_type` (FP8 KV), `k_only_cache` (MLA: DeepSeek2/V3, Kimi-K3, Mistral4, GLM-5 Next), `relative_position_bias` (Inkling2, T5), `ngram_token_history` (qwen4exp). `test-kv-compact-beta-units` checks that an accepted architecture really feeds the compacted prefix to attention.
+**Refused by the gate** (`compaction_unsupported_reason()`): `swa_cache`, `mrope_positions`, `scaled_kv_type` (FP8 KV), `k_only_cache` (MLA: DeepSeek2/V3, Kimi-K3, Mistral4, GLM-5 Next), `relative_position_bias` (Inkling2, T5), `ngram_token_history` (PLE), `qsa_attention` (Qwen4Exp sparse attention), `no_attention_layers` (empty base cache). `test-kv-compact-beta-units` checks that an accepted architecture really feeds the compacted prefix to attention.
 
 **Semantics** (docs/kv-compaction-integration.md, Replaced Range, Masking and Reclaim): the compacted tokens stand for `[p0, live_suffix_pos0)`; the cells of that range are masked until a reclaim frees them (in place on a shared cache), one compacted sequence can share a ubatch on a unified cache, and `select` keeps the earliest positions of the range (recent context survives only in the live suffix).

@@ -313,6 +313,12 @@ int main() {
         bool result = llama_q_capture_eval_callback(tc.t, false, &state);
         if (!check(test_prefix, result, "callback receive: should return true (continue)", rc)) return rc;
 
+        // Cohere ASR evaluates a different query against encoder K/V after its self attention.
+        ggml_set_name(tc.t, "Qcur_cross-1");
+        llama_q_capture_eval_callback(tc.t, false, &state);
+        if (!check(test_prefix, state.layers[1].last_accepted_tensor_name == "Qcur-1",
+                   "cross attention must preserve the captured self attention query", rc)) return rc;
+
         // Layer 1 should have pending data, layer 0 should be empty
         if (!check(test_prefix, state.layers[1].has_pending, "callback receive: layer 1 should have pending", rc)) return rc;
         if (!check(test_prefix, state.layers[0].data.empty(), "callback receive: layer 0 should be empty", rc)) return rc;

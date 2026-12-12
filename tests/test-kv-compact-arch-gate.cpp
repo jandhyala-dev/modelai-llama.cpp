@@ -1,7 +1,7 @@
 // Compaction support gate on generated models: architectures whose graph reads state that a
 // compacted prefix cannot provide must be refused, both by the gate and by the public API.
 //
-// usage: test-kv-compact-arch-gate <qwen4exp model> <qwen35 model> <deepseek2 model> <inkling2 model>
+// usage: test-kv-compact-arch-gate <qwen4exp model> <qwen35 model> <deepseek2 model> <inkling2 model> <qwen4exp QSA only> <qwen4exp dense only> <lfm2 SWA>
 //
 // also checks caches the compacted prefix cannot serve: scaled FP8 K/V, K-only (MLA) caches, and
 // models whose attention bias depends on the query-key distance
@@ -82,8 +82,8 @@ static int check_model(const char * path, bool expect_supported, const std::stri
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 5) {
-        fprintf(stderr, "usage: %s <qwen4exp model> <qwen35 model> <deepseek2 model> <inkling2 model>\n", argv[0]);
+    if (argc < 8) {
+        fprintf(stderr, "usage: %s <qwen4exp model> <qwen35 model> <deepseek2 model> <inkling2 model> <qwen4exp QSA only> <qwen4exp dense only> <lfm2 SWA>\n", argv[0]);
         return 1;
     }
 
@@ -105,6 +105,13 @@ int main(int argc, char ** argv) {
 
     // inkling2: no RoPE, a relative-position bias carries the positions, and a compacted key has none
     rc |= check_model(argv[4], false, "relative_position_bias");
+
+    // Without PLE, QSA reads only live rows. Dense attention can consume a compacted prefix.
+    rc |= check_model(argv[5], false, "qsa_attention");
+    rc |= check_model(argv[6], true, "");
+
+    // All attention layers use SWA, leaving the base KV cache empty.
+    rc |= check_model(argv[7], false, "no_attention_layers");
 
     llama_backend_free();
 
