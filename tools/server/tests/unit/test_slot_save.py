@@ -612,7 +612,36 @@ def swa_server():
     swa.cache_ram = 0
     # Keep the first prompt checkpoint before the divergence point.
     swa.n_ubatch = 32
+    # a window that is shorter than the prompts below, else the live state is reused and no checkpoint is needed
+    swa.override_kv = "gemma3.attention.sliding_window=int:64"
     return swa
+
+
+SWA_BASE   = "The quick brown fox jumps over the lazy dog. " * 20
+# longer than the SWA cache (256 cells): the window at the end of SWA_BASE is overwritten, only a checkpoint can go back to it
+SWA_FIRST  = SWA_BASE + "The first ending of this story is a happy one. " * 20
+SWA_SECOND = SWA_BASE + "But the second ending was different and sad."
+
+
+# the slot holds SWA_FIRST, with a checkpoint close to the end of SWA_BASE
+def fill_swa_slot(server):
+    for prompt in (SWA_BASE, SWA_FIRST):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "id_slot": 1,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+
+
+def complete_swa_second(server):
+    res = server.make_request("POST", "/completion", data={
+        "prompt": SWA_SECOND,
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    return res.body["timings"]
 
 
 # the non-ASCII name checks that the appendix lands in the same file as the llama state on Windows
@@ -621,34 +650,16 @@ def test_slot_restore_preserves_context_checkpoints(swa_server, filename):
     server = swa_server
     server.start()
 
-    base = "The quick brown fox jumps over the lazy dog. " * 20
-
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "The first ending of this story is a happy one.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-    n_full = res.body["timings"]["prompt_n"]
-
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "But the second ending was different and sad.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-    n_live = res.body["timings"]["prompt_n"]
-    assert n_live < n_full
+    fill_swa_slot(server)
+    timings = complete_swa_second(server)
+    n_live = timings["prompt_n"]
+    assert 0 < timings["cache_n"] < len(tokenize(server, SWA_BASE))
+    assert n_live < timings["cache_n"]
 
     res = server.make_request("POST", "/slots/1?action=erase")
     assert res.status_code == 200
 
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "The first ending of this story is a happy one.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
+    fill_swa_slot(server)
 
     res = server.make_request("POST", "/slots/1?action=save", data={
         "filename": filename,
@@ -671,13 +682,7 @@ def test_slot_restore_preserves_context_checkpoints(swa_server, filename):
     assert res.status_code == 200
     assert res.body["n_read"] == os.path.getsize(ckpt_file)
 
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "But the second ending was different and sad.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-    assert res.body["timings"]["prompt_n"] == n_live
+    assert complete_swa_second(server)["prompt_n"] == n_live
 
 
 # checkpoint appendix: magic(4) version(4) count(4), then per checkpoint
@@ -707,32 +712,13 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
     server = swa_server
     server.start()
 
-    base = "The quick brown fox jumps over the lazy dog. " * 20
-
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "The first ending of this story is a happy one.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "But the second ending was different and sad.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-    n_live = res.body["timings"]["prompt_n"]
+    fill_swa_slot(server)
+    n_live = complete_swa_second(server)["prompt_n"]
 
     res = server.make_request("POST", "/slots/1?action=erase")
     assert res.status_code == 200
 
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "The first ending of this story is a happy one.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
+    fill_swa_slot(server)
 
     res = server.make_request("POST", "/slots/1?action=save", data={
         "filename": "ckpt_damaged.bin",
@@ -772,16 +758,11 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
     if damage in ("oversized_blob", "empty_target"):
         assert res.body["n_read"] == off
 
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "But the second ending was different and sad.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
+    prompt_n = complete_swa_second(server)["prompt_n"]
     if damage == "many_checkpoints":
-        assert res.body["timings"]["prompt_n"] == n_live
+        assert prompt_n == n_live
     else:
-        assert res.body["timings"]["prompt_n"] > n_live
+        assert prompt_n > n_live
 
 
 # the draft blobs of the checkpoint appendix are not covered by the main payload checks,
@@ -794,32 +775,15 @@ def test_slot_restore_checkpoints_draft_kv_type_change(swa_server, ctkd_restore)
     server.ctkd = "f16"
     server.start()
 
-    base = "The quick brown fox jumps over the lazy dog. " * 20
-
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "The first ending of this story is a happy one.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "But the second ending was different and sad.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-    n_live = res.body["timings"]["prompt_n"]
+    fill_swa_slot(server)
+    timings = complete_swa_second(server)
+    n_live = timings["prompt_n"]
+    assert n_live < timings["cache_n"]
 
     res = server.make_request("POST", "/slots/1?action=erase")
     assert res.status_code == 200
 
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "The first ending of this story is a happy one.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
+    fill_swa_slot(server)
 
     res = server.make_request("POST", "/slots/1?action=save", data={
         "filename": "ckpt_draft_slot1.bin",
@@ -835,13 +799,7 @@ def test_slot_restore_checkpoints_draft_kv_type_change(swa_server, ctkd_restore)
     })
     assert res.status_code == 200
 
-    res = server.make_request("POST", "/completion", data={
-        "prompt": base + "But the second ending was different and sad.",
-        "id_slot": 1,
-        "cache_prompt": True,
-    })
-    assert res.status_code == 200
-    assert res.body["timings"]["prompt_n"] == n_live
+    assert complete_swa_second(server)["prompt_n"] == n_live
 
 
 # a SWA window smaller than the prompt, so a saved state holds only the cells inside the window

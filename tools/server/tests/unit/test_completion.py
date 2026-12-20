@@ -752,6 +752,9 @@ def test_completion_checkpoint_after_unrelated_prompt():
     server.n_slots = 1
     server.cache_ram = 0
     server.temperature = 0.0
+    # a window that is shorter than the unrelated prompt, else its live state is reused and no checkpoint is looked for
+    server.override_kv = "gemma3.attention.sliding_window=int:64"
+    server.n_ubatch = 32
     server.start()
 
     def tokenize(content):
@@ -774,7 +777,10 @@ def test_completion_checkpoint_after_unrelated_prompt():
 
     # 5 tokens: the checkpoint 4 tokens before the end of the prompt holds only its first token
     top_logprobs(tokenize("The quick brown fox jumps over the lazy dog")[:5], True)
-    top_logprobs(tokens[:1], True)
+    # longer than the SWA cache (256 cells): its first tokens are overwritten
+    unrelated = tokens * 40
+    assert 256 + 64 < len(unrelated) < server.n_ctx
+    top_logprobs(unrelated, True)
     actual = top_logprobs(tokens[:2], True)
 
     assert [tid for tid, _ in actual] == [tid for tid, _ in expected]
@@ -792,6 +798,8 @@ def test_completion_checkpoint_kept_after_restore():
     server.n_ubatch = 16
     server.cache_ram = 0
     server.temperature = 0.0
+    # a window that is shorter than the prompts, else the live state is reused and no checkpoint is needed
+    server.override_kv = "gemma3.attention.sliding_window=int:64"
     server.start()
 
     def tokenize(content):
@@ -818,9 +826,14 @@ def test_completion_checkpoint_kept_after_restore():
     # 4 tokens: the checkpoint 4 tokens before the end of the prompt holds exactly the prefix
     cache_n(prefix + suffixes[0][:4])
 
-    # suffixes longer than n_ubatch + 4: no new checkpoint within the prefix, only the restored one can be reused
-    for suffix in suffixes[1:]:
-        assert len(suffix) > server.n_ubatch + 4
+    # suffixes longer than the SWA cache (256 cells): the prefix is overwritten, and no new checkpoint is within it
+    suffixes = [suffix * 14 for suffix in suffixes]
+    assert all(256 + 64 < len(suffix) < server.n_ctx - len(prefix) for suffix in suffixes)
+
+    # the short prompt is still in the cache
+    assert cache_n(prefix + suffixes[0]) == len(prefix) + 4
+    # from here on only the restored checkpoint can be reused
+    for suffix in [suffixes[1], suffixes[2], suffixes[0]]:
         assert cache_n(prefix + suffix) == len(prefix) - 1
 
 
