@@ -1677,12 +1677,15 @@ bool llama_kv_cache::compacted_prefix_has_k_only_layers() const {
 }
 
 bool llama_kv_cache::compacted_prefix_has_qsa_layers() const {
-    if (model.arch != LLM_ARCH_QWEN4EXP || hparams.indexer_kpool == 0) {
+    if (hparams.indexer_top_k == 0) {
         return false;
     }
-    // Only attention layers own KV entries. QSA selects rows of the live cache directly.
+    if (model.arch != LLM_ARCH_QWEN4EXP) {
+        return !layers.empty();
+    }
+    // qwen4exp: only the attention layers with a compression ratio run the indexer
     for (const auto & layer : layers) {
-        if (hparams.dsv4_compress_ratios[layer.il] > 0) {
+        if (hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[layer.il] > 0) {
             return true;
         }
     }

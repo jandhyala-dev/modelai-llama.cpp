@@ -374,6 +374,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_AION) {
         n_head  = 6;
         n_layer = 4;
+    } else if (arch == LLM_ARCH_QUARK) {
+        n_layer = 4; // fork (modelai): with 2 layers it has no global layer, see the sliding window pattern below
     } else if (arch == LLM_ARCH_LIMITE) {
         n_head  = 4;
         n_layer = 4; // dense connections on the last two layers

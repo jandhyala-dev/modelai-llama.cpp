@@ -5,7 +5,11 @@
 //
 // also checks caches the compacted prefix cannot serve: scaled FP8 K/V, K-only (MLA) caches, and
 // models whose attention bias depends on the query-key distance
+//
+// nemochonk cannot be saved to a file (llama_arch_supports_save), so its model is built in memory
 
+#include "ggml-backend.h"
+#include "gguf.h"
 #include "llama.h"
 #include "src/llama-context.h"
 #include "src/llama-kv-cache.h"
@@ -13,13 +17,11 @@
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
-static int check_model(const char * path, bool expect_supported, const std::string & expect_reason,
-                       ggml_type type_kv = GGML_TYPE_F16) {
-    llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0; // only the cache configuration is checked
-
-    llama_model * model = llama_model_load_from_file(path, mparams);
+// takes ownership of model
+static int check_loaded_model(llama_model * model, const char * path, bool expect_supported,
+                              const std::string & expect_reason, ggml_type type_kv) {
     if (model == nullptr) {
         fprintf(stderr, "%s: failed to load model\n", path);
         return 1;
@@ -81,6 +83,74 @@ static int check_model(const char * path, bool expect_supported, const std::stri
     return rc;
 }
 
+static int check_model(const char * path, bool expect_supported, const std::string & expect_reason,
+                       ggml_type type_kv = GGML_TYPE_F16) {
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0; // only the cache configuration is checked
+
+    return check_loaded_model(llama_model_load_from_file(path, mparams), path, expect_supported, expect_reason, type_kv);
+}
+
+// one recurrent layer and one attention layer whose indexer picks 8 cells per query
+static llama_model * make_nemochonk() {
+    gguf_context * meta = gguf_init_empty();
+
+    auto key = [](const char * name) { return std::string("nemochonk.") + name; };
+    auto u32 = [&](const char * name, uint32_t value) { gguf_set_val_u32(meta, key(name).c_str(), value); };
+    auto f32 = [&](const char * name, float    value) { gguf_set_val_f32(meta, key(name).c_str(), value); };
+    auto arr = [&](const char * name, const std::vector<uint32_t> & value) {
+        gguf_set_arr_data(meta, key(name).c_str(), GGUF_TYPE_UINT32, value.data(), value.size());
+    };
+
+    gguf_set_val_str(meta, "general.architecture", "nemochonk");
+    gguf_set_val_str(meta, "tokenizer.ggml.model", "no_vocab");
+
+    u32("vocab_size",       128);
+    u32("context_length",   256);
+    u32("embedding_length", 256);
+    u32("block_count",      2);
+    arr("feed_forward_length",        { 384, 0 });
+    arr("expert_feed_forward_length", { 0, 384 });
+
+    u32("attention.head_count", 2);
+    arr("attention.head_count_kv", { 0, 1 });
+    f32("attention.layer_norm_epsilon",     1e-5f);
+    f32("attention.layer_norm_rms_epsilon", 1e-5f);
+    u32("attention.indexer.head_count", 64);
+    u32("attention.indexer.key_length", 128);
+    u32("attention.indexer.top_k",      8);
+
+    u32("ssm.conv_kernel",    4);
+    u32("ssm.inner_size",     128);
+    u32("ssm.state_size",     128);
+    u32("ssm.time_step_rank", 2);
+    u32("ssm.group_count",    2);
+
+    u32("hyper_connection.count", 3);
+    u32("moe_latent_size",        128);
+    u32("expert_count",           2);
+    u32("expert_used_count",      2);
+    u32("expert_shared_count",    1);
+    u32("expert_gating_func",     2);
+    f32("expert_weights_scale",   1.0f);
+    gguf_set_val_bool(meta, key("expert_weights_norm").c_str(), true);
+    gguf_set_val_str (meta, key("router_bias_space").c_str(), "logit");
+
+    // nothing is decoded, so the weights do not matter
+    auto set_zero = [](ggml_tensor * tensor, void *) {
+        const std::vector<uint8_t> zeros(ggml_nbytes(tensor));
+        ggml_backend_tensor_set(tensor, zeros.data(), 0, zeros.size());
+    };
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+
+    llama_model * model = llama_model_init_from_user(meta, set_zero, nullptr, mparams);
+    gguf_free(meta);
+
+    return model;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 8) {
         fprintf(stderr, "usage: %s <qwen4exp model> <qwen35 model> <deepseek2 model> <inkling2 model> <qwen4exp QSA only> <qwen4exp dense only> <lfm2 SWA>\n", argv[0]);
@@ -109,6 +179,9 @@ int main(int argc, char ** argv) {
     // Without PLE, QSA reads only live rows. Dense attention can consume a compacted prefix.
     rc |= check_model(argv[5], false, "qsa_attention");
     rc |= check_model(argv[6], true, "");
+
+    // nemochonk: an indexer picks the cells of every attention layer
+    rc |= check_loaded_model(make_nemochonk(), "nemochonk (in memory)", false, "qsa_attention", GGML_TYPE_F16);
 
     // All attention layers use SWA, leaving the base KV cache empty.
     rc |= check_model(argv[7], false, "no_attention_layers");

@@ -557,6 +557,8 @@ private:
     bool compacted_prefix_has_scaled_kv() const;
     // true if any layer has no V tensor (MLA): the K-only attention path has no compacted-prefix input
     bool compacted_prefix_has_k_only_layers() const;
+    // true if an indexer picks the cells that a query attends to (qwen4exp, nemochonk): a compacted token has
+    // no indexer key, and the solver matches attention over every cell of the range
     bool compacted_prefix_has_qsa_layers() const;
     void compacted_prefix_pack_stream_tensors(uint32_t strm, const std::vector<uint32_t> & live_cell_idxs);
 #endif // LLAMA_KV_COMPACTION
