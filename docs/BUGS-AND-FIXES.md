@@ -293,7 +293,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 | Field | Value |
 |-------|-------|
 | **Severity** | Major |
-| **Status** | Fixed locally (`upstream issue open`: [#20260](https://github.com/ggml-org/llama.cpp/issues/20260)) |
+| **Status** | Fixed upstream on 2026-05-04 ([#22654](https://github.com/ggml-org/llama.cpp/pull/22654)) in the same way as in the fork (issue [#20260](https://github.com/ggml-org/llama.cpp/issues/20260)) |
 | **Affected** | `peg-native` required-tool flows on Qwen3.5 thinking/tool-calling turns |
 | **Commit** | `edba5ae49` |
 
@@ -308,7 +308,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 | Field | Value |
 |-------|-------|
 | **Severity** | Major |
-| **Status** | Fixed locally (`upstream issue open`: [#21384](https://github.com/ggml-org/llama.cpp/issues/21384)) |
+| **Status** | Fixed locally (upstream issue [#21384](https://github.com/ggml-org/llama.cpp/issues/21384), closed without a fix) |
 | **Affected** | Gemma 4 PEG tool calling when schema-declared arrays/objects contain `{` or `}` in string values |
 | **Commit** | `edba5ae49` |
 
@@ -338,13 +338,13 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 | Field | Value |
 |-------|-------|
 | **Severity** | Major |
-| **Status** | Fixed locally (`upstream issues open`: [#21831](https://github.com/ggml-org/llama.cpp/issues/21831), [#21903](https://github.com/ggml-org/llama.cpp/issues/21903)) |
+| **Status** | Fixed upstream on 2026-05-25 ([#22929](https://github.com/ggml-org/llama.cpp/pull/22929)), which replaced the fork's fix (issues [#21831](https://github.com/ggml-org/llama.cpp/issues/21831), [#21903](https://github.com/ggml-org/llama.cpp/issues/21903)) |
 | **Affected** | `llama-server` follow-up turns on short hybrid/SWA/recurrent sessions, including tool loops |
 | **Commit** | `edba5ae49` |
 
 **What happened:** Server checkpoint creation depended on hard `64`-token thresholds. Short prompts on hybrid/SWA models often failed to retain any reusable checkpoint, so the next turn forced full prompt re-processing and the model appeared to forget the prior turn.
 
-**Fix:** Checkpoint creation now uses actual reusable-span policy instead of the old hard `64`-token cutoff. Regression coverage was added in `tests/test-server-checkpoint-policy.cpp`.
+**Fix:** The fork replaced the hard `64`-token cutoff in `edba5ae49`; upstream removed it on 2026-05-25, and its checkpoint code has been in use since the sync of that day (`63ff93d8f`). The fork's helper then only ran in its own unit test, so the 2026-12-24 sync dropped both. `test_short_session_on_a_hybrid_model` checks the server itself: with prompts of 18 and 40 tokens the next turn reuses all but the last 4.
 
 ---
 
@@ -353,7 +353,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 | Field | Value |
 |-------|-------|
 | **Severity** | Major |
-| **Status** | Fixed locally (`upstream issue open`: [#21450](https://github.com/ggml-org/llama.cpp/issues/21450)) |
+| **Status** | Fixed locally (upstream issue [#21450](https://github.com/ggml-org/llama.cpp/issues/21450), closed without a fix) |
 | **Affected** | Apple Metal `FLASH_ATTN_EXT` with practical mixed K/V layouts such as `K=q8_0`, `V=q4_0` |
 | **Commit** | `d9fa2c6ff` |
 
@@ -368,7 +368,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 | Field | Value |
 |-------|-------|
 | **Severity** | Major |
-| **Status** | Fixed locally (`upstream issue open`: [#21495](https://github.com/ggml-org/llama.cpp/issues/21495)) |
+| **Status** | Fixed locally (upstream issue [#21495](https://github.com/ggml-org/llama.cpp/issues/21495), closed without a fix) |
 | **Affected** | `peg-native` tagged XML tool-calling on Qwen3.5 / OpenClaw-style turns with multiple `<tool_call>` blocks |
 | **Commit** | `14600dfbe` |
 
@@ -571,6 +571,84 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **Fix:** The compacted state stores `range_pos0` (saved states are version 3; a version 2 state loads only if its first kept position is 0, where the range certainly started, and is rejected otherwise, 7a164e2ab); the reclaim and the mask leave cells below it alone. `/compact` computes its target and reports `original_tokens` and `compression_ratio` from `[p0, live_suffix_pos0)`, and rejects a `p0 > 0` at or after the live suffix (f564acde5; an empty range at `p0 = 0` stays the no-op it was, 7a164e2ab). `test-kv-compact-shared-cache` checks `p0 = 16` against an oracle that does not use the compaction code: `select` with zero beta equals the uncompacted cache with the dropped tokens removed (max difference 7e-6 after the reclaim; 0.061 with the range ignored).
 
+### Reading the Server Stats During a Decode Could Crash the Server
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (crash) |
+| **Status** | Fixed |
+| **Affected** | `/slots`, `/metrics` and `/props` of a server that is processing a request, from the 2026-12-02 sync (`2d3da676e`) on |
+| **Commit** | `2abd9cbe3` |
+
+**What happened:** Since [#27041](https://github.com/ggml-org/llama.cpp/pull/27041) the server answers these requests on the thread of the task queue while the main thread decodes, and upstream reads only server state there. The fork's KV numbers (positions, state size, buffer sizes) read the KV cells and the compute buffers, which the decode changes at that moment. The result was a segmentation fault in `llama_kv_cache::state_write()`, or numbers that do not belong together (`active_n_kv` 911 next to `seq_pos_max` 911).
+
+**Fix:** The server copies the numbers at the start of each yield to the queue (`server_queue::on_yield()`), and the requests read only that copy. An idle server still reads the current state. During a decode the positions are those from before it; the byte sizes need a walk over all cells (about 2 ms for 4 slots with 64k cells), so they are updated for at most 0.1% of the time, but every 10 s. `test_kv_stats_while_decoding` polls the three endpoints while 4 slots decode, and compares the numbers with the token counters of the slot: before the fix all 9 runs failed (6 of them crashed). ThreadSanitizer reports 34 data races in the KV cells for the old behavior and none for the fix. The lookup of the cache for these numbers no longer logs a warning, which each request did for a model without a KV cache, such as an embedding model (`test_stats_of_a_model_without_kv_cache`).
+
+### Query Capture Missed a Reused Graph, and a Removed Callback Could Still Run
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (use of freed memory), only with methods outside the default `/compact` allowlist |
+| **Status** | Fixed |
+| **Affected** | `self_study` and the other methods that capture queries; every caller of `llama_set_eval_callback()` |
+| **Commit** | `905f4992b` |
+
+**What happened:** `llama_set_eval_callback()` only stored the callback, and the scheduler got it when the next graph was built. The context reuses the last graph for a decode of the same shape, as between the one-token decodes of a generation. After a normal generation `self_study` therefore captured 0 queries and used `select` instead (a warning in the log, while the result still named `self_study`). In the other direction, a callback that its owner had removed was still called by the next decode of the same shape, with user data that no longer existed. The tests ran `self_study` only right after a prompt, where the first one-token decode builds a new graph.
+
+**Fix:** The setter drops the reusable graph and gives the callback to the scheduler at once. `test-kv-compact-shared-cache` checks both directions on 5 models (before: 0 of 8 queries captured, and 95 to 225 calls after the removal).
+
+### A Copy of a Compacted Sequence Lost the Replaced Context
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Major (context lost) |
+| **Status** | Fixed |
+| **Affected** | `llama_memory_seq_cp()` from a compacted sequence: the children of an `n > 1` completion on a compacted slot, and, with the prompt sharing of the 2026-12-24 sync, a request that shares a prefix with a compacted slot |
+| **Commit** | `158987403` |
+
+**What happened:** `seq_cp` copied the compacted tokens but not the flag that runs them. After a reclaim the replaced cells are gone, so the copy went on without that context, and nothing reported it. A copy that ended inside the replaced range also lost the end of that range, and its next decode was refused.
+
+**Fix:** The copy runs its compacted prefix when the source does, and a copy that ends inside the replaced range ends its own replaced range there. The version of the uploaded tensors moves on a copy as well: a target that had run a compacted prefix of the same size would otherwise have used its old tensors. `test-kv-compact-shared-cache` compares copies (whole, partial, to another stream, onto a used sequence) with their source; `test_n_cmpl_on_a_compacted_slot` covers the server.
+
+### The Server Ignored Beta After a Compaction With a Solver
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Major (lower quality than the method gives), only with methods outside the default `/compact` allowlist |
+| **Status** | Fixed |
+| **Affected** | `solver`, `omp`, `self_study` and the other methods with a non-zero beta, after any `llama_memory_seq_rm()` or `llama_memory_seq_cp()`. The server calls `seq_rm` at the start of every request, so it never used beta. `select` has zero beta and is not affected |
+| **Commit** | `819eda5ec` |
+
+**What happened:** Each layer of the store remembers whether all its beta are zero, and the graph leaves beta out if so. `seq_rm` and `seq_cp` rebuild the layers. They copied the beta values, but the new layer kept the default "all zero". Quality numbers of these methods that were measured through the server are numbers without beta; the tests and benchmarks that decode right after the compaction did use it. The fix brought up a second error: with a quantized cache, a non-zero beta gave NaN on Metal and wrong values on the CPU, because the path without flash attention transposes V, which does not work on quantized blocks.
+
+**Fix:** The rebuild updates the flag, and a quantized V is converted to F32 before it is transposed. `test-kv-compact-shared-cache` checks that a removal of no tokens and a cut keep beta in use (before: logits off by up to 0.25, equal to those without beta), and runs on a `q8_0` cache as well.
+
+### A Position Shift Did Not Rotate the Compacted K
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Major (wrong attention) |
+| **Status** | Fixed |
+| **Affected** | A compacted sequence after `llama_memory_seq_add()` or `llama_memory_seq_div()`: the server with `--context-shift` or `--cache-reuse` (both off by default) |
+| **Commit** | `2847f968c` |
+
+**What happened:** The K of a token carries the rotation of its position. After a shift the next decode rotates the K of the live cells. The compacted tokens got their new positions, but their K kept the old rotation, so the model saw them at the wrong distance. The test for a shift compared a run with a reclaim to one without, and both were wrong in the same way.
+
+**Fix:** The store records how far each token has moved, and the memory update that rotates the live cells rotates the compacted K too. `test-kv-compact-shared-cache` now compares the shift with the same tokens in a cache without compaction (before: logits off by 0.03, now by less than 2e-4); `test_moved_compacted_tokens` covers both server features.
+
+### A Compaction Did Not Wait for a Pending Shift or Copy
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Major (wrong context) |
+| **Status** | Fixed |
+| **Affected** | `llama_kv_cache_compact()` right after `llama_memory_seq_add()` or a copy to another stream; the server with `--no-kv-unified`, when a `/compact` waits for the first slot of an `n > 1` request |
+| **Commit** | `511163b05` |
+
+**What happened:** The K-shift, and the copy of K and V to another stream, run with the next decode. A compaction before that read K without the rotation, or cells of the copy that were not filled yet. The reclaim also moved the cells of a source that its copy had not read: if the first completion of an `n > 1` request ended with its first token and a `/compact` was waiting for that slot, the other completions went on with wrong cells.
+
+**Fix:** Both entry points run the pending updates first, and the reclaim refuses while a copy is pending, as it did for a shift. Covered by `test-kv-compact-shared-cache` and `test_compact_a_slot_that_is_still_copied`.
+
 ---
 
 ## Minor Bugs
@@ -674,6 +752,10 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 ### Documentation Described `select` as Attention-Score Selection
 
 **Commit:** this documentation update (after `7443c3856`) | The algorithm, integration, design-decision and highlights documents described `select` as top-k by attention score. Since `6f33d3c5c` it keeps the earliest positions of the compacted range.
+
+### New Upstream Features That Did Not Fit Compaction (2026-12-24 Sync)
+
+**Commits:** `158987403`, `4dc992a19` | Found before the sync was published. A busy slot now shares its prompt prefix with new requests; a compacted slot does not, because those requests did not ask for a lossy context (`test_busy_compacted_slot_keeps_its_prefix`). The key of the disk prompt cache (`--cache-disk`) includes the version of the compacted state, so a file from an older format is not offered (`test-state-restore-compacted-prefix`). Compaction is refused on Nemochonk (`qsa_attention`): its indexer picks the cells that a query attends to, and a compacted token has no indexer key (`test-kv-compact-arch-gate`).
 
 ### Minor Fixes (Bundled in Earlier Commits)
 

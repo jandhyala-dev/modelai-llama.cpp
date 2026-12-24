@@ -69,6 +69,7 @@ If either check finds results, the workflow creates a GitHub Issue tagged `upstr
 
 | Date | Commits Synced | Notable Changes | Merge Commit |
 |------|---------------|-----------------|-------------|
+| 2026-12-24 | 465 upstream commits (`e73bdeb34`..`29bf7a1b2`) | Prompt sharing between slots (#32358), disk prompt cache (#32303), draft contexts that share compute buffers (#34202), chat dialects (#35332), memory creation in the model classes (#35070), `test-backend-ops` split into files, new models (Aion, Clef2, GLM Loop, Nemochonk, Quark). Fork adaptations (`158987403`, `4dc992a19`): a copy of a compacted sequence keeps its compacted prefix, a compacted slot does not share its prompt, the disk-cache key covers the compacted state, Nemochonk is refused. Older bugs fixed on the way: a server crash when stats are read during a decode (`2abd9cbe3`), query capture on a reused graph (`905f4992b`), beta ignored by the server (`819eda5ec`), the compacted K after a position shift (`2847f968c`), a compaction before a pending shift or copy (`511163b05`). 3 new workflows disabled | `0d4b73368` |
 | 2026-12-12 | 293 upstream commits (`7d58ebd90`..`e73bdeb34`), atop 10 staged fork commits | Metal mixed K/V kernel dispatch and alignment, Qwen4Exp sparse-attention and LFM2 empty-cache gates, Cohere ASR self-attention query capture, COT version stamp. Disabled the inherited HRX workflow. | Merge parents `e91879d2c` and `e73bdeb34` |
 | 2026-12-02 | 2,808 upstream commits (`d67c0b410`..`7d58ebd90`) in 6 checkpoints of ~470 | llama_batch_ext / llama_process (old batch API deprecated), FP8 KV with scales, kv_rows attention, attention bias added to the KQ mask, KV-cell token IDs, SvelteKit UI, 20 new workflows disabled. Fork adaptations: compacted prefix on the new attention paths, beta divided by the ALiBi slope, Gemma 4 stringified containers, Qwen3-Coder repeated calls. Compaction fixes found on the way (`c11cfd786`): beta scale, NaN bias, missing synchronization, V overflow, F32 cache, hybrid inputs, MLA refusal | `2d3da676e` |
 | 2026-04-15 | 1 local compatibility fix | Qwen3.5 / OpenClaw repeated XML tool-call parsing and streaming diff recovery | `14600dfbe` |
@@ -80,16 +81,16 @@ If either check finds results, the workflow creates a GitHub Issue tagged `upstr
 
 ## Upstream Issues Fixed Locally in This Fork
 
-The fork carries local fixes for these because they hit ModelAI / COT hot paths. Upstream status checked 2026-12-12: all were closed upstream without a fix (inactivity), except #21919, which upstream fixed on 2026-05-14 with a splitter equivalent to the fork's; `7443c3856` dropped the fork's version and kept its regression test.
+The fork carries local fixes for these because they hit ModelAI / COT hot paths. Upstream status checked 2026-12-24: #21495, #21384 and #21450 were closed for inactivity without a fix. Upstream has fixed the others: #20260 on 2026-05-04 ([#22654](https://github.com/ggml-org/llama.cpp/pull/22654)) in the same way as the fork, #21919 on 2026-05-14 with a splitter equivalent to the fork's, and #21831 / #21903 on 2026-05-25 ([#22929](https://github.com/ggml-org/llama.cpp/pull/22929)). For these the fork runs upstream's code and keeps a regression test.
 
 | Upstream Issue | Local Commit | Local Status | Notes |
 |----------------|--------------|--------------|-------|
 | [#21495](https://github.com/ggml-org/llama.cpp/issues/21495) | `14600dfbe` | Fixed locally | Qwen3.5 tagged XML parser now accepts repeated `<tool_call>` blocks and preserves monotonic streaming diffs for OpenClaw-style `exec(command)` turns |
-| [#20260](https://github.com/ggml-org/llama.cpp/issues/20260) | `edba5ae49` | Fixed locally | Required-tool PEG parsers now tolerate short bridge text before the first `<tool_call>` |
+| [#20260](https://github.com/ggml-org/llama.cpp/issues/20260) | `edba5ae49` | Fixed upstream 2026-05-04; the parser code is upstream's again | Required-tool PEG parsers tolerate short bridge text before the first `<tool_call>`; tested in `tests/test-chat.cpp` |
 | [#21384](https://github.com/ggml-org/llama.cpp/issues/21384) | `edba5ae49` | Fixed locally | Schema-declared arrays / objects are coerced back from stringified JSON on completed PEG parses |
 | [#21450](https://github.com/ggml-org/llama.cpp/issues/21450) | `d9fa2c6ff` | Fixed locally on Metal FA path | Practical mixed `q8_0` with `q4_0/q4_1/q5_0/q5_1` K/V pairs now work on `FLASH_ATTN_EXT` |
 | [#21919](https://github.com/ggml-org/llama.cpp/issues/21919) | `edba5ae49`, dropped in `7443c3856` | Fixed upstream 2026-05-14; `src/unicode.cpp` is upstream's again | `tests/test-unicode-split.cpp` keeps the fork's long combining-mark regression test, which passes on upstream's splitter |
-| [#21831](https://github.com/ggml-org/llama.cpp/issues/21831), [#21903](https://github.com/ggml-org/llama.cpp/issues/21903) | `edba5ae49` | Fixed locally | Short hybrid / SWA sessions keep reusable checkpoints instead of forcing full prompt re-processing next turn |
+| [#21831](https://github.com/ggml-org/llama.cpp/issues/21831), [#21903](https://github.com/ggml-org/llama.cpp/issues/21903) | `edba5ae49`, dropped in `d68e26f04` | Fixed upstream 2026-05-25 | Short hybrid / SWA sessions keep reusable checkpoints instead of forcing full prompt re-processing next turn; tested by `test_short_session_on_a_hybrid_model` |
 
 ## Upstream Issues Verified Compatible
 
@@ -144,6 +145,6 @@ gh workflow list -R $R --all --json path,state -q '.[] | select(.state=="active"
 
 A workflow that upstream adds in the window is not registered until its first push, so check the new tree first: a new workflow with a `push` trigger and no branch filter needs a decision before the push.
 
-The 2026-12 sync disabled 20 more: `behavior-check`, `build-apple-daily`, `build-wasi`, `build-wasm`, `ci-self-hosted-{cpu,cuda,kleidiai,metal,openvino,vulkan,webgpu}`, `make-release`, `models-check`, `pr-draft-label`, `pr-video-demo-label`, `release-publish`, `server-speculative`, `ui-chat-publish`, `ui-lib-publish`, `ui-storybook` (and upstream deleted `build-cmake-pkg`, `build-rpc`, `build-self-hosted`).
+The 2026-12 sync disabled 20 more: `behavior-check`, `build-apple-daily`, `build-wasi`, `build-wasm`, `ci-self-hosted-{cpu,cuda,kleidiai,metal,openvino,vulkan,webgpu}`, `make-release`, `models-check`, `pr-draft-label`, `pr-video-demo-label`, `release-publish`, `server-speculative`, `ui-chat-publish`, `ui-lib-publish`, `ui-storybook` (and upstream deleted `build-cmake-pkg`, `build-rpc`, `build-self-hosted`). The 2026-12-24 sync disabled `build-hexagon-stub`, `build-riscv-spacemit` and `ci-self-hosted-vulkan-intel`.
 
 `modelai-ci` runs `ctest -L 'main|behavior' -LE 'model|python'` (the same set as the local gate): upstream moved many former `main` tests to a `behavior` label; `model` tests download models, and the `python` ones need torch / transformers / jinja2, which the CI image does not install.

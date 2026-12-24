@@ -36,9 +36,9 @@
 | K-only caches (MLA: no V tensors) | Direct | Refused: `k_only_cache` (the K-only attention path has no compacted-prefix input) |
 | Relative-position attention bias (Inkling2, T5) | Direct | Refused: `relative_position_bias` (a compacted key has no distance to the query) |
 | Hybrid with every attention layer in the sliding window (LFM2) | Empty base KV cache | Refused: `no_attention_layers` |
-| Qwen4Exp sparse attention without PLE | Hybrid | Refused: `qsa_attention` (the indexer selects live KV rows) |
+| Sparse attention with an indexer (Qwen4Exp without PLE, Nemochonk) | Hybrid / direct | Refused: `qsa_attention` (the indexer selects live KV rows) |
 
-Every generated test model is run through `test-kv-compact-beta-units` when the compaction graph changes: an architecture the gate accepts must show beta reaching its logits (or, for models whose logits barely depend on attention, its attention output).
+Every generated test model is run through `test-kv-compact-beta-units` when the compaction graph changes: an architecture the gate accepts must show beta reaching its logits (or, for models whose logits barely depend on attention, its attention output). Generate the models with a fixed seed (`test-llama-archs -s 1 -o <dir>`). The build's own test models get random weights, and with some of them the logits of Gemma 4 and Metis barely depend on attention, so the test fails by chance.
 
 ## Store to KV Cache Integration
 
@@ -63,11 +63,20 @@ On iSWA layouts, only the base cache participates in compaction.
 A compaction of `[p0, live_suffix_pos0)` stores `range_pos0 = p0` and `live_suffix_pos0` with the sequence. Its compacted tokens stand for that whole range:
 
 - **Attention:** while the compacted prefix runs, the sequence's own cells in `[range_pos0, live_suffix_pos0)` are masked (`compacted_prefix_hide_replaced_cells()`), so a prefix whose cells were not reclaimed is not attended twice. Cells below `range_pos0` (for example a system prompt kept by `p0 > 0`) stay attended.
-- **Reclaim:** `compacted_prefix_reclaim_live_kv()` removes the sequence from the cells of that range. In a stream that other sequences share (the server's `-np auto`, a unified cache) it frees them in place; moving other sequences' cells would race with their decodes and copy the whole cache. A stream the sequence owns is packed to its front, which shrinks the active window. After a successful compaction it refuses only while a K-shift is pending (it also refuses a sequence without an enabled compacted prefix or without a boundary); refused, the cells stay masked. The caller synchronizes the context first (`llama_kv_cache_compact()` and the server's `/compact` do).
+- **Reclaim:** `compacted_prefix_reclaim_live_kv()` removes the sequence from the cells of that range. In a stream that other sequences share (the server's `-np auto`, a unified cache) it frees them in place; moving other sequences' cells would race with their decodes and copy the whole cache. A stream the sequence owns is packed to its front, which shrinks the active window. After a successful compaction it refuses only while a K-shift or a copy between streams is pending (it also refuses a sequence without an enabled compacted prefix or without a boundary); refused, the cells stay masked. The caller first runs the pending updates of the memory, which would wait for the next decode, and synchronizes the context (`llama_kv_cache_compact()` and the server's `/compact` do).
 - **Positions:** the sequence's position range includes the compacted range: `seq_pos_min` is at most `range_pos0` and `seq_pos_max` at least `live_suffix_pos0 - 1`, so a decode continues at `live_suffix_pos0` even when the last token was not kept. Removing a tail that holds `live_suffix_pos0` (a prompt that diverges inside the compacted range) moves it to the start of the removed range; removing a range that holds `range_pos0` moves it past that range, so a context shift moves both bounds together. A shift that takes `range_pos0` below 0 moves it to 0, or to the end of the shifted range when every shifted replaced cell is dropped.
+- **K-shift:** the K of a compacted token carries the rotation of its position (RoPE), like the K of a cell. The store records how far each token has moved (`k_shift`), and the next memory update rotates its K with the same graph as the live cells (`compacted_prefix_apply_k_shift()`). The rotation goes through F32, also for a quantized cache.
 - **Batching:** on a unified cache (one attention stream) the compacted prefix of one sequence runs in a ubatch shared with other sequences, whose rows get -inf on its columns (a token that belongs to the compacted sequence and another one stops the prefix from running in that ubatch, as before). `init_batch` of every memory type splits a batch by sequence (`split_seq`) only when it holds two sequences that run a compacted prefix, or on a multi-stream cache, where the compacted path needs a ubatch of one sequence. While a compacted prefix runs, graph reuse is off, so a step costs a graph rebuild.
 - **State:** saved states are version 3 (`range_pos0` after `live_suffix_pos0`). A version 2 state loads only if its first kept position is 0 (`range_pos0 = 0`); a later one fits both a later range start and a scoring method that skipped the first tokens, so it is rejected. A compacted prefix runs only if its K and V are finite and every beta is -inf or within +/-1e4, checked when execution is enabled (after a compaction or a restore): in a ubatch shared with other sequences its K, V and beta reach their attention. Older binaries reject version 3 states.
+- **Copies:** `llama_memory_seq_cp()` copies the compacted tokens whose positions are in the copied range, and the copy runs them if the source does. A copy that ends inside the replaced range ends its own replaced range there; if no kept token is in the copied part, the copy has no compacted prefix.
 - **Known limit:** a sequence whose live K or V cells are already non-finite affects the other sequences of a shared ubatch, as upstream's dense attention does; with flash attention upstream isolates them through kv_rows, which is off while a compacted prefix runs.
+
+### Compacted Slots in the Server
+
+- **Shared prompts:** a busy slot shares its prompt prefix with a new request, but not when it is compacted: the new request did not ask for a lossy context. A request that lands on the idle compacted slot, or that restores its state from the prompt cache, does continue from the compacted prefix. The children of an `n > 1` request copy it.
+- **Full cache:** a compacted slot that is paused to free cells (`--kv-unified-preempt`) computes its full prompt again when it resumes, without the compacted prefix.
+- **Disk prompt cache (`--cache-disk`):** entries are keyed by the prompt tokens and keep the state that was saved first, so a compacted and a full state of the same prompt do not replace each other. The key includes the version of the compacted state.
+- **Stats during a decode:** `/slots`, `/metrics` and `/props` are answered while a decode runs. Their KV numbers are then a copy from before the decode (`update_modelai_stats_on_yield()`); the byte sizes can be up to 10 s old, because reading them walks all cells. Code that answers these requests must not read the context.
 
 ## Graph Construction
 
@@ -81,6 +90,8 @@ The flow is:
 4. execute attention with the combined sources
 
 The compacted `V` path is stored canonically and permuted when the live cache uses a transposed V layout.
+
+A layer whose beta is zero for every token (`select`) runs without beta, with flash attention if that is on. A non-zero beta needs the path without flash attention for that layer. This path transposes V, so the V of a quantized cache is converted to F32 first. The store keeps "all beta zero" per layer (`zero_beta_cached`); every operation that rebuilds the layers (`seq_rm`, `seq_cp`, a state restore) has to update it.
 
 ## `set_input_*()` Data Flow
 
@@ -99,7 +110,7 @@ Compacted-prefix execution requires all of the following:
 
 - supported model architecture
 - supported memory layout
-- single logical sequence in the ubatch
+- at most one sequence with a compacted prefix in the ubatch (unified cache), or a ubatch of one sequence (multi-stream cache)
 - 1D positional semantics
 - compacted prefix configured and enabled for the sequence
 
@@ -107,7 +118,7 @@ Compacted execution is explicitly blocked for:
 
 - M-RoPE models
 - SWA-layer compaction
-- hybrid recurrent-attention models
+- the other cases that the support matrix lists as refused
 - unsupported graph/memory layouts
 
 ## Pipeline Modes
