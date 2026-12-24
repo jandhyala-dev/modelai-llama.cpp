@@ -56,7 +56,7 @@ int32_t llama_kv_cache_compact(
         return -1;
     }
     if (!llama_kv_compact_settle_cache(ctx, kv)) {
-        LLAMA_LOG_ERROR("%s: a pending update of the KV cache failed\n", __func__);
+        LLAMA_LOG_ERROR("%s: failed to update the KV cache before the compaction\n", __func__);
         return -1;
     }
 

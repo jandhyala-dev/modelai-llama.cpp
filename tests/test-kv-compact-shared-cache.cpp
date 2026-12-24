@@ -23,7 +23,7 @@
 //      compacted tokens;
 //  11. a compaction first runs the K-shift or the copy to another stream that waits for the next decode, also while a
 //      draft context computes in the same compute buffers or after a setting that makes the graphs larger, and gives an
-//      error if that fails;
+//      error if that fails or if there is no memory for the larger graphs;
 //  12. the cells of a sequence can lie anywhere in the cache.
 // Every measurement uses fresh contexts, so no check removes decoded tokens except the oracle and
 // the context shift, which run only where the memory supports them: on generated iSWA and hybrid
@@ -69,6 +69,31 @@ void check(bool cond, const std::string & msg) {
     if (!cond) {
         n_failed++;
     }
+}
+
+// a sampler for the backend whose graph needs more memory than there is
+// (on the CPU the address sanitizer stops at such a size, unless its option allocator_may_return_null is set)
+llama_sampler_ptr make_huge_sampler() {
+    static llama_sampler_i iface = {
+        /* .name              = */ [](const llama_sampler *) { return "huge"; },
+        /* .accept            = */ nullptr,
+        /* .apply             = */ [](llama_sampler *, llama_token_data_array *) {},
+        /* .reset             = */ nullptr,
+        /* .clone             = */ nullptr,
+        /* .free              = */ nullptr,
+        /* .backend_init      = */ [](llama_sampler *, ggml_backend_buffer_type_t, uint32_t) { return true; },
+        /* .backend_accept    = */ nullptr,
+        /* .backend_apply     = */ [](llama_sampler *, ggml_context * ctx, ggml_cgraph * gf, llama_sampler_data * data) {
+            ggml_tensor * first = ggml_view_1d(ctx, data->logits, 1, 0);
+            ggml_build_forward_expand(gf, ggml_repeat_4d(ctx, first, 1 << 30, 1 << 18, 1, 1)); // 1 PiB
+        },
+        /* .backend_set_input = */ nullptr,
+        /* .backend_reset     = */ nullptr,
+        /* .copy_state        = */ nullptr,
+    };
+    llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init(&iface, nullptr));
+    return chain;
 }
 
 int fail(const std::string & msg) {
@@ -796,6 +821,21 @@ int main(int argc, char ** argv) {
             std::vector<float> logits;
             check(ok && !kv->compacted_prefix_reclaim_live_kv(0) && probe(c.ctx, 1, n_prompt, logits) &&
                   kv->compacted_prefix_reclaim_live_kv(0), "a reclaim is refused until the copy is done");
+        }
+        {
+            // the decode loop of the server catches an exception, but nothing does that for a compaction
+            llama_sampler_ptr huge = make_huge_sampler();
+            ctx_ptr c; c.ctx = make_ctx(2, false);
+            bool ok = c.ctx != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && llama_set_sampler(c.ctx, 0, huge.get());
+            std::vector<float> logits;
+            if (ok) {
+                const bool compacted = compact_api(c.ctx, 0);
+                check(!compacted && is_range(live_positions(kv_of(c.ctx), 0), 0, n_prompt),
+                      "a compaction gives an error if there is no memory for the graphs of a new setting, and changes nothing");
+                ok = llama_set_sampler(c.ctx, 0, nullptr) && compact_api(c.ctx, 0) && probe(c.ctx, 0, n_prompt, logits);
+            }
+            const auto d = compare(logits, l_src);
+            check(ok && same(d), "it works without that setting (" + fmt(d) + ")");
         }
         if (can_shift && oracle_valid) {
             // the K-shift for the last 160 tokens of the prompt waits for the next decode

@@ -4180,7 +4180,7 @@ private:
                     // this slot to its children waits for the next decode, but the reclaim moves the cells
                     if (!llama_kv_compact_settle_cache(ctx_tgt, kv)) {
                         clear_pending();
-                        send_error(task, "A pending update of the KV cache failed", ERROR_TYPE_SERVER);
+                        send_error(task, "Failed to update the KV cache before the compaction", ERROR_TYPE_SERVER);
                         break;
                     }
 
