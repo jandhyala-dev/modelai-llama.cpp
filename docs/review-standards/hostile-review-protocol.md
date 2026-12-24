@@ -794,7 +794,7 @@ Each hazard class below has caused a real bug in this fork (details in `docs/BUG
 | Hazard class | Past bug | Mandatory check |
 |---|---|---|
 | Stale slot or prompt state after a KV mutation | Crash on a stale prompt cache after reclaim; post-compaction "amnesia" | 3j: after any KV mutation (`seq_rm`, compaction, reclaim), trace the slot's prompt tokens, `n_past`, `pos_min`/`pos_max`, and checkpoints into the next request |
-| Per-sequence flags not propagated | `seq_cp`, state save/restore, and `clear()` dropped or kept a stale `is_imrope` | 5c with rows for `seq_rm`, `seq_cp`, `seq_keep`, `seq_add`, `seq_div`, `clear`, `state_write`, `state_read`, compaction, reclaim, slot save/restore, checkpoint create/restore |
+| Per-sequence flags not propagated | `seq_cp`, state save/restore, and `clear()` dropped or kept a stale `is_imrope`; `seq_cp` dropped the flag that runs a compacted prefix, so copies lost the replaced context | 5c with rows for `seq_rm`, `seq_cp`, `seq_keep`, `seq_add`, `seq_div`, `clear`, `state_write`, `state_read`, compaction, reclaim, slot save/restore, checkpoint create/restore |
 | Half-open range arithmetic | `seq_rm(p0, n_tokens)` instead of `seq_rm(p0, p0 + n_tokens)` | 3d with `p0 != 0` and `p0 > n_tokens` |
 | -inf/NaN from empty selections | Union truncation left heads with no positions: beta = -inf, NaN in V | 3k with a head whose selection is empty |
 | Infeasible budgets and non-terminating allocation | `min_per_head * n_heads > budget`; allocation loop ran past its cap | 3k feasibility and termination with every head at its cap |
@@ -821,6 +821,12 @@ Each hazard class below has caused a real bug in this fork (details in `docs/BUG
 | A replacement enabled while the data it replaces is still read | Compacted prefix enabled before (or without) the reclaim: the original prefix was attended as well | Trace what the consumer reads between enable and cleanup, and for a refused or skipped cleanup; compare against the cleaned-up result |
 | A feature that runs only in some batch shapes | The compacted prefix ran only in single-sequence ubatches, and the server's multi-slot batches skipped it | List the shapes the scheduler produces (server slots, unified and multi-stream caches) and test each against a single-sequence decode |
 | A test that passes because the feature is off | `/compact` contract tests passed on a 404 (endpoint not enabled) | Assert the success status before the property under test; a mutation that disables the feature must fail the test |
+| Fork code on a path that upstream moves to another thread | `/slots`, `/metrics` and `/props` read the KV cells on the queue's worker thread while the main thread decoded: crash | 3f: for every server task handler with fork code, name the thread that runs it and what the decode changes meanwhile; send the requests during generation, also with ThreadSanitizer |
+| A reused graph keeps what it was built with | `llama_set_eval_callback()` reached only the next graph that was built: a capture after a generation saw nothing, and a removed callback still ran | 3j with the reused graph as one of the caches; test every setting change between two decodes of the same shape |
+| A fork fix that nothing calls any more | Upstream rewrote the server's checkpoint code; the fork's helper then ran only in its own unit test, which kept passing | The B6 check for callers; test through the real entry point (server, CLI), not only the helper |
+| A cached property that a copy of the data does not refresh | `seq_rm` and `seq_cp` rebuilt the layers of a compacted prefix with their beta, but the new layer kept its default "all beta zero", so the graph left beta out; the server calls `seq_rm` with every request | For every flag or count derived from stored data, list each operation that rebuilds, copies or restores the data and check that it updates the flag; test through the calls the server makes, not only right after the compaction |
+| Work that waits for the next decode | `seq_add` and a copy between streams change K and V only with the next memory update: a compaction before it read K without the rotation and cells that were not filled, and moved cells that the copy still had to read | Before host code reads or moves cells: run the pending updates, then synchronize. Test the operation directly after `seq_add` and `seq_cp`, with no decode in between |
+| A test that compares two runs with the same error | A context shift was tested as "with a reclaim equals without one"; both kept the old rotation of the compacted K | 8: at least one comparison per behavior against a result that does not use the code under test (for `select`: the kept tokens in a cache without compaction) |
 
 ### Repository contracts (section 12)
 
@@ -861,7 +867,7 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
 
 - For each file, review every fork-owned region of the merged result against the upstream changes around it.
 - Check placement, not only presence. A merge can move a fork line into an upstream function with similar text (2026-12: the hybrid iSWA compacted-prefix setup landed in upstream's new `build_inp_mem_hybrid_iswa_rel` instead of `build_inp_mem_hybrid_iswa`). Comparing the fork's added lines before and after the merge as sets cannot see this. For every fork-added line, compare its enclosing function in the fork parent and in the merged result, and explain every difference.
-- For compaction, run `test-kv-compact-beta-units` on one generated model per attention input (plain, iSWA, hybrid, hybrid iSWA, ALiBi); after graph changes, on every generated model.
+- For compaction, run `test-kv-compact-beta-units` on one generated model per attention input (plain, iSWA, hybrid, hybrid iSWA, ALiBi); after graph changes, on every generated model. Generate them with a fixed seed (`test-llama-archs -s 1 -o <dir>`): with random weights a few models fail by chance.
 
 ### B5. API and semantic drift audit
 - A full build catches changed signatures. It does not catch changed meaning that still compiles. For every upstream-changed function, struct, or field that fork code calls, extends, or initializes, read the upstream diff and check each fork call site. Known patterns:
@@ -870,6 +876,8 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
   - fields inserted into upstream structs that fork code initializes positionally (`{...}`): switch to named initialization
   - tensor dtype or shape changes where fork tensors meet upstream tensors (`ggml_concat` requires equal types)
   - changes to graph inputs, memory interfaces, and state read/write formats
+  - work that moves to another thread (`yield_to_queue()` answers some server tasks during a decode): check what fork code in it reads
+  - upstream features that start to use an operation which the fork extended but rarely ran (prompt sharing between slots calls `seq_cp` on any slot)
   - enum insertions that change `switch` coverage
 - Header-level changes to check against fork code: `git diff -U0 $MB <upstream parent> -- 'src/*.h' 'common/*.h' 'tools/server/*.h'`
 - Layer-count and recurrence uses in fork-only files, each checked for meaning (all layers, or layers excluding MTP/nextn):
@@ -881,6 +889,7 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
 - For each entry in `docs/UPSTREAM-SYNC.md` under "Upstream Issues Fixed Locally", check whether upstream has fixed it since:
   - if yes, reconcile: drop ours, or prove the two fixes compose
   - if no, prove our fix still applies to the new code structure and its regression test still exercises it (7c)
+- For each entry, find the production code that calls the fix. Undo the fix there: its test must fail. A unit test of a helper passes even when nothing calls the helper.
 
 ### B7. Runtime-only gates (all mandatory)
 - Full build of all targets with `LLAMA_FATAL_WARNINGS=ON`
@@ -917,6 +926,10 @@ None. The four compaction failures listed after the 2026-12 sync were fixed in `
 ---
 
 ## CHANGE LOG
+
+**2026-12-24**, after the 2026-12-24 upstream sync:
+- Appendix A: hazard rows for fork code on a path that upstream moves to another thread, reused graphs that keep old settings, fork fixes that nothing calls any more, cached properties that a copy does not refresh, work that waits for the next decode, and tests that compare two runs with the same error.
+- B5 names two more patterns (work moved to another thread, upstream features that start to use an operation the fork extended). B6 checks that production code still calls each local fix.
 
 **2026-12-02**, after the 2026-12 upstream sync:
 - Gate commands include the `behavior` label and run the `python` tests separately; the known-failure table drops `test-quant-type-selection`, which upstream fixed.
