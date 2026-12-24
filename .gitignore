@@ -112,7 +112,6 @@ flake.lock
 
 # Test binaries
 
-/tests/test-backend-ops
 /tests/test-double-float
 /tests/test-grad0
 /tests/test-grammar-parser
@@ -156,4 +155,6 @@ a.out.*
 # AGENTS
 
 AGENTS.local.md
+/.agents/
+/.dsh/
 .pi/SYSTEM.md

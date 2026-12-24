@@ -7,6 +7,7 @@
 #include "mtmd-helper.h"
 #include "chat.h"
 #include "base64.hpp"
+#include "hash/hash.h"
 
 #include "server-common.h"
 
@@ -892,6 +893,27 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     return max_idx; // all tokens are equal
 }
 
+server_tokens::prompt_hash server_tokens::get_hash() const {
+    std::string buf;
+    const auto append = [&buf](const void * data, size_t len) {
+        buf.append((const char *) data, len);
+    };
+
+    // the size first, so the media fields cannot pass for tokens
+    const uint64_t n_tokens = tokens.size();
+    append(&n_tokens, sizeof(n_tokens));
+    append(tokens.data(), tokens.size() * sizeof(llama_token));
+
+    for (const auto & [idx, chunk] : map_idx_to_media) {
+        const std::string_view id = mtmd_input_chunk_get_id(chunk.get());
+        const uint64_t fields[]   = { idx, mtmd_input_chunk_get_n_tokens(chunk.get()), id.size() };
+        append(fields, sizeof(fields));
+        append(id.data(), id.size());
+    }
+
+    return hash_sha256(buf.data(), buf.size());
+}
+
 common_chat_msg_spans server_tokens::find_message_spans(const common_chat_msg_delimiters & delims) const {
     std::map<size_t, size_t> skips;
     for (const auto & it : map_idx_to_media) {
@@ -1094,68 +1116,6 @@ static void load_mtmd_bitmaps(
     }
 }
 
-server_tokens process_mtmd_chat_prompt(
-        mtmd_context * mctx,
-        const common_chat_session & session,
-        const std::vector<raw_buffer> & files,
-        const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
-    const std::string text = session.prompt().str();
-    const std::string & marker = session.media_marker();
-
-    // the marker is new for each request, so user text cannot contain it
-    // search the full text: jinja ops like replace() or join() can drop COMMON_CHAT_MARK_MEDIA but keep the marker text
-    struct segment {
-        bool        is_media;
-        std::string text;
-    };
-    std::vector<segment> segs;
-    size_t start = 0;
-    if (!marker.empty()) {
-        size_t pos;
-        while ((pos = text.find(marker, start)) != std::string::npos) {
-            if (pos > start) {
-                segs.push_back({ false, text.substr(start, pos - start) });
-            }
-            segs.push_back({ true, "" });
-            start = pos + marker.size();
-        }
-    }
-    if (start < text.size()) {
-        segs.push_back({ false, text.substr(start) });
-    }
-
-    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
-    if (n_media != files.size()) {
-        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
-    }
-
-    // these will be freed upon going out of scope
-    mtmd::bitmaps bitmaps;
-    std::vector<mtmd_helper::video_ptr> videos;
-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
-
-    std::vector<mtmd_input_text> texts(segs.size());
-    std::vector<mtmd_input_part> parts(segs.size());
-    std::vector<const mtmd_input_part *> parts_ptr(segs.size());
-    size_t i_bm = 0;
-    for (size_t i = 0; i < segs.size(); i++) {
-        if (segs[i].is_media) {
-            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
-        } else {
-            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ true, /* parse_special */ true };
-            parts[i] = { &texts[i], nullptr };
-        }
-        parts_ptr[i] = &parts[i];
-    }
-
-    mtmd::input_chunks chunks(mtmd_input_chunks_init());
-    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
-        throw std::runtime_error("Failed to tokenize prompt");
-    }
-    return server_tokens(chunks, true);
-}
-
 server_tokens process_mtmd_prompt(
         mtmd_context * mctx,
         const std::string & prompt,
@@ -1187,6 +1147,90 @@ server_tokens process_mtmd_prompt(
     }
     auto result = server_tokens(chunks, true);
     return result;
+}
+
+server_tokens tokenize_chat_prompt(
+        const llama_vocab * vocab,
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        bool chat_input_special,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    // with chat_input_special, the whole prompt is one template part
+    const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
+
+    if (mctx == nullptr) {
+        // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
+        llama_tokens tokens;
+        if (llama_vocab_get_add_bos(vocab)) {
+            tokens.push_back(llama_vocab_bos(vocab));
+        }
+        for (const auto & part : prompt.parts) {
+            auto tmp = common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ !part.is_input());
+            tokens.insert(tokens.end(), tmp.begin(), tmp.end());
+        }
+        if (llama_vocab_get_add_eos(vocab)) {
+            tokens.push_back(llama_vocab_eos(vocab));
+        }
+        return server_tokens(tokens, false);
+    }
+
+    // the marker is new for each request, so user text cannot contain it
+    // search the text of every part: jinja ops like replace() or join() can drop COMMON_CHAT_MARK_MEDIA but keep the marker text
+    struct segment {
+        std::string text;
+        bool        is_input;
+        bool        is_media;
+    };
+    std::vector<segment> segs;
+    const std::string & marker = session.media_marker();
+    for (const auto & part : prompt.parts) {
+        size_t start = 0;
+        if (!marker.empty()) {
+            size_t pos;
+            while ((pos = part.text.find(marker, start)) != std::string::npos) {
+                if (pos > start) {
+                    segs.push_back({ part.text.substr(start, pos - start), part.is_input(), false });
+                }
+                segs.push_back({ "", false, true });
+                start = pos + marker.size();
+            }
+        }
+        if (start < part.text.size()) {
+            segs.push_back({ part.text.substr(start), part.is_input(), false });
+        }
+    }
+
+    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
+    if (n_media != files.size()) {
+        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+    }
+
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+
+    std::vector<mtmd_input_text> texts(segs.size());
+    std::vector<mtmd_input_part> parts(segs.size());
+    std::vector<const mtmd_input_part *> parts_ptr(segs.size());
+    size_t i_bm = 0;
+    for (size_t i = 0; i < segs.size(); i++) {
+        if (segs[i].is_media) {
+            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
+        } else {
+            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ false, /* parse_special */ !segs[i].is_input };
+            parts[i] = { &texts[i], nullptr };
+        }
+        parts_ptr[i] = &parts[i];
+    }
+
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
+        throw std::runtime_error("Failed to tokenize prompt");
+    }
+    return server_tokens(chunks, true);
 }
 
 /**
@@ -1602,6 +1646,7 @@ json oaicompat_chat_params_parse(
     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice, inputs.tools);
+    inputs.prompt_hints           = json_value(body, "prompt_hints", opt.prompt_hints);
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();
     inputs.grammar                = grammar;
     inputs.use_jinja              = opt.use_jinja;

@@ -6,15 +6,14 @@ import re
 import sys
 import subprocess
 
-HTTPLIB_VERSION = "refs/tags/v0.70.0"
+HTTPLIB_VERSION = "refs/tags/v0.72.0"
 JSON_VERSION    = "v3.12.0"
 
 # Wuffs v0.4.0-alpha.12
 WUFFS_COMMIT = "c55c7ceba7ef6560f7f6154be7db1c3a181e1321"
 
 # Wuffs modules used by mtmd, other modules are removed from the vendored file
-# webp, tga, pnm are left out on purpose: they are not worth the extra size
-# webp still works via the ffmpeg fallback (MTMD_VIDEO), tga and pnm are rarely used as model input
+# webp is left out on purpose: it is not worth the extra size, and webp still works via the ffmpeg fallback (MTMD_VIDEO)
 WUFFS_MODULES = [
     "BASE",
     "ADLER32",
@@ -24,16 +23,19 @@ WUFFS_MODULES = [
     "GIF",
     "JPEG",
     "LZW",
+    "NETPBM",
     "PNG",
+    "TARGA",
     "ZLIB",
 ]
 
-# used by examples/gguf-hash, these repos have no release tag, so we pin a commit
+# these repos have no release tag, so we pin a commit
 XXHASH_COMMIT      = "9f465f1ea932d6ad9a26cd77496311ffa544cd68"
 SHA1_COMMIT        = "e1e2536fcf6a8f9703be8c85d58724b408552287"
 SHA256_COMMIT      = "5e637272c13f200872d55ff579f7e2ab6c3f252f"
 ROTATE_BITS_COMMIT = "27e784942f67db44abf2115c6638e735b579acd1"
 
+# when adding new dependencies, add them to the acknowledgements in the README
 vendor = {
     f"https://github.com/nlohmann/json/releases/download/{JSON_VERSION}/json.hpp":     "vendor/nlohmann/json.hpp",
     f"https://github.com/nlohmann/json/releases/download/{JSON_VERSION}/json_fwd.hpp": "vendor/nlohmann/json_fwd.hpp",
