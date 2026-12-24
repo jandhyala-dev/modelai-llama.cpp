@@ -342,7 +342,8 @@ int main(int argc, char ** argv) {
         llama_context_params cparams = llama_context_default_params();
         cparams.ctx_other = t.ctx_tgt.get();
         llama_context_ptr ctx_vocab(llama_init_from_model(vocab.get(), cparams));
-        check(ctx_vocab && llama_kv_cache_compact(t.ctx_tgt.get(), 0, params) > 0,
+        params.target_tokens = n_target;
+        check(ctx_vocab && llama_kv_cache_compact(t.ctx_tgt.get(), 0, params) == n_target,
               "the target can be compacted after the draft is freed, and with a draft that has only the vocabulary");
     }
 

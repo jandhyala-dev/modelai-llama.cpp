@@ -777,7 +777,7 @@ int main(int argc, char ** argv) {
             llama_compact_params cp = llama_compact_default_params();
             cp.target_tokens      = n_target;
             cp.live_suffix_tokens = n_suffix;
-            return llama_kv_cache_compact(ctx, seq, cp) > 0;
+            return llama_kv_cache_compact(ctx, seq, cp) == (int32_t) n_target;
         };
         std::vector<float> l_src, l_dst;
         {

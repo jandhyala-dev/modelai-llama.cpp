@@ -1,12 +1,14 @@
 // A state load replaces the whole sequence: its live cells together with its compacted tokens.
 //
-// The compacted tokens stand for cells that a reclaim has freed, and after a compaction with the default parameters a
-// sequence has no live cell at all. A load that replaces only one of the two leaves a sequence with a hole in it, or with
-// tokens of two texts. This test checks for each kind of KV cache that
+// The compacted tokens stand for cells that a reclaim has freed, and after a compaction without a live suffix, which is the
+// default, a sequence has no live cell at all. A load that replaces only one of the two leaves a sequence with a hole in it,
+// or with tokens of two texts. This test checks for each kind of memory that
 //   1. a loaded sequence is the one that was saved, whatever the destination held before, and decodes like it;
 //   2. the other sequences stay as they are, also one that shares its cells with the destination;
 //   3. the same holds for a whole context, which replaces all sequences;
-//   4. a load that fails leaves the destination as it was, or empty.
+//   4. a load that fails in the KV cache with the compacted tokens leaves the sequence there as it was, or empty. An iSWA or a
+//      hybrid memory loads its parts one after the other, and after a failure its other parts can hold the new state or still
+//      the old one. That is the same without a compaction, so a caller has to clear the sequence after a failed load.
 //
 // usage: test-kv-compact-state-load <model>...
 
@@ -32,6 +34,8 @@ namespace {
 using bytes  = std::vector<uint8_t>;
 using logits = std::vector<float>;
 
+constexpr int n_target = 24; // a compaction keeps this many tokens
+
 int n_failed = 0;
 int n_checks = 0;
 
@@ -54,7 +58,7 @@ struct content {
 const content contents[] = {
     { "nothing",                        0, -1, false, false },
     { "a text",                        56, -1, false, false },
-    { "a compacted text",              56,  0, true,  false }, // the default parameters
+    { "a compacted text",              56,  0, true,  false }, // without a live cell
     { "a compacted text, 8 live",      56,  8, true,  false },
     { "a compacted text, no reclaim",  56,  8, false, false },
     { "a longer text",                100, -1, false, false },
@@ -99,9 +103,11 @@ void fill(llama_context * ctx, llama_seq_id seq, int text, const content & c) {
     }
     if (c.n_live >= 0) {
         llama_compact_params params = llama_compact_default_params();
+        params.target_tokens      = n_target; // the default ratio compacts nothing on the hybrid models
         params.live_suffix_tokens = c.n_live;
         params.reclaim            = c.reclaim;
-        GGML_ASSERT(llama_kv_cache_compact(ctx, seq, params) > 0);
+        GGML_ASSERT(llama_kv_cache_compact(ctx, seq, params) == n_target);
+        GGML_ASSERT(llama_kv_compact_get_cache(ctx->get_memory())->compacted_prefix_execution_enabled(seq));
     }
 }
 
@@ -298,7 +304,7 @@ void check_failed_load(llama_model * model, bool unified) {
             check(llama_state_set_data(ctx.get(), whole_other.data(), whole_other.size()) == 0 && save_all(ctx.get()) == before_all,
                   what + ": a whole context of another kind changes nothing");
 
-            // A state that is cut off. Only the KV cache with the compacted tokens is checked, it comes first in the state
+            // A state that is cut off in the KV cache with the compacted tokens, which comes first. Only this cache is checked
             const bytes  kv_before     = save_kv(ctx.get(), 1);
             const bytes  kv_before_all = save_kv(ctx.get(), -1);
             const size_t n_kv          = save_kv(ctx_src.get(), 0).size();
@@ -326,7 +332,7 @@ void check_failed_load(llama_model * model, bool unified) {
                 n_unchanged += now == kv_before;
                 GGML_ASSERT(load(ctx.get(), 1, before));
             }
-            check(n_bad == 0, what + ": cut off, it leaves the sequence as it was or empty (" + std::to_string(n_bad) + " of " + std::to_string(cuts.size()) + " do not)");
+            check(n_bad == 0, what + ": cut off, it leaves the sequence in this cache as it was or empty (" + std::to_string(n_bad) + " of " + std::to_string(cuts.size()) + " do not)");
             check(n_unchanged >= n_head, what + ": cut off in its header, it changes nothing");
 
             // the same for a whole context, only if there is nothing but this KV cache
