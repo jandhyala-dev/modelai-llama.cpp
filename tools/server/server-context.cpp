@@ -1,5 +1,4 @@
 #include "server-context.h"
-#include "server-checkpoint-utils.h"
 #include <atomic>
 #include <thread>
 #include "base64.hpp"

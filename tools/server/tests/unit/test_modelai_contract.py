@@ -351,3 +351,23 @@ def test_stats_of_a_model_without_kv_cache():
     finally:
         server.stop()
         os.remove(server.log_path)
+
+
+@pytest.mark.parametrize("n_prompt", [18, 40])
+def test_short_session_on_a_hybrid_model(n_prompt: int):
+    """#21831, #21903: a prompt of less than 64 tokens gets a checkpoint too, so the next turn does not start over."""
+    global server
+    server = ServerPreset.tinylfm3omni()
+    server.n_slots = 1
+    server.cache_ram = 0
+    server.start()
+
+    def complete(prompt):
+        res = server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": 4, "temperature": 0.0})
+        assert res.status_code == 200
+        return res.body["timings"]
+
+    prompt = [1000 + i for i in range(n_prompt)]
+    assert complete(prompt)["cache_n"] == 0
+    # the next turn differs near the end: the state goes back to the checkpoint 4 tokens before the end
+    assert complete(prompt[:-2] + [5000 + i for i in range(10)])["cache_n"] == n_prompt - 4
