@@ -1578,11 +1578,14 @@ bool llama_kv_cache::supports_compaction() const {
     return compacted_prefix_runtime_supported();
 }
 
-// NOTE: must mirror the checks in compacted_prefix_runtime_supported().
-// If a new blocker is added there, add the corresponding reason here.
+// Empty if supported. The only place that decides: compacted_prefix_runtime_supported() asks it, and logs most of the reasons.
 std::string llama_kv_cache::compaction_unsupported_reason() const {
     if (n_swa > 0 || swa_type != LLAMA_SWA_TYPE_NONE) {
         return "swa_cache";
+    }
+    if (other) {
+        // the cells belong to the cache of another context (gemma4-assistant), a reclaim would take them from it
+        return "shared_cells";
     }
     if (hparams.n_pos_per_embd() > 1 && hparams.rope_type != LLAMA_ROPE_TYPE_IMROPE) {
         return "mrope_positions";
@@ -1599,10 +1602,14 @@ std::string llama_kv_cache::compaction_unsupported_reason() const {
     if (hparams.ple_ngram_size > 1) {
         return "ngram_token_history";
     }
-    if (compacted_prefix_has_qsa_layers()) {
-        return "qsa_attention";
+    if (compacted_prefix_refused) {
+        return compacted_prefix_refused;
+    }
+    if (compacted_prefix_has_split_kv()) {
+        return "tensor_split";
     }
     if (layers.empty()) {
+        // the base cache of an iSWA model whose attention layers all use the sliding window
         return "no_attention_layers";
     }
     return "";
@@ -1677,23 +1684,17 @@ bool llama_kv_cache::compacted_prefix_has_k_only_layers() const {
     return false;
 }
 
-bool llama_kv_cache::compacted_prefix_has_qsa_layers() const {
-    if (hparams.indexer_top_k == 0) {
-        return false;
-    }
-    if (model.arch != LLM_ARCH_QWEN4EXP) {
-        return !layers.empty();
-    }
-    // qwen4exp: only the attention layers with a compression ratio run the indexer
-    for (const auto & layer : layers) {
-        if (hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[layer.il] > 0) {
-            return true;
-        }
-    }
-    return false;
+bool llama_kv_cache::compacted_prefix_has_split_kv() const {
+    return model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.get_split_state_ud.n_devices > 1;
 }
 
 bool llama_kv_cache::compacted_prefix_runtime_supported() const {
+    if (compaction_unsupported_reason().empty()) {
+        return true;
+    }
+
+    // From here on it only logs, once per reason.
+
     // Check instance-level SWA config, not model-level hparams.
     // When used as kv_base inside llama_kv_cache_iswa, this instance has
     // n_swa=0 and swa_type=NONE even though the model has SWA layers.
@@ -1763,8 +1764,7 @@ bool llama_kv_cache::compacted_prefix_runtime_supported() const {
         return false;
     }
 
-    // An iSWA base cache can be empty when all attention layers use the sliding window.
-    return !layers.empty() && !compacted_prefix_has_qsa_layers();
+    return false;
 }
 
 bool llama_kv_cache::resolve_compacted_prefix_exec(
@@ -3840,6 +3840,14 @@ const slot_info_vec_t *   sinfos_in) {
     try {
         compacted_prefix.state_read(io, seq_id);
         ++compacted_prefix_version_counter;
+
+        // a reclaim has freed the cells that a compacted prefix replaces: without the prefix the sequence would lose them
+        const std::string reason = compaction_unsupported_reason();
+        for (llama_seq_id sid = 0; !reason.empty() && sid < (llama_seq_id) seq_to_stream.size(); ++sid) {
+            if (compacted_prefix.execution_enabled(sid)) {
+                throw std::runtime_error("the state has a compacted prefix, which this context does not support: " + reason);
+            }
+        }
     } catch (...) {
         // same cleanup as a failed cell restore (#27530): drop the sequence, including its
         // compacted prefix (seq_rm), and zero the K/V data the restore already wrote
