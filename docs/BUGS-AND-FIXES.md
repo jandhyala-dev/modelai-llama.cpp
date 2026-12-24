@@ -4,7 +4,7 @@ This document tracks every bug discovered, investigated, and fixed in modelai-ll
 
 We believe transparency about bugs is a quality signal, not a weakness. Every entry below was found through adversarial testing, fixed with a root-cause analysis, and verified with regression tests.
 
-**Total: 77 entries (48 Critical/Major, 29 Minor/Infra).**
+**Total: 80 entries (50 Critical/Major, 30 Minor/Infra).**
 
 ---
 
@@ -714,6 +714,32 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **Fix:** Library and server share `llama_kv_compact_settle_cache()`, which reserves, runs the updates, synchronizes and reports a failed reservation or update. `test-kv-compact-shared-cache` covers a busy draft context, a changed sampler, a K-shift that fails and a sampler that needs more memory than there is.
 
+### A State Load Could Mix Two Texts or Leave a Hole
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (wrong context without a message) |
+| **Status** | Fixed |
+| **Affected** | Programs that load states with the library functions (`llama_state_seq_set_data()` and the others) into sequences that were compacted, or from them, since `7a81a1396`. Not the server: it clears a slot after a failed load, and removes the old cells behind the loaded text before it decodes |
+| **Commit** | `fad451d6f` |
+
+**What happened:** A load dropped the compacted tokens of the destination first, and replaced its cells only if the state had cells. A sequence that was compacted with the default parameters has none left after the reclaim. Loaded over a longer text, its compacted tokens were followed by the rest of that text. The state of an empty sequence did not empty the destination either. A load that failed, for example because the state came from a cache with another number of streams, left the destination without its compacted tokens, and the cells that they had replaced were gone.
+
+**Fix:** A load now replaces the sequence as a whole, and if it fails the sequence stays as it was or is empty. `test-kv-compact-state-load` loads every kind of content over every other kind, for one sequence and for whole contexts, and cuts states off in many places, on four kinds of KV cache. On a Llama model the published version fails 184 of its checks.
+
+### A Compaction Did Not Wait for a Draft With Its Own Compute Buffers
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Major (wrong logits of the draft) |
+| **Status** | Fixed |
+| **Affected** | Programs that call `llama_kv_cache_compact()` on a Gemma 4 target while its draft (`gemma4-assistant`) computes. Until the 2026-12-24 sync every draft had its own compute buffers; now only one with `LLAMA_SHARE_COMPUTE_BUFFERS=0`, other devices, pipeline parallelism, tensor split or the MoE cache |
+| **Commit** | `6496e5696` |
+
+**What happened:** This draft has no K and V of its own, it reads the cells of its target, and a reclaim can move them. `8c17a1b29` made a compaction wait for a draft that shares the compute buffers of the target. A draft with its own buffers was still computing and read cells that moved: in all of three runs its logits were off by up to 0.9% of the largest one. The target checks the tokens of a draft, so this costs accepted tokens and does not change the text.
+
+**Fix:** A context knows the contexts that read its state, and a compaction waits for all of them. `test-kv-compact-draft` makes a small draft model and compacts the target while the draft computes, with shared and with own compute buffers.
+
 ---
 
 ## Minor Bugs
@@ -829,6 +855,10 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 ### A Compaction Read the KV Cache One Cell at a Time
 
 **Commit:** `62f7369dc` | Each read waits for the GPU if its memory is not visible to the CPU: on an M2 Pro with private Metal buffers a compaction from 1024 to 256 tokens (stories15M) took 2.7 s with `select` and 12 s with the solver. Neighbouring cells now share one read: 19 ms and 0.8 s. With shared buffers, the default on Apple Silicon, nothing changes (3.6 ms and 0.8 s). `test-kv-compact-shared-cache` compacts cells that alternate with those of another sequence, have a block of them in between, or wrap around the end of the cache.
+
+### The Test of All Architectures Missed Small Errors
+
+**Commit:** `97ab4f9bd` | `test-kv-compact-archs` allowed half of what one missing token changes. With a wrong compacted K in one layer only 7 of the 125 accepted models failed, with the V of two tokens swapped 3, and a gate that refuses too much was not noticed. The tolerance is now 3%, above the rounding that was measured on Metal and on the CPU, and the test has a list of the refused models: 122 and 74 models fail with these errors. The integration guide had also counted Llama Embed as tested. Its graph does not read the KV cache, so the comparison compared zeros, which now fails too.
 
 ### Minor Fixes (Bundled in Earlier Commits)
 
