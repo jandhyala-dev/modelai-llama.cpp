@@ -17,7 +17,8 @@
 //      prompts with a shared prefix this way) attends to the compacted prefix like its source, also
 //      when only the first part of the sequence is copied;
 //   9. the query capture of the self-study methods sees every token when it starts after a normal
-//      generation, whose graph the context reuses, and a removed callback is not called again.
+//      generation, whose graph the context reuses, and a removed callback is not called again;
+//  10. a non-zero beta (the methods with a solver) stays in use after llama_memory_seq_rm.
 // Every measurement uses fresh contexts, so no check removes decoded tokens except the oracle and
 // the context shift, which run only where the memory supports them: on generated iSWA and hybrid
 // models the oracle is skipped (sliding-window layers keep their own cells, a recurrent state cannot
@@ -219,6 +220,15 @@ int main(int argc, char ** argv) {
         llama_kv_compact_pipeline_stats stats = {};
         return kv->compacted_prefix_select_from_live_kv(seq, n_target, suffix_pos0, &stats, p0) &&
                kv->compacted_prefix_set_execution(seq, true);
+    };
+    // select has zero beta, the methods with a solver do not: give one to every second compacted token of seq 0
+    auto set_beta = [](llama_kv_cache * kv, float beta) {
+        for (auto & layer : kv->get_compacted_prefix()->get_seq(0)->layers) {
+            for (size_t i = 0; i < layer.beta_data.size(); i += 2) {
+                layer.beta_data[i] = beta;
+            }
+        }
+        return kv->compacted_prefix_set_execution(0, true);
     };
     // logits of one token of seq 0 and one of seq 1, decoded in one batch
     auto probe_mixed = [&](llama_context * ctx, llama_pos pos, std::vector<float> & m0, std::vector<float> & m1) {
@@ -447,12 +457,17 @@ int main(int argc, char ** argv) {
     std::printf("\n=== Copy of a compacted sequence ===\n");
     // seq 1 = the first p1 tokens of seq 0 (-1: all of them). Its next token must decode as the one of
     // seq 0 does when seq 0 itself is cut at p1. p1 below suffix_pos0 cuts the replaced range.
-    auto copy_vs_source = [&](const char * what, llama_pos p1, bool reclaim, bool unified) {
+    auto copy_vs_source = [&](const char * what, llama_pos p1, bool reclaim, bool unified, float beta = 0.0f) {
         const llama_pos pos = p1 < 0 ? n_prompt : p1;
         auto setup = [&](llama_context * ctx) {
             auto * kv = kv_of(ctx);
-            return kv != nullptr && decode_seq(ctx, text_a, 0, 0, false) && compact(ctx, kv, 0) &&
-                   (!reclaim || kv->compacted_prefix_reclaim_live_kv(0));
+            if (kv == nullptr || !decode_seq(ctx, text_a, 0, 0, false) || !compact(ctx, kv, 0)) {
+                return false;
+            }
+            if (beta != 0.0f && !set_beta(kv, beta)) {
+                return false;
+            }
+            return !reclaim || kv->compacted_prefix_reclaim_live_kv(0);
         };
         std::vector<float> src, dst;
         ctx_ptr cs; cs.ctx = make_ctx(2, unified);
@@ -466,6 +481,7 @@ int main(int argc, char ** argv) {
         }
         const auto d = compare(dst, src);
         check(ok_s && ok_d && same(d), std::string(what) + (reclaim ? ", reclaimed" : ", not reclaimed") + " (" + fmt(d) + ")");
+        return dst;
     };
     for (const bool reclaim : { true, false }) {
         copy_vs_source("the whole sequence", -1, reclaim, true);
@@ -475,7 +491,10 @@ int main(int argc, char ** argv) {
             copy_vs_source("up to a token of the live suffix",      n_prompt - 16,    reclaim, true);
             copy_vs_source("up to the end of the replaced range",   suffix_pos0,      reclaim, true);
             copy_vs_source("up to a token of the replaced range",   suffix_pos0 - 16, reclaim, true);
-            copy_vs_source("up to a token of the kept tokens",      n_target - 8,     reclaim, true);
+            const auto kept = copy_vs_source("up to a token of the kept tokens", n_target - 8, reclaim, true);
+            const auto kept_beta = copy_vs_source("up to a token of the kept tokens, with beta", n_target - 8, reclaim, true, 1.0f);
+            const auto d = compare(kept_beta, kept);
+            check(std::isfinite(d.max_abs) && !same(d), "beta changes the logits of the cut (" + fmt(d) + ")");
         }
     }
 
@@ -495,6 +514,26 @@ int main(int argc, char ** argv) {
         }
         const auto d = compare(dst, logits_ref);
         check(ok && same(d), "onto a sequence that ran its own compacted prefix (" + fmt(d) + ")");
+    }
+
+    // ------------------------------------------------------------------
+    std::printf("\n=== Non-zero beta ===\n");
+    {
+        // the server starts each request with a seq_rm of what follows the cached tokens, here nothing
+        auto run = [&](float beta, bool rm, std::vector<float> & out) {
+            ctx_ptr c; c.ctx = make_ctx(1);
+            auto * kv = kv_of(c.ctx);
+            return kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && compact(c.ctx, kv, 0) && set_beta(kv, beta) &&
+                   kv->compacted_prefix_reclaim_live_kv(0) &&
+                   (!rm || llama_memory_seq_rm(llama_get_memory(c.ctx), 0, n_prompt, -1)) && probe(c.ctx, 0, n_prompt, out);
+        };
+        std::vector<float> l_zero, l_beta, l_rm;
+        const bool ok = run(0.0f, false, l_zero) && run(1.0f, false, l_beta) && run(1.0f, true, l_rm);
+        const auto d    = compare(l_beta, l_zero);
+        const auto d_rm = compare(l_rm, l_beta);
+        // relative to what beta changes, which is little if the logits of a generated model depend little on attention
+        check(ok && std::isfinite(d.max_abs) && d.max_abs > 1e-5 && d_rm.max_abs <= 0.01 * d.max_abs,
+              "a removal of no tokens keeps it (" + fmt(d_rm) + ", without beta: " + fmt(d) + ")");
     }
 
     // ------------------------------------------------------------------

@@ -292,6 +292,15 @@ int test_seq_cp_data_integrity() {
     if (!check(store.get_seq(9)->layers[0].is_zero_beta(), "a copy should know that its beta is zero", rc)) return rc;
     store.seq_cp(3, 8, -1, -1);
     if (!check(store.is_enabled(8) && !store.execution_enabled(8), "a copy should replace the in-use flag of its target", rc)) return rc;
+
+    // a cut knows whether the beta that is left is zero: the graph leaves out the beta of a layer that says so
+    if (!check(store.configure_seq(11, 12, { 0, 2, 4 }, 8), "configure_seq for the beta check should succeed", rc)) return rc;
+    store.get_seq(11)->layers[0].beta_data = { 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f }; // head 0, position 2
+    if (!check(store.set_execution(11, true) && !store.get_seq(11)->layers[0].is_zero_beta(), "sequence 11 should have a non-zero beta", rc)) return rc;
+    store.seq_rm(11, 4, -1);
+    if (!check(store.execution_enabled(11) && !store.get_seq(11)->layers[0].is_zero_beta(), "a cut that keeps a non-zero beta should know it", rc)) return rc;
+    store.seq_rm(11, 2, -1);
+    if (!check(store.execution_enabled(11) && store.get_seq(11)->layers[0].is_zero_beta(), "a cut that leaves only zero beta should know it", rc)) return rc;
     store.seq_cp(10, 9, -1, -1);
     if (!check(!store.is_enabled(9) && !store.execution_enabled(9), "a copy of a sequence without a prefix should clear its target", rc)) return rc;
 

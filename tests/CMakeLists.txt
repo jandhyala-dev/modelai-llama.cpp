@@ -507,6 +507,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
             ARGS -m "${MODEL_DIR}/${arch}.gguf")
         set_tests_properties(test-kv-compact-shared-cache-${arch} PROPERTIES FIXTURES_REQUIRED generate-models)
     endforeach()
+    # a quantized cache: a non-zero beta needs V in F32, and a K-shift rotates K in F32
+    llama_test(test-kv-compact-shared-cache NAME test-kv-compact-shared-cache-q8_0 LABEL main
+        ARGS -m "${MODEL_DIR}/llama-dense.gguf" -ctk q8_0 -ctv q8_0 -fa on)
+    set_tests_properties(test-kv-compact-shared-cache-q8_0 PROPERTIES FIXTURES_REQUIRED generate-models)
 endif()
 
 llama_build_and_test(test-kv-compact-quality-gate.cpp LABEL "model" ARGS -m "${MODEL_DEST}")

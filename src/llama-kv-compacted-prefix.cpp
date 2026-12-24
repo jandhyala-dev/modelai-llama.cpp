@@ -137,6 +137,8 @@ std::vector<llama_compacted_prefix_store::layer_storage> rebuild_layers(
             new_layer.layout.n_head_kv,
             src_n_tokens,
             keep_indices);
+        // new layers start as zero-beta, and the graph leaves out the beta of such a layer
+        new_layer.update_zero_beta_cache();
 
         copy_selected_token_blocks(
             new_layer.v_data,

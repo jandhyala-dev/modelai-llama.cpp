@@ -104,6 +104,11 @@ static compacted_prefix_concat_result build_compacted_prefix_concat(
     } else {
         GGML_ASSERT(compacted->kq_b != nullptr && "non-zero compacted-prefix beta without a kq_b input");
 
+        // a bias takes the path without flash attention, which transposes V: the blocks of a quantized V cannot be
+        if (ggml_is_quantized(v->type)) {
+            v = ggml_cast(ctx0, v, GGML_TYPE_F32);
+        }
+
         // Beta is fitted as a logit added after the softmax scale (logit = kq_scale*(q.k) + beta,
         // see llama_kv_compact_fit_beta). build_attn_mha adds the bias to the KQ mask, which is
         // also after the scale, so beta goes in as it is; with ALiBi the mask (and so the bias)
