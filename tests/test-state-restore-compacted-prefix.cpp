@@ -81,6 +81,14 @@ public:
     std::vector<uint8_t> buf;
 };
 
+// what llama_state_seq_compat_id() hashes
+class test_io_write_layout : public test_io_write_buffer {
+public:
+    bool layout_only() const override { return true; }
+
+    void write_tensor(ggml_tensor * /* tensor */, size_t /* offset */, size_t /* size */) override {}
+};
+
 compacted_seq_snapshot snapshot_seq(const llama_compacted_prefix_store::sequence_state & seq) {
     compacted_seq_snapshot snap;
     snap.logical_token_count = seq.logical_token_count;
@@ -205,6 +213,23 @@ int main(int argc, char ** argv) {
     if (compacted_begin == seq_state.end()) {
         llama_batch_free(batch);
         return fail("failed to locate compacted-prefix blob inside saved sequence state");
+    }
+
+    // the compatibility id covers the version of the compacted-prefix format (its first field), not the
+    // state: a disk cache must not offer a file that this build cannot restore
+    {
+        test_io_write_layout layout_writer;
+        kv->state_write(layout_writer, 0, 0);
+        const size_t n = sizeof(uint32_t);
+        if (layout_writer.buf.size() < n || !std::equal(layout_writer.buf.end() - n, layout_writer.buf.end(), compacted_writer.buf.begin())) {
+            llama_batch_free(batch);
+            return fail("the state layout does not end with the compacted-prefix state version");
+        }
+        const uint64_t id_compacted = llama_state_seq_compat_id(ctx);
+        if (!kv->compacted_prefix_set_execution(0, false) || llama_state_seq_compat_id(ctx) != id_compacted || !kv->compacted_prefix_set_execution(0, true)) {
+            llama_batch_free(batch);
+            return fail("the compatibility id depends on the state of the sequence");
+        }
     }
 
     std::vector<uint8_t> corrupt_seq_state = seq_state;

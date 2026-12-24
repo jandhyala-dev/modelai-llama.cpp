@@ -12,7 +12,10 @@
 //      attends to its compacted prefix (one compacted sequence shares a ubatch with others on a
 //      unified cache; two compacted sequences, or a multi-stream cache, split by sequence);
 //   6. a reclaim while another sequence's decode is still in flight leaves that sequence intact;
-//   7. a context shift keeps the replaced cells of an unreclaimed prefix hidden.
+//   7. a context shift keeps the replaced cells of an unreclaimed prefix hidden;
+//   8. a copy of a compacted sequence (llama_memory_seq_cp: the server starts n > 1 completions and
+//      prompts with a shared prefix this way) attends to the compacted prefix like its source, also
+//      when only the first part of the sequence is copied.
 // Every measurement uses fresh contexts, so no check removes decoded tokens except the oracle and
 // the context shift, which run only where the memory supports them: on generated iSWA and hybrid
 // models the oracle is skipped (sliding-window layers keep their own cells, a recurrent state cannot
@@ -434,6 +437,60 @@ int main(int argc, char ** argv) {
         ok = ok && probe(c.ctx, 1, (llama_pos) text_b.size(), l1);
         const auto d = compare(l1, ref1);
         check(ok && same(d), "seq 1 is intact (" + fmt(d) + ")");
+    }
+
+    // ------------------------------------------------------------------
+    std::printf("\n=== Copy of a compacted sequence ===\n");
+    // seq 1 = the first p1 tokens of seq 0 (-1: all of them). Its next token must decode as the one of
+    // seq 0 does when seq 0 itself is cut at p1. p1 below suffix_pos0 cuts the replaced range.
+    auto copy_vs_source = [&](const char * what, llama_pos p1, bool reclaim, bool unified) {
+        const llama_pos pos = p1 < 0 ? n_prompt : p1;
+        auto setup = [&](llama_context * ctx) {
+            auto * kv = kv_of(ctx);
+            return kv != nullptr && decode_seq(ctx, text_a, 0, 0, false) && compact(ctx, kv, 0) &&
+                   (!reclaim || kv->compacted_prefix_reclaim_live_kv(0));
+        };
+        std::vector<float> src, dst;
+        ctx_ptr cs; cs.ctx = make_ctx(2, unified);
+        ctx_ptr cd; cd.ctx = make_ctx(2, unified);
+        const bool ok_s = cs.ctx != nullptr && setup(cs.ctx) &&
+                          (p1 < 0 || llama_memory_seq_rm(llama_get_memory(cs.ctx), 0, p1, -1)) && probe(cs.ctx, 0, pos, src);
+        bool ok_d = cd.ctx != nullptr && setup(cd.ctx);
+        if (ok_d) {
+            llama_memory_seq_cp(llama_get_memory(cd.ctx), 0, 1, p1 < 0 ? -1 : 0, p1);
+            ok_d = probe(cd.ctx, 1, pos, dst);
+        }
+        const auto d = compare(dst, src);
+        check(ok_s && ok_d && same(d), std::string(what) + (reclaim ? ", reclaimed" : ", not reclaimed") + " (" + fmt(d) + ")");
+    };
+    for (const bool reclaim : { true, false }) {
+        copy_vs_source("the whole sequence", -1, reclaim, true);
+        copy_vs_source("the whole sequence to another stream", -1, reclaim, false);
+        // a recurrent state is copied as a whole, and sliding-window layers keep their own cells
+        if (oracle_valid) {
+            copy_vs_source("up to a token of the live suffix",      n_prompt - 16,    reclaim, true);
+            copy_vs_source("up to the end of the replaced range",   suffix_pos0,      reclaim, true);
+            copy_vs_source("up to a token of the replaced range",   suffix_pos0 - 16, reclaim, true);
+            copy_vs_source("up to a token of the kept tokens",      n_target - 8,     reclaim, true);
+        }
+    }
+
+    {
+        // the target ran a compacted prefix of the same size before: its uploaded tensors must not be reused
+        ctx_ptr c; c.ctx = make_ctx(2);
+        auto * kv = kv_of(c.ctx);
+        std::vector<float> tmp, dst;
+        bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && decode_seq(c.ctx, text_b_prompt, 0, 1, false) &&
+                  compact(c.ctx, kv, 0) && kv->compacted_prefix_reclaim_live_kv(0) &&
+                  compact(c.ctx, kv, 1) && kv->compacted_prefix_reclaim_live_kv(1) && probe(c.ctx, 1, n_prompt, tmp);
+        if (ok) {
+            llama_memory_t mem = llama_get_memory(c.ctx);
+            llama_memory_seq_rm(mem, 1, -1, -1);
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+            ok = probe(c.ctx, 1, n_prompt, dst);
+        }
+        const auto d = compare(dst, logits_ref);
+        check(ok && same(d), "onto a sequence that ran its own compacted prefix (" + fmt(d) + ")");
     }
 
     if (can_shift) {

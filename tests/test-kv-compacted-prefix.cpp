@@ -279,7 +279,21 @@ int test_seq_cp_data_integrity() {
     if (seq6 == nullptr) {
         return fail("sequence 6 should exist after narrow seq_cp");
     }
-    if (!check(seq6->live_suffix_pos0 == -1, "partial seq_cp should drop out-of-range live_suffix_pos0", rc)) return rc;
+    if (!check(seq6->live_suffix_pos0 == 1, "a seq_cp that ends inside the replaced range should end the range there", rc)) return rc;
+    if (!check(store.seq_pos_max(6) == 0, "a decode of the copy should continue at the end of the copied range", rc)) return rc;
+
+    // the copy is in use exactly when its source is
+    if (!check(!store.execution_enabled(4) && !store.execution_enabled(6), "a copy of a prefix that is not in use should not be in use", rc)) return rc;
+    if (!check(store.configure_seq(7, 12, { 0, 4 }, 8) && store.set_execution(7, true), "sequence 7 should be in use", rc)) return rc;
+    store.seq_cp(7, 8, -1, -1);
+    if (!check(store.execution_enabled(8), "a full copy of a prefix in use should be in use", rc)) return rc;
+    store.seq_cp(7, 9, 0, 5);
+    if (!check(store.execution_enabled(9) && store.get_seq(9)->live_suffix_pos0 == 5, "a partial copy of a prefix in use should be in use", rc)) return rc;
+    if (!check(store.get_seq(9)->layers[0].is_zero_beta(), "a copy should know that its beta is zero", rc)) return rc;
+    store.seq_cp(3, 8, -1, -1);
+    if (!check(store.is_enabled(8) && !store.execution_enabled(8), "a copy should replace the in-use flag of its target", rc)) return rc;
+    store.seq_cp(10, 9, -1, -1);
+    if (!check(!store.is_enabled(9) && !store.execution_enabled(9), "a copy of a sequence without a prefix should clear its target", rc)) return rc;
 
     store.seq_cp(3, 3, -1, -1);
     seq3 = store.get_seq(3);

@@ -1,0 +1,187 @@
+"""A compacted slot next to the server features that copy, pause or save the state of a slot."""
+import os
+import shutil
+import tempfile
+
+import pytest
+from utils import *
+
+server = ServerPreset.tinyllama2()
+
+N_SAME = 256  # tokens shared by the prompts, the least that a busy slot shares with another request
+N_OWN  = 40   # tokens of each prompt after the shared part
+
+
+@pytest.fixture(autouse=True)
+def create_server():
+    global server
+    server = ServerPreset.tinyllama2()
+    server.n_slots = 2
+    server.n_ctx = 2048
+    server.temperature = 0.0
+    server.kv_unified = True
+    server.no_cache_idle_slots = True  # an idle slot keeps its cells
+    server.server_slots = True
+    server.server_metrics = True
+    server.endpoint_compact = True
+    server.debug = True
+    fd, server.log_path = tempfile.mkstemp(suffix=".log")
+    os.close(fd)
+    yield
+    server.stop()
+    os.remove(server.log_path)
+
+
+# the model has 512 tokens, the first N_SAME tokens do not depend on the seed
+def make_prompt(seed: int, n_own: int = N_OWN) -> list[int]:
+    same = [10 + (i * 7) % 200 for i in range(N_SAME)]
+    own  = [300 + (i * seed + seed) % 200 for i in range(n_own)]
+    return same + own
+
+
+def complete(prompt, **kwargs):
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "cache_prompt": True,
+        "return_tokens": True,
+        "ignore_eos": True,
+        "n_predict": 24,
+        **kwargs,
+    })
+    assert res.status_code == 200, res.body
+    return res.body
+
+
+def compact(id_slot: int, ratio: float = 4.0):
+    res = server.make_request("POST", "/compact", data={"id_slot": id_slot, "method": "select", "ratio": ratio})
+    assert res.status_code == 200, res.body
+    assert res.body["compacted_tokens"] > 0
+    assert res.body["reclaimed"] is True
+
+
+def n_compacted(id_slot: int) -> int:
+    res = server.make_request("GET", "/slots")
+    assert res.status_code == 200
+    return next(slot for slot in res.body if slot["id"] == id_slot)["kv"]["active_n_kv_compacted"]
+
+
+def get_metric(name: str) -> float:
+    res = server.make_request("GET", "/metrics")
+    assert res.status_code == 200
+    for line in res.body.splitlines():
+        if line.startswith(f"llamacpp:{name} "):
+            return float(line.split(" ")[1])
+    raise AssertionError(f"metric not found: {name}")
+
+
+def read_log() -> str:
+    with open(server.log_path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_busy_compacted_slot_keeps_its_prefix(compacted: bool):
+    """A busy slot shares the start of its prompt with a new request, but not when that start is
+    compacted: the new request did not ask for a lossy context."""
+    global server
+    # sharing needs flash attention, which the test model only has on the CPU
+    server.n_gpu_layer = 0
+    server.no_op_offload = True
+    server.start()
+    assert "prompt sharing between slots is enabled" in read_log()
+
+    prompt = make_prompt(3)
+    branch = make_prompt(5)
+    reference = complete(branch, id_slot=1, cache_prompt=False)["tokens"]
+    complete([1], id_slot=1, cache_prompt=False, n_predict=0)
+
+    complete(prompt, id_slot=0, n_predict=0)
+    if compacted:
+        compact(0)
+
+    # the prompts of one request are given to the slots before the first batch: the first one continues
+    # in slot 0, the second one finds slot 0 busy
+    res = complete([prompt + [7, 8, 9], branch])
+    assert [r["id_slot"] for r in res] == [0, 1]
+    assert res[0]["timings"]["cache_n"] == len(prompt)
+    assert res[1]["timings"]["cache_n"] == (0 if compacted else N_SAME)
+    assert res[1]["tokens"] == reference
+    assert n_compacted(1) == 0
+    assert (n_compacted(0) > 0) == compacted
+
+
+def test_n_cmpl_on_a_compacted_slot():
+    """All completions of one request continue from the same compacted prompt."""
+    global server
+    server.start()
+    prompt = make_prompt(3)
+
+    def compacted_slot_0():
+        complete([1], id_slot=1, cache_prompt=False, n_predict=0)
+        complete(prompt, id_slot=0, cache_prompt=False, n_predict=0)
+        compact(0)
+
+    compacted_slot_0()
+    reference = complete(prompt + [7, 8, 9], id_slot=0)["tokens"]
+    # the replaced tokens matter for this prompt, otherwise the checks below prove nothing
+    assert reference != complete(prompt + [7, 8, 9], id_slot=1, cache_prompt=False)["tokens"]
+
+    compacted_slot_0()
+    res = complete(prompt + [7, 8, 9], n_cmpl=2)
+    assert sorted(r["id_slot"] for r in res) == [0, 1]
+    for r in res:
+        assert r["tokens"] == reference
+    assert n_compacted(0) > 0
+
+
+def test_preempted_compacted_slot_recomputes_its_prompt():
+    """A compacted slot that is paused for lack of cells processes its whole prompt again and finishes."""
+    global server
+    server.n_ctx = 512
+    server.start()
+
+    prompt = make_prompt(3, n_own=0)
+    complete(prompt, id_slot=0, n_predict=0)
+    compact(0)
+
+    # both requests fit on their own but not together: 200 + 180 cells in slot 1, 3 + 180 in slot 0
+    # (its first 256 tokens are compacted). The newest request is paused, the one in slot 0
+    other = [300 + (i * 11) % 200 for i in range(200)]
+    res = complete([other, prompt + [7, 8, 9]], n_predict=180)
+    assert [r["id_slot"] for r in res] == [1, 0]
+    for r in res:
+        assert r["timings"]["predicted_n"] == 180
+    assert get_metric("kv_preemptions_total") > 0
+    assert n_compacted(0) == 0
+
+
+def test_compacted_slot_in_the_disk_cache():
+    """The saved state of a compacted slot is restored after a restart and gives the same answer."""
+    global server
+    cache_dir = tempfile.mkdtemp(prefix="llama_cache_disk_")
+    try:
+        server.n_slots = 1
+        server.cache_disk = cache_dir
+        server.cache_disk_min_tokens = 0
+        prompt = make_prompt(3)
+
+        server.start()
+        full = complete(prompt + [7, 8, 9], cache_prompt=False)["tokens"]
+        complete(prompt, cache_prompt=False, n_predict=0)
+        compact(0)
+        reference = complete(prompt + [7, 8, 9])["tokens"]
+        assert reference != full
+        complete(prompt, cache_prompt=False, n_predict=0)
+        compact(0)
+        server.stop()  # saves the idle slot
+        assert len(os.listdir(cache_dir)) > 0
+
+        server.start()
+        res = complete(prompt + [7, 8, 9])
+        assert get_metric("prompt_cache_disk_loads_total") == 1
+        assert res["timings"]["cache_n"] == len(prompt)
+        assert n_compacted(0) > 0
+        assert res["tokens"] == reference
+    finally:
+        server.stop()
+        shutil.rmtree(cache_dir, ignore_errors=True)

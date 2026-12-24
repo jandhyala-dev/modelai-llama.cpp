@@ -466,7 +466,7 @@ private:
 #ifdef LLAMA_KV_COMPACTION
     std::string compacted_prefix_last_method = "none";
 
-    // Version counter for tensor caching — bumped on configure/clear/state_read.
+    // Version counter for tensor caching — bumped on configure/clear/state_read/seq_cp.
     uint64_t compacted_prefix_version_counter = 0;
 
     // Tensor cache: stores materialized K/V/beta bytes per layer to avoid

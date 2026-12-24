@@ -543,6 +543,7 @@ void llama_compacted_prefix_store::seq_cp(llama_seq_id seq_id_src, llama_seq_id 
     const auto src_logical_token_count = src.logical_token_count;
     const auto src_live_suffix_pos0 = src.live_suffix_pos0;
     const auto src_range_pos0 = src.range_pos0;
+    const bool src_execution = src.is_execution_enabled();
 
     dst.clear(false);
 
@@ -570,11 +571,20 @@ void llama_compacted_prefix_store::seq_cp(llama_seq_id seq_id_src, llama_seq_id 
     dst.enabled = true;
     dst.is_imrope = src.is_imrope;
     dst.logical_token_count = src_logical_token_count;
-    dst.live_suffix_pos0 = pos_in(src_live_suffix_pos0, p0, p1) ? src_live_suffix_pos0 : -1;
+    // a copy that ends inside the replaced range ends there with its replaced range too, as after
+    // seq_rm(p1, -1): a decode of the copy continues at p1
+    dst.live_suffix_pos0 = std::min(src_live_suffix_pos0, p1);
     dst.range_pos0 = std::max(src_range_pos0, p0);
     dst.logical_positions = std::move(next_positions);
     dst.layers = rebuild_layers(src_layers, src_positions.size(), layouts, keep_indices);
     validate_positions(dst);
+
+    // the copy attends to what its source attends to: a reclaim has freed the replaced cells, so
+    // without this the copy would lose their content
+    if (src_execution) {
+        const bool ok = dst.set_execution_enabled(true);
+        GGML_ASSERT(ok && "the source passed the same checks");
+    }
 }
 
 void llama_compacted_prefix_store::seq_keep(llama_seq_id seq_id) {
@@ -779,6 +789,10 @@ void llama_compacted_prefix_store::state_write(llama_io_write_i & io, llama_seq_
             io_write_bytes(io, layer.v_data);
         }
     }
+}
+
+void llama_compacted_prefix_store::state_write_layout(llama_io_write_i & io) const {
+    io_write_pod(io, LLAMA_COMPACTED_PREFIX_STATE_VERSION);
 }
 
 bool llama_compacted_prefix_store::state_read(llama_io_read_i & io, llama_seq_id seq_id) {

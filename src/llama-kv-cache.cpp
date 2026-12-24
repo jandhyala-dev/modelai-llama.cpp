@@ -682,6 +682,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     GGML_ASSERT(seq_id_dst >= 0 && (size_t) seq_id_dst < seq_to_stream.size());
 
     compacted_prefix.seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    // the target can have held as many compacted tokens before: its cached tensors would look current
+    ++compacted_prefix_version_counter;
 
     const auto s0 = seq_to_stream[seq_id_src];
     const auto s1 = seq_to_stream[seq_id_dst];
@@ -3597,6 +3599,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         io.write(&n_swa, sizeof(n_swa));
         io.write(&swa_type, sizeof(swa_type));
         state_write_data(io, { 0, {} });
+        compacted_prefix.state_write_layout(io);
         return;
     }
 

@@ -1272,6 +1272,11 @@ struct server_slot {
         return res;
     }
 
+    // fork (modelai): the start of the prompt is compacted, a lossy stand-in for its tokens
+    bool is_compacted() const {
+        return get_compacted_prefix_state(get_kv_cache_base(ctx_tgt), id) != nullptr;
+    }
+
     // the other slot continues from the tokens processed so far
     void copy_prompt_to(server_slot & other) const {
         mem.seq_rm(other.id,     -1, -1);
@@ -2390,9 +2395,11 @@ private:
         auto infos = get_slot_infos();
         for (size_t i = 0; i < infos.size(); i++) {
             const server_slot & other = slots[i];
+            // fork (modelai): a compacted slot does not donate, the task did not ask for a lossy context
             infos[i].can_donate = other.is_processing()
                 && other.task->type == task.type
                 && can_share_task(*other.task)
+                && !other.is_compacted()
                 && are_lora_equal(other.lora, task_loras);
 
             const bool is_started = other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_WAIT_OTHER && other.state != SLOT_STATE_STARTED;
@@ -2419,7 +2426,7 @@ private:
 
             server_slot & donor = *get_slot_by_id(slot.id_slot_donor);
 
-            const bool same_task = donor.is_processing() && donor.task->id == slot.id_task_donor;
+            const bool same_task = donor.is_processing() && donor.task->id == slot.id_task_donor && !donor.is_compacted();
             const bool is_pending = same_task &&
                 (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
 
