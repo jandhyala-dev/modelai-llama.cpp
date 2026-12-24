@@ -300,6 +300,18 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-kv-compact-archs PROPERTIES
         FIXTURES_REQUIRED generate-models
     )
+
+    # a state load replaces live cells and compacted tokens together: plain, iSWA, hybrid and hybrid iSWA caches
+    llama_build(test-kv-compact-state-load.cpp)
+    target_include_directories(test-kv-compact-state-load PRIVATE ${PROJECT_SOURCE_DIR})
+    llama_test(
+        test-kv-compact-state-load
+        LABEL main
+        ARGS "${MODEL_DIR}/llama-dense.gguf" "${MODEL_DIR}/gemma3-dense.gguf" "${MODEL_DIR}/qwen35-dense.gguf" "${MODEL_DIR}/lfm3-dense.gguf"
+    )
+    set_tests_properties(test-kv-compact-state-load PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
 endif()
 
 # Target model for test-speculative-rejection-sampling

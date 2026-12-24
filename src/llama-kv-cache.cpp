@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -3809,8 +3810,6 @@ const slot_info_vec_t *   sinfos_in) {
         throw std::runtime_error("failed to restore kv cache: mirrored slot layout has the wrong stream count");
     }
 
-    compacted_prefix_clear(seq_id, true);
-
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
     if (n_stream_cur != n_stream) {
@@ -3821,7 +3820,16 @@ const slot_info_vec_t *   sinfos_in) {
     // clear() resets all streams at once, so doing it per stream below would keep only the last one
     if (seq_id == -1) {
         clear(true);
+    } else {
+        // the live cells go together with the compacted prefix, which stands for cells that a reclaim has freed
+        // state_read_meta() below does it only for a state with live cells, and a compaction can leave none
+        seq_rm(seq_id, -1, -1);
     }
+
+    // from here on a failure leaves the destination empty, not with a part of its cells or without its compacted prefix
+    std::unique_ptr<llama_kv_cache, std::function<void(llama_kv_cache *)>> clear_on_failure(this, [seq_id](llama_kv_cache * kv) {
+        kv->state_clear(seq_id);
+    });
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         uint32_t cell_count;
@@ -3858,23 +3866,18 @@ const slot_info_vec_t *   sinfos_in) {
         }
     }
 
-    try {
-        compacted_prefix.state_read(io, seq_id);
-        ++compacted_prefix_version_counter;
+    compacted_prefix.state_read(io, seq_id);
+    ++compacted_prefix_version_counter;
 
-        // a reclaim has freed the cells that a compacted prefix replaces: without the prefix the sequence would lose them
-        const std::string reason = compaction_unsupported_reason();
-        for (llama_seq_id sid = 0; !reason.empty() && sid < (llama_seq_id) seq_to_stream.size(); ++sid) {
-            if (compacted_prefix.execution_enabled(sid)) {
-                throw std::runtime_error("the state has a compacted prefix, which this context does not support: " + reason);
-            }
+    // a reclaim has freed the cells that a compacted prefix replaces: without the prefix the sequence would lose them
+    const std::string reason = compaction_unsupported_reason();
+    for (llama_seq_id sid = 0; !reason.empty() && sid < (llama_seq_id) seq_to_stream.size(); ++sid) {
+        if (compacted_prefix.execution_enabled(sid)) {
+            throw std::runtime_error("the state has a compacted prefix, which this context does not support: " + reason);
         }
-    } catch (...) {
-        // same cleanup as a failed cell restore (#27530): drop the sequence, including its
-        // compacted prefix (seq_rm), and zero the K/V data the restore already wrote
-        state_clear(seq_id);
-        throw;
     }
+
+    clear_on_failure.release();
 }
 
 void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
