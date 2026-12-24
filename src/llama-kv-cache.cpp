@@ -630,7 +630,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
-    compacted_prefix.seq_rm(seq_id, p0, p1);
+    if (compacted_prefix.seq_rm(seq_id, p0, p1)) {
+        ++compacted_prefix_version_counter;
+    }
 
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
@@ -3191,6 +3193,7 @@ static void cp_cache_ensure_init(
         cache.k_bytes.resize(n_layers);
         cache.v_bytes.resize(n_layers);
         cache.beta_bytes.resize(n_layers);
+        cache.beta_n_tps.assign(n_layers, 0);
     }
 }
 
@@ -3268,7 +3271,7 @@ void llama_kv_cache::set_input_compacted_prefix_kq_b(ggml_tensor * dst, int32_t 
     cp_cache_ensure_init(cp_cache, ver, seq_id, state->layers.size());
 
     // Cache hit: upload cached staging buffer to tensor (B5: backend-agnostic).
-    if (cp_cache.beta_bytes[ikv].size() == nbytes && cp_cache.beta_n_tps == n_tps) {
+    if (cp_cache.beta_bytes[ikv].size() == nbytes && cp_cache.beta_n_tps[ikv] == n_tps) {
         ggml_backend_tensor_set(dst, cp_cache.beta_bytes[ikv].data(), 0, nbytes);
         return;
     }
@@ -3280,7 +3283,7 @@ void llama_kv_cache::set_input_compacted_prefix_kq_b(ggml_tensor * dst, int32_t 
     tmp.data = cp_cache.beta_bytes[ikv].data();
     llama_compacted_prefix_set_input_beta(&tmp, state->layers[ikv], hparams.n_head(il), hparams.f_max_alibi_bias);
     ggml_backend_tensor_set(dst, cp_cache.beta_bytes[ikv].data(), 0, nbytes);
-    cp_cache.beta_n_tps = n_tps;
+    cp_cache.beta_n_tps[ikv] = n_tps;
 }
 
 void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

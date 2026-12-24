@@ -19,7 +19,8 @@
 //      when only the first part of the sequence is copied;
 //   9. the query capture of the self-study methods sees every token when it starts after a normal
 //      generation, whose graph the context reuses, and a removed callback is not called again;
-//  10. a non-zero beta (the methods with a solver) stays in use after llama_memory_seq_rm;
+//  10. a non-zero beta (the methods with a solver) stays in use after llama_memory_seq_rm, and follows a cut of the
+//      compacted tokens;
 //  11. a compaction first runs the K-shift or the copy to another stream that waits for the next decode, also while a
 //      draft context computes in the same compute buffers or after a setting that makes the graphs larger, and gives an
 //      error if that fails.
@@ -229,11 +230,11 @@ int main(int argc, char ** argv) {
         return kv->compacted_prefix_select_from_live_kv(seq, n_target, suffix_pos0, &stats, p0) &&
                kv->compacted_prefix_set_execution(seq, true);
     };
-    // select has zero beta, the methods with a solver do not: give one to every second compacted token of seq 0
+    // select has zero beta, the methods with a solver do not: give the compacted tokens of seq 0 values up to beta, no two alike
     auto set_beta = [](llama_kv_cache * kv, float beta) {
         for (auto & layer : kv->get_compacted_prefix()->get_seq(0)->layers) {
-            for (size_t i = 0; i < layer.beta_data.size(); i += 2) {
-                layer.beta_data[i] = beta;
+            for (size_t i = 0; i < layer.beta_data.size(); ++i) {
+                layer.beta_data[i] = beta * (float) (i + 1) / (float) layer.beta_data.size();
             }
         }
         return kv->compacted_prefix_set_execution(0, true);

@@ -504,7 +504,7 @@ bool llama_compacted_prefix_store::seq_rm(llama_seq_id seq_id, llama_pos p0, lla
     if (seq_id >= 0) {
         auto & state = seq(seq_id);
         if (!state.enabled) {
-            return true;
+            return false;
         }
 
         std::vector<llama_pos> next_positions;
@@ -532,6 +532,10 @@ bool llama_compacted_prefix_store::seq_rm(llama_seq_id seq_id, llama_pos p0, lla
             state.range_pos0 = state.live_suffix_pos0 >= 0 ? std::min(p1, state.live_suffix_pos0) : p1;
         }
 
+        if (next_positions.size() == state.logical_positions.size()) {
+            return false;
+        }
+
         if (next_positions.empty()) {
             clear_seq(seq_id, false);
         } else {
@@ -542,11 +546,12 @@ bool llama_compacted_prefix_store::seq_rm(llama_seq_id seq_id, llama_pos p0, lla
         return true;
     }
 
+    bool removed = false;
     for (size_t i = 0; i < seq_states.size(); ++i) {
-        seq_rm((llama_seq_id) i, p0, p1);
+        removed |= seq_rm((llama_seq_id) i, p0, p1);
     }
 
-    return true;
+    return removed;
 }
 
 void llama_compacted_prefix_store::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {

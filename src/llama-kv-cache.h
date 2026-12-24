@@ -472,7 +472,8 @@ private:
     std::string compacted_prefix_last_method = "none";
     const char * compacted_prefix_refused = nullptr; // the reason, see compacted_prefix_refuse()
 
-    // Version counter for tensor caching — bumped on configure/clear/state_read/seq_cp.
+    // Version counter for tensor caching — bumped when the K, V or beta of a compacted prefix change: configure, clear,
+    // state_read, seq_cp, seq_rm that removes compacted tokens, K-shift.
     uint64_t compacted_prefix_version_counter = 0;
 
     // Tensor cache: stores materialized K/V/beta bytes per layer to avoid
@@ -549,7 +550,7 @@ private:
         std::vector<aligned_byte_buffer> k_bytes;
         std::vector<aligned_byte_buffer> v_bytes;
         std::vector<aligned_byte_buffer> beta_bytes;
-        uint32_t beta_n_tps = 0;  // shape guard for beta
+        std::vector<uint32_t> beta_n_tps; // per layer: the tokens of the ubatch that beta_bytes is for
 
         bool valid(llama_seq_id sid, uint64_t ver) const {
             return seq_id == sid && version == ver && version > 0;

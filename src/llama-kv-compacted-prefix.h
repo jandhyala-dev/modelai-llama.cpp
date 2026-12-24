@@ -105,6 +105,7 @@ public:
     void clear(bool data);
     void clear_seq(llama_seq_id seq_id, bool data = true);
 
+    // returns true if it removed compacted tokens: the layers of a sequence then hold other data
     bool seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
     void seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1);
     void seq_keep(llama_seq_id seq_id);
