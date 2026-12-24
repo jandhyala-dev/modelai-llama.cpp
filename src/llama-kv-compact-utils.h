@@ -32,8 +32,10 @@ static inline llama_kv_cache * llama_kv_compact_get_cache(llama_memory_i * mem) 
 // Returns false if an update failed, e.g. out of memory. It stays pending until the next decode tries again.
 static inline bool llama_kv_compact_settle_cache(llama_context * ctx, const llama_kv_cache * kv) {
     try {
-        // first the same as in decode(): a setting that changed since the last decode (LoRA, sampler) can need larger graphs,
-        // and a draft context can still compute in the shared compute buffers or read the cells
+        // a draft context can still read the cells
+        ctx->synchronize_readers();
+        // the same as in decode(): a setting that changed since the last decode (LoRA, sampler) can need larger graphs, and a
+        // draft context can still compute in the shared compute buffers
         ctx->sched_reserve();
         ctx->memory_update(false);
         ctx->synchronize();

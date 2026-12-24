@@ -698,6 +698,10 @@ llama_context::llama_context(
     if (sched_child) {
         ctx_parent->ctx_children.push_back(this);
     }
+    if (cparams.ctx_other) {
+        ctx_readers_other = cparams.ctx_other->ctx_readers;
+        ctx_readers_other->push_back(this);
+    }
 }
 
 llama_context::~llama_context() {
@@ -713,6 +717,9 @@ llama_context::~llama_context() {
     if (sched_child) {
         auto & children = ctx_parent->ctx_children;
         children.erase(std::remove(children.begin(), children.end(), this), children.end());
+    }
+    if (ctx_readers_other) {
+        ctx_readers_other->erase(std::remove(ctx_readers_other->begin(), ctx_readers_other->end(), this), ctx_readers_other->end());
     }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
@@ -1018,6 +1025,15 @@ void llama_context::sched_sync_family() {
     for (llama_context * child : root->ctx_children) {
         if (child != this) {
             ggml_backend_sched_synchronize(child->sched.get());
+        }
+    }
+}
+
+void llama_context::synchronize_readers() {
+    for (llama_context * reader : *ctx_readers) {
+        // a context of a model with only the vocabulary has no scheduler
+        if (reader->sched) {
+            ggml_backend_sched_synchronize(reader->sched.get());
         }
     }
 }

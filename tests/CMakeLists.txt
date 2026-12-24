@@ -312,6 +312,18 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-kv-compact-state-load PROPERTIES
         FIXTURES_REQUIRED generate-models
     )
+
+    # compaction of a target whose KV cells a draft context reads
+    llama_build(test-kv-compact-draft.cpp)
+    target_include_directories(test-kv-compact-draft PRIVATE ${PROJECT_SOURCE_DIR})
+    llama_test(
+        test-kv-compact-draft
+        LABEL main
+        ARGS "${MODEL_DIR}/gemma4-dense.gguf"
+    )
+    set_tests_properties(test-kv-compact-draft PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
 endif()
 
 # Target model for test-speculative-rejection-sampling

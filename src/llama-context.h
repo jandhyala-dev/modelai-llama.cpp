@@ -60,6 +60,9 @@ struct llama_context {
 
     void synchronize();
 
+    // wait until the contexts that read the state of this context, e.g. its KV cells, are done with it
+    void synchronize_readers();
+
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
@@ -459,6 +462,11 @@ private:
 
     // the contexts whose scheduler is a child of the scheduler of this context
     std::vector<llama_context *> ctx_children;
+
+    // the contexts whose cparams.ctx_other is this context, also those with their own compute buffers
+    // each of them shares the list that it is in, so that the order of the destructors does not matter
+    std::shared_ptr<std::vector<llama_context *>> ctx_readers = std::make_shared<std::vector<llama_context *>>();
+    std::shared_ptr<std::vector<llama_context *>> ctx_readers_other;
 
     sched_params sched_params_cur;
 
