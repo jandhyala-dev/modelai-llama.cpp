@@ -293,6 +293,29 @@ int test_seq_cp_data_integrity() {
     store.seq_cp(3, 8, -1, -1);
     if (!check(store.is_enabled(8) && !store.execution_enabled(8), "a copy should replace the in-use flag of its target", rc)) return rc;
 
+    // the K of a token that moves has to be rotated by the next K-shift: the moves add up, and a cut or a copy keeps them
+    const auto k_shift = [&](llama_seq_id seq_id) { return store.get_seq(seq_id)->layers[0].k_shift; };
+    using moves = std::vector<llama_pos>;
+    if (!check(store.configure_seq(12, 40, { 10, 20, 30 }, 34), "configure_seq for the shift check should succeed", rc)) return rc;
+    if (!check(!store.has_k_shift() && k_shift(12).empty(), "no token has moved yet", rc)) return rc;
+    store.seq_add(12, 15, -1, 0);
+    store.seq_add(12, 31, -1, -1);
+    if (!check(!store.has_k_shift(), "a shift that moves no compacted token should need no rotation", rc)) return rc;
+    store.seq_add(12, 15, -1, -4);
+    store.seq_add(12, 20, -1, -2);
+    if (!check(store.has_k_shift() && k_shift(12) == moves({ 0, -4, -6 }), "the moves of a token should add up", rc)) return rc;
+    store.seq_cp(12, 13, 15, -1);
+    if (!check(k_shift(13) == moves({ -4, -6 }), "a copy should keep the moves of its tokens", rc)) return rc;
+    store.seq_rm(12, 15, 18);
+    if (!check(k_shift(12) == moves({ 0, -6 }), "a cut should keep the moves of the tokens that are left", rc)) return rc;
+    store.seq_div(12, 0, -1, 2);
+    if (!check(store.get_seq(12)->logical_positions == moves({ 5, 12 }) && k_shift(12) == moves({ -5, -18 }),
+               "seq_div should add the distance to the new position", rc)) return rc;
+    if (!check(store.configure_seq(12, 40, { 10, 20 }, 34) && k_shift(12).empty(), "a new compaction should start without moves", rc)) return rc;
+    store.clear_seq(13, false);
+    if (!check(!store.has_k_shift(), "a cleared sequence should need no rotation", rc)) return rc;
+    store.clear_seq(12, false);
+
     // a cut knows whether the beta that is left is zero: the graph leaves out the beta of a layer that says so
     if (!check(store.configure_seq(11, 12, { 0, 2, 4 }, 8), "configure_seq for the beta check should succeed", rc)) return rc;
     store.get_seq(11)->layers[0].beta_data = { 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f }; // head 0, position 2

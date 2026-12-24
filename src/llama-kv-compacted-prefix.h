@@ -32,6 +32,10 @@ public:
         std::vector<float>   beta_data;
         std::vector<uint8_t> v_data;
 
+        // positions that each token has moved (seq_add, seq_div) since its K was rotated for its position, like
+        // the shift of a live cell: the next K-shift rotates k_data and clears this. Empty: no token has moved
+        std::vector<llama_pos> k_shift;
+
         void configure(uint32_t n_tokens);
         void clear(bool data);
 
@@ -74,6 +78,9 @@ public:
 
         size_t allocated_bytes() const;
 
+        // adds the moves of the tokens (one per logical position) to the pending rotation of every layer
+        void add_k_shift(const std::vector<llama_pos> & moves);
+
         bool set_execution_enabled(bool enabled);
         bool is_execution_enabled() const;
 
@@ -106,6 +113,9 @@ public:
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const;
     llama_pos seq_pos_max(llama_seq_id seq_id) const;
+
+    // true if the K of a sequence still has to be rotated for its new positions
+    bool has_k_shift() const;
 
     bool is_enabled(llama_seq_id seq_id) const;
     bool set_execution(llama_seq_id seq_id, bool enabled);

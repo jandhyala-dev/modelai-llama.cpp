@@ -140,6 +140,12 @@ std::vector<llama_compacted_prefix_store::layer_storage> rebuild_layers(
         // new layers start as zero-beta, and the graph leaves out the beta of such a layer
         new_layer.update_zero_beta_cache();
 
+        if (!old_layer.k_shift.empty()) {
+            for (const uint32_t idx : keep_indices) {
+                new_layer.k_shift.push_back(old_layer.k_shift.at(idx));
+            }
+        }
+
         copy_selected_token_blocks(
             new_layer.v_data,
             old_layer.v_data,
@@ -276,6 +282,7 @@ void llama_compacted_prefix_store::layer_storage::clear(bool data) {
     k_data.clear();
     beta_data.clear();
     v_data.clear();
+    k_shift.clear();
     zero_beta_cached = true;
     if (data) {
         k_data.shrink_to_fit();
@@ -348,6 +355,18 @@ size_t llama_compacted_prefix_store::sequence_state::allocated_bytes() const {
         total += layer.allocated_bytes();
     }
     return total;
+}
+
+void llama_compacted_prefix_store::sequence_state::add_k_shift(const std::vector<llama_pos> & moves) {
+    if (std::all_of(moves.begin(), moves.end(), [](llama_pos d) { return d == 0; })) {
+        return;
+    }
+    for (auto & layer : layers) {
+        layer.k_shift.resize(moves.size(), 0);
+        for (size_t i = 0; i < moves.size(); ++i) {
+            layer.k_shift[i] += moves[i];
+        }
+    }
 }
 
 bool llama_compacted_prefix_store::sequence_state::set_execution_enabled(bool enabled_) {
@@ -610,14 +629,18 @@ void llama_compacted_prefix_store::seq_add(llama_seq_id seq_id, llama_pos p0, ll
         return;
     }
 
-    for (auto & pos : state.logical_positions) {
+    std::vector<llama_pos> moves(state.logical_positions.size(), 0);
+    for (size_t i = 0; i < moves.size(); ++i) {
+        llama_pos & pos = state.logical_positions[i];
         if (pos_in(pos, p0, p1)) {
             pos += shift;
+            moves[i] = shift;
             if (pos < 0) {
                 throw std::runtime_error("compacted-prefix position became negative after seq_add");
             }
         }
     }
+    state.add_k_shift(moves);
 
     if (state.live_suffix_pos0 >= 0 && pos_in(state.live_suffix_pos0, p0, p1)) {
         state.live_suffix_pos0 += shift;
@@ -686,6 +709,12 @@ void llama_compacted_prefix_store::seq_div(llama_seq_id seq_id, llama_pos p0, ll
         }
     }
 
+    std::vector<llama_pos> moves(new_positions.size());
+    for (size_t i = 0; i < moves.size(); ++i) {
+        moves[i] = new_positions[i] - state.logical_positions[i];
+    }
+    state.add_k_shift(moves);
+
     state.logical_positions = std::move(new_positions);
     state.live_suffix_pos0 = new_suffix_pos0;
     state.range_pos0 = new_range_pos0;
@@ -703,6 +732,21 @@ llama_pos llama_compacted_prefix_store::seq_pos_max(llama_seq_id seq_id) const {
         return -1;
     }
     return seq(seq_id).pos_max();
+}
+
+bool llama_compacted_prefix_store::has_k_shift() const {
+    // asked before every decode: the sequences without a prefix cost one check
+    for (const auto & state : seq_states) {
+        if (!state.enabled) {
+            continue;
+        }
+        for (const auto & layer : state.layers) {
+            if (!layer.k_shift.empty()) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool llama_compacted_prefix_store::is_enabled(llama_seq_id seq_id) const {

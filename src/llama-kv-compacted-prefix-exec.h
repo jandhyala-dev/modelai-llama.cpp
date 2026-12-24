@@ -43,6 +43,11 @@ void llama_compacted_prefix_set_input_k(
         ggml_tensor * dst,
         const llama_compacted_prefix_store::layer_storage & layer);
 
+// the inverse: takes the K of the compacted tokens back from a tensor of that shape (src->data: host memory)
+void llama_compacted_prefix_read_k(
+        const ggml_tensor * src,
+        llama_compacted_prefix_store::layer_storage & layer);
+
 void llama_compacted_prefix_set_input_v(
         ggml_tensor * dst,
         const llama_compacted_prefix_store::layer_storage & layer);

@@ -2003,6 +2003,95 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
 
             cells.reset_shift();
         }
+
+        // fork (modelai)
+        updated |= compacted_prefix_apply_k_shift(lctx);
+    }
+
+    return updated;
+}
+
+// build_rope_shift() works in place on a tensor of the cache. Give it one of the same type in the same kind of buffer
+// that holds the compacted tokens of a layer, and take the result back. One layer at a time: the memory stays small, and
+// a layer is done or still pending if a step fails
+bool llama_kv_cache::compacted_prefix_apply_k_shift(llama_context * lctx) {
+    if (!compacted_prefix.has_k_shift()) {
+        return false;
+    }
+
+    LLAMA_LOG_DEBUG("%s: applying K-shift to compacted tokens\n", __func__);
+
+    auto * sched = lctx->get_sched();
+
+    bool updated = false;
+
+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) LLAMA_MAX_SEQ; ++seq_id) {
+        auto * state = compacted_prefix.get_seq(seq_id);
+
+        for (size_t ikv = 0; state && ikv < state->layers.size(); ++ikv) {
+            const auto & layer = layers[ikv];
+            auto & compacted = state->layers[ikv];
+
+            if (compacted.k_shift.empty()) {
+                continue;
+            }
+            if (hparams.rope_type == LLAMA_ROPE_TYPE_NONE || !hparams.has_rope(layer.il)) {
+                compacted.k_shift.clear();
+                continue;
+            }
+
+            const int64_t n_tokens = compacted.n_compacted_tokens;
+            GGML_ASSERT((int64_t) compacted.k_shift.size() == n_tokens);
+
+            ggml_init_params params = { /*.mem_size =*/ ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+            ggml_context_ptr ctx_k { ggml_init(params) };
+            ggml_tensor * k = ggml_new_tensor_3d(ctx_k.get(), layer.k->type,
+                    compacted.layout.n_embd_head_k, compacted.layout.n_head_kv, n_tokens);
+            ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx_k.get(), ggml_backend_buffer_get_type(layer.k->buffer)) };
+            if (!buf) {
+                LLAMA_LOG_ERROR("%s: failed to allocate the K of %d compacted tokens for the K-shift\n", __func__, (int) n_tokens);
+                return updated;
+            }
+
+            std::vector<uint8_t> data(ggml_nbytes(k));
+            ggml_tensor host = *k;
+            host.data = data.data();
+            llama_compacted_prefix_set_input_k(&host, compacted);
+            ggml_backend_tensor_set(k, data.data(), 0, data.size());
+
+            // the previous graph can still read its inputs, which the new graph overwrites
+            llama_synchronize(lctx);
+            ggml_backend_sched_reset(sched);
+
+            auto * res = lctx->get_gf_res_reserve();
+            res->reset();
+
+            auto * ctx = res->get_ctx();
+            auto * gf  = res->get_gf();
+
+            ggml_tensor * shift = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+            ggml_set_input(shift);
+            ggml_build_forward_expand(gf, build_rope_shift(lctx->get_cparams(), ctx, k, shift, layer.k_rot, layer.il));
+
+            if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+                LLAMA_LOG_ERROR("%s: failed to allocate compute graph for the K-shift of the compacted tokens\n", __func__);
+                return updated;
+            }
+            ggml_backend_tensor_set(shift, compacted.k_shift.data(), 0, ggml_nbytes(shift));
+
+            if (lctx->graph_compute(gf, false) != GGML_STATUS_SUCCESS) {
+                LLAMA_LOG_ERROR("%s: failed to compute the K-shift of the compacted tokens\n", __func__);
+                return updated;
+            }
+            llama_synchronize(lctx);
+
+            ggml_backend_tensor_get(k, data.data(), 0, data.size());
+            llama_compacted_prefix_read_k(&host, compacted);
+            compacted.k_shift.clear();
+
+            compacted_prefix_bump_version(); // the uploaded K is outdated
+            updated = true;
+        }
     }
 
     return updated;
@@ -2343,7 +2432,7 @@ uint32_t llama_kv_cache::get_n_stream() const {
 }
 
 bool llama_kv_cache::get_has_shift() const {
-    bool result = false;
+    bool result = compacted_prefix.has_k_shift();
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         result |= v_cells[s].get_has_shift();

@@ -208,6 +208,24 @@ void llama_compacted_prefix_set_input_k(
                     (t1 - t0) / 1000.0, (unsigned)layer.n_compacted_tokens);
 }
 
+void llama_compacted_prefix_read_k(
+        const ggml_tensor * src,
+        llama_compacted_prefix_store::layer_storage & layer) {
+    require_tensor_type(src, layer.layout.type_k, "K");
+    require_dims(src, layer.layout.n_embd_head_k, layer.layout.n_head_kv, layer.n_compacted_tokens, 1, "K");
+
+    const size_t token_bytes = ggml_row_size(layer.layout.type_k, layer.layout.n_embd_head_k);
+    const auto * base = reinterpret_cast<const uint8_t *>(src->data);
+
+    for (uint32_t head = 0; head < layer.layout.n_head_kv; ++head) {
+        for (uint32_t token = 0; token < layer.n_compacted_tokens; ++token) {
+            const size_t src_offset = size_t(head) * src->nb[1] + size_t(token) * src->nb[2];
+            const size_t dst_offset = (size_t(head) * layer.n_compacted_tokens + token) * token_bytes;
+            std::memcpy(layer.k_data.data() + dst_offset, base + src_offset, token_bytes);
+        }
+    }
+}
+
 void llama_compacted_prefix_set_input_v(
         ggml_tensor * dst,
         const llama_compacted_prefix_store::layer_storage & layer) {

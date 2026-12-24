@@ -12,7 +12,8 @@
 //      attends to its compacted prefix (one compacted sequence shares a ubatch with others on a
 //      unified cache; two compacted sequences, or a multi-stream cache, split by sequence);
 //   6. a reclaim while another sequence's decode is still in flight leaves that sequence intact;
-//   7. a context shift keeps the replaced cells of an unreclaimed prefix hidden;
+//   7. a context shift keeps the replaced cells of an unreclaimed prefix hidden, and moves the compacted
+//      tokens like live ones (K carries the rotation of its position);
 //   8. a copy of a compacted sequence (llama_memory_seq_cp: the server starts n > 1 completions and
 //      prompts with a shared prefix this way) attends to the compacted prefix like its source, also
 //      when only the first part of the sequence is copied;
@@ -593,30 +594,50 @@ int main(int argc, char ** argv) {
     }
 
     if (can_shift) {
-        std::printf("\n=== Context shift with the replaced cells not reclaimed ===\n");
-        // compact [16, 128), then remove [0, 32) and shift [32, n_prompt) by -32; without a reclaim the
-        // replaced cells, now at [0, 96), must stay hidden, as after a reclaim
+        std::printf("\n=== Context shift ===\n");
+        // compact [16, 128) to the tokens [16, 48), then remove [0, n_rm) and shift the rest by -n_rm: with 32 the shift
+        // removes 16 of the compacted tokens, with 16 it moves all of them
         constexpr llama_pos p0 = 16;
-        auto run = [&](bool reclaim, std::vector<float> & out) {
-            ctx_ptr c; c.ctx = make_ctx(1);
-            auto * kv = kv_of(c.ctx);
-            if (kv == nullptr || !decode_seq(c.ctx, text_a, 0, 0, false) || !compact(c.ctx, kv, 0, p0)) {
-                return false;
+        for (const llama_pos n_rm : { 32, 16 }) {
+            const std::string what = "by " + std::to_string(n_rm) + ": ";
+            // one token before the shift: it uploads the compacted K, which the shift then changes
+            auto shift_and_probe = [&](llama_context * ctx, std::vector<float> & out) {
+                llama_memory_t mem = llama_get_memory(ctx);
+                if (!probe(ctx, 0, n_prompt, out) || !llama_memory_seq_rm(mem, 0, 0, n_rm)) {
+                    return false;
+                }
+                llama_memory_seq_add(mem, 0, n_rm, n_prompt + 1, -n_rm);
+                return probe(ctx, 0, n_prompt + 1 - n_rm, out);
+            };
+            auto run = [&](bool reclaim, std::vector<float> & out) {
+                ctx_ptr c; c.ctx = make_ctx(1);
+                auto * kv = kv_of(c.ctx);
+                if (kv == nullptr || !decode_seq(c.ctx, text_a, 0, 0, false) || !compact(c.ctx, kv, 0, p0)) {
+                    return false;
+                }
+                if (reclaim && !kv->compacted_prefix_reclaim_live_kv(0)) {
+                    return false;
+                }
+                return shift_and_probe(c.ctx, out);
+            };
+            // without a reclaim the replaced cells, now in [0, 128 - n_rm), must stay hidden, as after a reclaim
+            std::vector<float> l_nr, l_rc;
+            const bool ok = run(false, l_nr) && run(true, l_rc);
+            const auto d = compare(l_nr, l_rc);
+            check(ok && same(d), what + "without a reclaim it decodes as with one (" + fmt(d) + ")");
+
+            // the same tokens without compaction. The K of a compacted token carries the rotation of its position, so a
+            // shift has to rotate it as it rotates a live cell
+            if (oracle_valid) {
+                std::vector<float> l_or;
+                ctx_ptr c; c.ctx = make_ctx(1);
+                const bool ok_or = c.ctx != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) &&
+                                   llama_memory_seq_rm(llama_get_memory(c.ctx), 0, p0 + (llama_pos) n_target, suffix_pos0) &&
+                                   shift_and_probe(c.ctx, l_or);
+                const auto d_or = compare(l_rc, l_or);
+                check(ok && ok_or && same(d_or), what + "it decodes as the kept tokens do without compaction (" + fmt(d_or) + ")");
             }
-            if (reclaim && !kv->compacted_prefix_reclaim_live_kv(0)) {
-                return false;
-            }
-            llama_memory_t mem = llama_get_memory(c.ctx);
-            if (!llama_memory_seq_rm(mem, 0, 0, 32)) {
-                return false;
-            }
-            llama_memory_seq_add(mem, 0, 32, n_prompt, -32);
-            return probe(c.ctx, 0, n_prompt - 32, out);
-        };
-        std::vector<float> l_nr, l_rc;
-        const bool ok = run(false, l_nr) && run(true, l_rc);
-        const auto d = compare(l_nr, l_rc);
-        check(ok && same(d), "without a reclaim it decodes as with one (" + fmt(d) + ")");
+        }
     }
 
     std::printf("\n%s (%d failed)\n", n_failed == 0 ? "PASSED" : "FAILED", n_failed);

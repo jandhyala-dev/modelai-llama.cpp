@@ -185,3 +185,28 @@ def test_compacted_slot_in_the_disk_cache():
     finally:
         server.stop()
         shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+@pytest.mark.parametrize("feature", ["context shift", "cache reuse"])
+def test_moved_compacted_tokens(feature: str):
+    # both features remove a part of the context and move the tokens after it, also the compacted ones
+    # (their values are compared with a cache without compaction in test-kv-compact-shared-cache)
+    global server
+    server.n_slots = 1
+    server.n_ctx = 512
+    server.enable_ctx_shift = feature == "context shift"
+    server.start()
+    prompt = make_prompt(1)
+    complete(prompt, n_predict=1)
+    compact(0)
+    if feature == "context shift":
+        res = complete(prompt, n_predict=300, n_discard=16, n_probs=1)
+        assert res["truncated"] is True
+        assert res["tokens_predicted"] == 300
+    else:
+        # without the tokens [20, 40): the ones after them move by -20
+        res = complete(prompt[:20] + prompt[40:], n_cache_reuse=64, n_probs=1)
+        assert res["timings"]["cache_n"] == len(prompt) - 20 - 1
+    assert all(p["logprob"] is not None for p in res["completion_probabilities"])
+    assert n_compacted(0) > 0
+    assert "applying K-shift to compacted tokens" in read_log()

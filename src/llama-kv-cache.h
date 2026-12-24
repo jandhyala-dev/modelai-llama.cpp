@@ -561,6 +561,8 @@ private:
     // no indexer key, and the solver matches attention over every cell of the range
     bool compacted_prefix_has_qsa_layers() const;
     void compacted_prefix_pack_stream_tensors(uint32_t strm, const std::vector<uint32_t> & live_cell_idxs);
+    // the part of a K-shift for the compacted tokens: rotates their K for the positions that they moved to
+    bool compacted_prefix_apply_k_shift(llama_context * lctx);
 #endif // LLAMA_KV_COMPACTION
 
     const llama_model & model;
