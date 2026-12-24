@@ -41,6 +41,34 @@ void type_to_float(const void * src, ggml_type type, float * dst, int64_t n) {
     to_float(src, dst, n);
 }
 
+// Calls f(i, row) for each cells[i], with a host copy of its row. The rows of size row_size start at offset.
+// A read of device memory waits for the device, so cells that lie close together share one read: on an M2 Pro a read
+// takes 140 us with private buffers. With shared ones, where it is a copy, the largest gap adds 1.5 us.
+template <typename F>
+void for_each_cell_row(const ggml_tensor * t, size_t offset, size_t row_size, const std::vector<uint32_t> & cells, F f) {
+    constexpr size_t max_gap  = 64*1024;
+    constexpr size_t max_read = 4*1024*1024;
+
+    std::vector<uint8_t> buf;
+    for (size_t i = 0; i < cells.size(); ) {
+        const uint32_t first = cells[i];
+
+        size_t end = i + 1;
+        while (end < cells.size() && cells[end] > cells[end - 1] &&
+                size_t(cells[end] - cells[end - 1])*row_size <= max_gap &&
+                size_t(cells[end] - first + 1)*row_size <= max_read) {
+            ++end;
+        }
+
+        buf.resize(size_t(cells[end - 1] - first + 1)*row_size);
+        ggml_backend_tensor_get(t, buf.data(), offset + size_t(first)*row_size, buf.size());
+
+        for (; i < end; ++i) {
+            f(i, buf.data() + size_t(cells[i] - first)*row_size);
+        }
+    }
+}
+
 } // namespace
 
 static bool ggml_is_power_of_2(int n) {
@@ -1026,9 +1054,9 @@ void llama_kv_cache::compacted_prefix_pack_stream_tensors(
             const size_t row_size = ggml_row_size(k->type, hparams.n_embd_k_gqa(layer.il));
             std::vector<uint8_t> packed(size_t(n_live) * row_size);
 
-            for (uint32_t i = 0; i < n_live; ++i) {
-                ggml_backend_tensor_get(k, packed.data() + size_t(i) * row_size, size_t(live_cell_idxs[i]) * row_size, row_size);
-            }
+            for_each_cell_row(k, 0, row_size, live_cell_idxs, [&](size_t i, const uint8_t * row) {
+                std::memcpy(packed.data() + i * row_size, row, row_size);
+            });
 
             if (!packed.empty()) {
                 ggml_backend_tensor_set(k, packed.data(), 0, packed.size());
@@ -1044,9 +1072,9 @@ void llama_kv_cache::compacted_prefix_pack_stream_tensors(
             const size_t row_size = ggml_row_size(v->type, hparams.n_embd_v_gqa(layer.il));
             std::vector<uint8_t> packed(size_t(n_live) * row_size);
 
-            for (uint32_t i = 0; i < n_live; ++i) {
-                ggml_backend_tensor_get(v, packed.data() + size_t(i) * row_size, size_t(live_cell_idxs[i]) * row_size, row_size);
-            }
+            for_each_cell_row(v, 0, row_size, live_cell_idxs, [&](size_t i, const uint8_t * row) {
+                std::memcpy(packed.data() + i * row_size, row, row_size);
+            });
 
             if (!packed.empty()) {
                 ggml_backend_tensor_set(v, packed.data(), 0, packed.size());
@@ -1061,14 +1089,13 @@ void llama_kv_cache::compacted_prefix_pack_stream_tensors(
         std::vector<uint8_t> packed(size_t(n_live) * v_size_el);
 
         for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-            for (uint32_t i = 0; i < n_live; ++i) {
-                const size_t src_offset = (size_t(live_cell_idxs[i]) + size_t(j) * kv_size) * v_size_el;
-                ggml_backend_tensor_get(v, packed.data() + size_t(i) * v_size_el, src_offset, v_size_el);
-            }
+            const size_t offset = size_t(j) * kv_size * v_size_el;
+            for_each_cell_row(v, offset, v_size_el, live_cell_idxs, [&](size_t i, const uint8_t * row) {
+                std::memcpy(packed.data() + i * v_size_el, row, v_size_el);
+            });
 
             if (!packed.empty()) {
-                const size_t dst_offset = size_t(j) * kv_size * v_size_el;
-                ggml_backend_tensor_set(v, packed.data(), dst_offset, packed.size());
+                ggml_backend_tensor_set(v, packed.data(), offset, packed.size());
             }
         }
     }
@@ -1446,25 +1473,25 @@ bool llama_kv_cache::compacted_prefix_copy_k_head_f32(
         }
     }
 
-    std::vector<uint8_t> row_bytes(row_size);
-    std::vector<float> row_f32(head_dim);
-    out.resize(size_t(positions.size()) * head_dim);
-
     const auto & layer = layers[size_t(it->second)];
     auto * k = layer.k_stream[strm];
     if (k == nullptr) {
         return false;
     }
 
+    std::vector<uint32_t> cell_indices(positions.size());
     for (size_t i = 0; i < positions.size(); ++i) {
         const auto pos_it = pos_to_idx.find(positions[i]);
         if (pos_it == pos_to_idx.end()) {
             return false;
         }
-        ggml_backend_tensor_get(k, row_bytes.data(), size_t(pos_it->second) * row_size, row_size);
-        type_to_float(row_bytes.data() + head_offset, layout.type_k, row_f32.data(), head_dim);
-        std::copy(row_f32.begin(), row_f32.end(), out.begin() + ptrdiff_t(i * head_dim));
+        cell_indices[i] = pos_it->second;
     }
+
+    out.resize(size_t(positions.size()) * head_dim);
+    for_each_cell_row(k, 0, row_size, cell_indices, [&](size_t i, const uint8_t * row) {
+        type_to_float(row + head_offset, layout.type_k, out.data() + i * head_dim, head_dim);
+    });
 
     return true;
 }
@@ -1505,6 +1532,15 @@ bool llama_kv_cache::compacted_prefix_copy_v_head_f32(
         }
     }
 
+    std::vector<uint32_t> cell_indices(positions.size());
+    for (size_t i = 0; i < positions.size(); ++i) {
+        const auto pos_it = pos_to_idx.find(positions[i]);
+        if (pos_it == pos_to_idx.end()) {
+            return false;
+        }
+        cell_indices[i] = pos_it->second;
+    }
+
     const uint32_t head_dim = layout.n_embd_head_v;
     const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
     out.resize(size_t(positions.size()) * head_dim);
@@ -1512,18 +1548,10 @@ bool llama_kv_cache::compacted_prefix_copy_v_head_f32(
     if (!v_trans) {
         const size_t row_size = ggml_row_size(layout.type_v, n_embd_v_gqa);
         const size_t head_offset = ggml_row_size(layout.type_v, size_t(head_kv) * head_dim);
-        std::vector<uint8_t> row_bytes(row_size);
-        std::vector<float> row_f32(head_dim);
 
-        for (size_t i = 0; i < positions.size(); ++i) {
-            const auto pos_it = pos_to_idx.find(positions[i]);
-            if (pos_it == pos_to_idx.end()) {
-                return false;
-            }
-            ggml_backend_tensor_get(v, row_bytes.data(), size_t(pos_it->second) * row_size, row_size);
-            type_to_float(row_bytes.data() + head_offset, layout.type_v, row_f32.data(), head_dim);
-            std::copy(row_f32.begin(), row_f32.end(), out.begin() + ptrdiff_t(i * head_dim));
-        }
+        for_each_cell_row(v, 0, row_size, cell_indices, [&](size_t i, const uint8_t * row) {
+            type_to_float(row + head_offset, layout.type_v, out.data() + i * head_dim, head_dim);
+        });
         return true;
     }
 
@@ -1544,16 +1572,6 @@ bool llama_kv_cache::compacted_prefix_copy_v_head_f32(
     const size_t row_bytes = ggml_row_size(layout.type_v, kv_size);
     std::vector<uint8_t> row_buf(row_bytes);
     std::vector<float> row_f32(kv_size);
-
-    // Build cell index lookup for positions.
-    std::vector<uint32_t> cell_indices(positions.size());
-    for (size_t i = 0; i < positions.size(); ++i) {
-        const auto pos_it = pos_to_idx.find(positions[i]);
-        if (pos_it == pos_to_idx.end()) {
-            return false;
-        }
-        cell_indices[i] = pos_it->second;
-    }
 
     for (uint32_t j = 0; j < head_dim; ++j) {
         const size_t row_offset = size_t(head_offset + j) * row_bytes;

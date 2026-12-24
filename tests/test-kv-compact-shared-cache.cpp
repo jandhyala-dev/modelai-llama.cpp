@@ -23,7 +23,8 @@
 //      compacted tokens;
 //  11. a compaction first runs the K-shift or the copy to another stream that waits for the next decode, also while a
 //      draft context computes in the same compute buffers or after a setting that makes the graphs larger, and gives an
-//      error if that fails.
+//      error if that fails;
+//  12. the cells of a sequence can lie anywhere in the cache.
 // Every measurement uses fresh contexts, so no check removes decoded tokens except the oracle and
 // the context shift, which run only where the memory supports them: on generated iSWA and hybrid
 // models the oracle is skipped (sliding-window layers keep their own cells, a recurrent state cannot
@@ -430,6 +431,77 @@ int main(int argc, char ** argv) {
                         compact(c.ctx, kv, 0) && kv->compacted_prefix_reclaim_live_kv(0);
         check(ok && is_range(live_positions(kv, 0), suffix_pos0, n_prompt) && is_range(live_positions(kv, 1), 0, n_prompt),
               "seq 0 keeps its live suffix, seq 1 all of its cells");
+    }
+
+    // ------------------------------------------------------------------
+    std::printf("\n=== Cells that are not next to each other ===\n");
+    {
+        // a compaction reads neighbouring cells in one go. This one keeps the tokens [48, 80) of seq 0
+        constexpr llama_pos p0 = 48;
+
+        // the next n tokens of seq, in the next cells. seq -1 removes seq 1
+        struct block { llama_seq_id seq; int n; };
+
+        enum mode { KEEP_SEQ_1, REMOVE_SEQ_1, ORACLE };
+        auto run = [&](const std::vector<block> & blocks, mode m, std::vector<float> & out) {
+            ctx_ptr c; c.ctx = make_ctx(2, true, [](llama_context_params & cparams) { cparams.n_ctx = 512; });
+            auto * kv = kv_of(c.ctx);
+            if (kv == nullptr) {
+                return false;
+            }
+            llama_memory_t mem = llama_get_memory(c.ctx);
+            llama_batch batch = llama_batch_init(512, 0, 1);
+            llama_pos n_past[2] = { 0, 0 };
+            bool ok = true;
+            auto flush = [&]() {
+                ok = ok && llama_decode(c.ctx, batch) == 0;
+                common_batch_clear(batch);
+            };
+            for (const auto & b : blocks) {
+                if (b.seq < 0) {
+                    flush();
+                    ok = ok && llama_memory_seq_rm(mem, 1, -1, -1);
+                    continue;
+                }
+                for (int i = 0; i < b.n; ++i) {
+                    const llama_pos pos = n_past[b.seq]++;
+                    common_batch_add(batch, b.seq == 0 ? text_a[pos] : text_b[pos], pos, { b.seq }, false);
+                }
+            }
+            flush();
+            llama_batch_free(batch);
+            ok = ok && n_past[0] == n_prompt;
+            if (m == ORACLE) {
+                return ok && llama_memory_seq_rm(mem, 0, p0 + (llama_pos) n_target, suffix_pos0) && probe(c.ctx, 0, n_prompt, out);
+            }
+            ok = ok && compact(c.ctx, kv, 0, p0);
+            if (m == REMOVE_SEQ_1) {
+                ok = ok && llama_memory_seq_rm(mem, 1, -1, -1); // the reclaim then moves the cells of seq 0
+            }
+            return ok && kv->compacted_prefix_reclaim_live_kv(0) && probe(c.ctx, 0, n_prompt, out);
+        };
+
+        std::vector<block> alternating;
+        for (int i = 0; i < n_prompt; ++i) {
+            alternating.push_back({ 0, 1 });
+            alternating.push_back({ 1, 1 });
+        }
+        const std::vector<block> far_apart = { { 0, 64 }, { 1, 240 }, { 0, 128 } };
+        const std::vector<block> wrapped   = { { 1, 448 }, { 0, 64 }, { -1, 0 }, { 0, 128 } };
+
+        // The reference has its cells in the same places: the K and V of a quantized model depend on the batch too (on the
+        // CPU: 1e-1 in the logits). Without an oracle it is a compaction of cells in a row
+        std::vector<float> l_ref, l;
+        auto check_layout = [&](const char * what, const std::vector<block> & blocks, mode m) {
+            const bool ok = (oracle_valid ? run(blocks, ORACLE, l_ref) : run({ { 0, n_prompt } }, KEEP_SEQ_1, l_ref)) && run(blocks, m, l);
+            const auto d = compare(l, l_ref);
+            check(ok && same(d), std::string(what) + (m == REMOVE_SEQ_1 ? ", then alone" : "") + " (" + fmt(d) + ")");
+        };
+        for (const mode m : { KEEP_SEQ_1, REMOVE_SEQ_1 }) {
+            check_layout("alternating with those of seq 1", alternating, m);
+            check_layout("a block of seq 1 in between", far_apart, m);
+        }
+        check_layout("wrapped around the end of the cache", wrapped, KEEP_SEQ_1);
     }
 
     // ------------------------------------------------------------------
