@@ -15,7 +15,9 @@
 //   7. a context shift keeps the replaced cells of an unreclaimed prefix hidden;
 //   8. a copy of a compacted sequence (llama_memory_seq_cp: the server starts n > 1 completions and
 //      prompts with a shared prefix this way) attends to the compacted prefix like its source, also
-//      when only the first part of the sequence is copied.
+//      when only the first part of the sequence is copied;
+//   9. the query capture of the self-study methods sees every token when it starts after a normal
+//      generation, whose graph the context reuses, and a removed callback is not called again.
 // Every measurement uses fresh contexts, so no check removes decoded tokens except the oracle and
 // the context shift, which run only where the memory supports them: on generated iSWA and hybrid
 // models the oracle is skipped (sliding-window layers keep their own cells, a recurrent state cannot
@@ -29,6 +31,8 @@
 #include "src/llama-context.h"
 #include "src/llama-kv-cache.h"
 #include "src/llama-kv-compact-pipeline.h"
+#include "src/llama-kv-compact-prefill-q.h"
+#include "src/llama-kv-compact-self-study.h"
 #include "src/llama-kv-compact-utils.h"
 
 #include <algorithm>
@@ -491,6 +495,62 @@ int main(int argc, char ** argv) {
         }
         const auto d = compare(dst, logits_ref);
         check(ok && same(d), "onto a sequence that ran its own compacted prefix (" + fmt(d) + ")");
+    }
+
+    // ------------------------------------------------------------------
+    std::printf("\n=== Query capture after one-token decodes ===\n");
+    // the context reuses the graph of the last decode for the next one of the same shape
+    {
+        constexpr uint32_t n_generate = 8;
+
+        ctx_ptr c; c.ctx = make_ctx(2);
+        auto * kv = kv_of(c.ctx);
+        std::vector<float> tmp;
+        llama_q_capture_state queries;
+        bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) &&
+                  probe(c.ctx, 0, n_prompt, tmp) && probe(c.ctx, 0, n_prompt + 1, tmp);
+        if (ok) {
+            llama_kv_compact_prepare_q_capture(c.ctx, queries);
+            ok = llama_kv_compact_self_study_generate(c.ctx, queries, n_generate, 0, 0.0f, 1);
+        }
+        uint32_t n_min = ok ? n_generate : 0;
+        if (ok) {
+            for (const auto & layout : kv->get_compacted_prefix()->get_layouts()) {
+                n_min = std::min(n_min, queries.layers[layout.layer_id].n_tokens);
+            }
+        }
+        check(ok && n_min == n_generate, "self-study captures the queries of all " + std::to_string(n_generate) +
+              " tokens (" + std::to_string(n_min) + ")");
+    }
+    {
+        const auto count_nodes = [](ggml_tensor *, bool ask, void * user_data) {
+            *static_cast<int *>(user_data) += ask;
+            return false;
+        };
+        int n_nodes = 0;
+
+        ctx_ptr c; c.ctx = make_ctx(2);
+        std::vector<float> tmp;
+        bool ok = c.ctx != nullptr && decode_seq(c.ctx, text_b_prompt, 0, 1, false);
+
+        // the first one-token decode builds the graph with the callback, the second one reuses it:
+        // by then the owner of the callback has freed the user data
+        if (ok) {
+            llama_set_eval_callback(c.ctx, count_nodes, &n_nodes);
+            ok = probe(c.ctx, 1, n_prompt, tmp);
+        }
+        const int n_set = n_nodes;
+        if (ok) {
+            llama_set_eval_callback(c.ctx, nullptr, nullptr);
+            ok = probe(c.ctx, 1, n_prompt + 1, tmp);
+        }
+        const int n_removed = n_nodes;
+        if (ok) {
+            llama_set_eval_callback(c.ctx, count_nodes, &n_nodes);
+            ok = probe(c.ctx, 1, n_prompt + 2, tmp);
+        }
+        check(ok && n_set > 0 && n_removed == n_set, "a removed callback is not called again (" + std::to_string(n_removed - n_set) + " calls)");
+        check(ok && n_nodes > n_removed, "a callback is called from the next decode on");
     }
 
     if (can_shift) {

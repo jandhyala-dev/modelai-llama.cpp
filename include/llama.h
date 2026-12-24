@@ -1217,6 +1217,7 @@ extern "C" {
     // Set eval callback — called for each resulting node during graph compute
     // The callback can inspect intermediate tensors (e.g., for Q-capture during self-study)
     // Setting callback to NULL disables the callback
+    // Applies from the next graph on. Do not call it from the callback itself: the current graph still uses that callback
     LLAMA_API void llama_set_eval_callback(
             struct llama_context * ctx,
             ggml_backend_sched_eval_callback callback,

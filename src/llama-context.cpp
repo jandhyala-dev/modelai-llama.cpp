@@ -1735,6 +1735,13 @@ void llama_context::set_eval_callback(ggml_backend_sched_eval_callback callback,
 
     cparams.cb_eval           = callback;
     cparams.cb_eval_user_data = user_data;
+
+    // a reused graph keeps the callback that it was built with, so the next decode has to build a new one
+    // the scheduler also computes graphs that are not built there (K-shift), it must not keep a user_data that can be gone
+    gf_res_prev_active = nullptr;
+    if (sched) {
+        ggml_backend_sched_set_eval_callback(sched.get(), callback, user_data);
+    }
 }
 
 void llama_context::set_embeddings(bool value) {
