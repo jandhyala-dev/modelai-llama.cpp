@@ -4177,7 +4177,9 @@ private:
                     }
 
                     // the pipelines read the KV cache from the host, and the decode of another slot (a
-                    // prefill without outputs is not synchronized) can still be writing it
+                    // prefill without outputs is not synchronized) can still be writing it. The copy of
+                    // this slot to its children waits for the next decode, but the reclaim moves the cells
+                    ctx_tgt->memory_update(false);
                     llama_synchronize(ctx_tgt);
 
                     // Validate method

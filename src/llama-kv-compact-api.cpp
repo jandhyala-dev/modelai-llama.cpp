@@ -44,8 +44,9 @@ int32_t llama_kv_cache_compact(
         return -1;
     }
 
-    // llama_decode() can return before the backend has finished writing the KV cache, and
-    // compaction reads the cache from the host: wait for the in-flight work first
+    // compaction reads the KV cache from the host and can move its cells: run the K-shift or the copy between streams
+    // that would wait for the next decode, then wait for the backend, which can still be writing the cache
+    ctx->memory_update(false);
     ctx->synchronize();
 
     auto * kv = get_kv_cache(ctx);

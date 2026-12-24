@@ -19,7 +19,8 @@
 //      when only the first part of the sequence is copied;
 //   9. the query capture of the self-study methods sees every token when it starts after a normal
 //      generation, whose graph the context reuses, and a removed callback is not called again;
-//  10. a non-zero beta (the methods with a solver) stays in use after llama_memory_seq_rm.
+//  10. a non-zero beta (the methods with a solver) stays in use after llama_memory_seq_rm;
+//  11. a compaction first runs the K-shift or the copy to another stream that waits for the next decode.
 // Every measurement uses fresh contexts, so no check removes decoded tokens except the oracle and
 // the context shift, which run only where the memory supports them: on generated iSWA and hybrid
 // models the oracle is skipped (sliding-window layers keep their own cells, a recurrent state cannot
@@ -637,6 +638,81 @@ int main(int argc, char ** argv) {
                 const auto d_or = compare(l_rc, l_or);
                 check(ok && ok_or && same(d_or), what + "it decodes as the kept tokens do without compaction (" + fmt(d_or) + ")");
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    std::printf("\n=== Compaction while an update of the cache is pending ===\n");
+    {
+        // llama_memory_seq_add() and a copy to another stream change K and V only with the next decode,
+        // a compaction before it must not read the old ones
+        auto compact_api = [&](llama_context * ctx, llama_seq_id seq) {
+            llama_compact_params cp = llama_compact_default_params();
+            cp.target_tokens      = n_target;
+            cp.live_suffix_tokens = n_suffix;
+            return llama_kv_cache_compact(ctx, seq, cp) > 0;
+        };
+        std::vector<float> l_src, l_dst;
+        {
+            ctx_ptr c; c.ctx = make_ctx(2, false);
+            check(c.ctx != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && compact_api(c.ctx, 0) &&
+                  probe(c.ctx, 0, n_prompt, l_src), "a sequence of a cache with one stream per sequence is compacted");
+        }
+        {
+            ctx_ptr c; c.ctx = make_ctx(2, false);
+            bool ok = c.ctx != nullptr && decode_seq(c.ctx, text_a, 0, 0, false);
+            if (ok) {
+                llama_memory_seq_cp(llama_get_memory(c.ctx), 0, 1, -1, -1);
+                ok = compact_api(c.ctx, 1) && probe(c.ctx, 1, n_prompt, l_dst);
+            }
+            const auto d = compare(l_dst, l_src);
+            check(ok && same(d), "a copy that was never decoded is compacted like its source (" + fmt(d) + ")");
+        }
+        {
+            // the reclaim packs the cells of the source, which the copy has not read yet
+            auto copied = [&](bool compaction, std::vector<float> & out) {
+                ctx_ptr c; c.ctx = make_ctx(2, false);
+                if (c.ctx == nullptr || !decode_seq(c.ctx, text_a, 0, 0, false)) {
+                    return false;
+                }
+                llama_memory_seq_cp(llama_get_memory(c.ctx), 0, 1, -1, -1);
+                return (!compaction || compact_api(c.ctx, 0)) && probe(c.ctx, 1, n_prompt, out);
+            };
+            std::vector<float> l_cp, l_full;
+            const bool ok = copied(true, l_cp) && copied(false, l_full);
+            const auto d = compare(l_cp, l_full);
+            check(ok && same(d), "a compaction of the source leaves the copy complete (" + fmt(d) + ")");
+        }
+        {
+            ctx_ptr c; c.ctx = make_ctx(2, false);
+            auto * kv = kv_of(c.ctx);
+            bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false);
+            if (ok) {
+                llama_memory_seq_cp(llama_get_memory(c.ctx), 0, 1, -1, -1);
+                ok = compact(c.ctx, kv, 0);
+            }
+            std::vector<float> logits;
+            check(ok && !kv->compacted_prefix_reclaim_live_kv(0) && probe(c.ctx, 1, n_prompt, logits) &&
+                  kv->compacted_prefix_reclaim_live_kv(0), "a reclaim is refused until the copy is done");
+        }
+        if (can_shift && oracle_valid) {
+            auto shifted = [&](bool compaction, std::vector<float> & out) {
+                ctx_ptr c; c.ctx = make_ctx(1);
+                if (c.ctx == nullptr || !decode_seq(c.ctx, text_a, 0, 0, false)) {
+                    return false;
+                }
+                llama_memory_t mem = llama_get_memory(c.ctx);
+                if (!llama_memory_seq_rm(mem, 0, 0, 32)) {
+                    return false;
+                }
+                llama_memory_seq_add(mem, 0, 32, n_prompt, -32);
+                return (compaction ? compact_api(c.ctx, 0) : llama_memory_seq_rm(mem, 0, n_target, suffix_pos0 - 32)) &&
+                       probe(c.ctx, 0, n_prompt - 32, out);
+            };
+            std::vector<float> l_cp, l_or;
+            const bool ok = shifted(true, l_cp) && shifted(false, l_or);
+            const auto d = compare(l_cp, l_or);
+            check(ok && same(d), "right after a shift it matches the kept tokens without compaction (" + fmt(d) + ")");
         }
     }
 

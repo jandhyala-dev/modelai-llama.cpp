@@ -1,7 +1,9 @@
 """A compacted slot next to the server features that copy, pause or save the state of a slot."""
+import math
 import os
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from utils import *
@@ -52,8 +54,8 @@ def complete(prompt, **kwargs):
     return res.body
 
 
-def compact(id_slot: int, ratio: float = 4.0):
-    res = server.make_request("POST", "/compact", data={"id_slot": id_slot, "method": "select", "ratio": ratio})
+def compact(id_slot: int, ratio: float = 4.0, **kwargs):
+    res = server.make_request("POST", "/compact", data={"id_slot": id_slot, "method": "select", "ratio": ratio, **kwargs})
     assert res.status_code == 200, res.body
     assert res.body["compacted_tokens"] > 0
     assert res.body["reclaimed"] is True
@@ -132,6 +134,41 @@ def test_n_cmpl_on_a_compacted_slot():
     for r in res:
         assert r["tokens"] == reference
     assert n_compacted(0) > 0
+
+
+def test_compact_a_slot_that_is_still_copied():
+    """With one stream per slot, the cells of a second completion are copied by the first decode after the prompt.
+    If the first completion ends with its first token, a waiting compaction of its slot runs before that decode."""
+    global server
+    server.kv_unified = False
+    server.n_batch = 8  # a slow prompt, the compaction has to arrive before its end
+    server.start()
+    prompt = make_prompt(3, n_own=440)
+
+    # end of text gets a probability of 25% for the first token
+    eos = 2
+    res = complete(prompt, n_predict=1, n_probs=512, ignore_eos=False)
+    p = math.exp(next(t["logprob"] for t in res["completion_probabilities"][0]["top_logprobs"] if t["id"] == eos))
+    bias = math.log((1 - p) / p / 3)
+
+    def complete_twice(seed: int):
+        res = complete(prompt, id_slot=0, n_cmpl=2, n_predict=6, seed=seed, temperature=1.0, ignore_eos=False,
+                       logit_bias=[[eos, bias]], cache_prompt=False)
+        return [r["tokens"] for r in sorted(res, key=lambda r: r["index"])]
+
+    for seed in [186, *range(200)]:  # the first one works today, the others are for a change of the sampling
+        reference = complete_twice(seed)
+        if [len(tokens) for tokens in reference] == [1, 6]:
+            break
+    else:
+        pytest.fail("no seed ends only the first completion with its first token")
+
+    with ThreadPoolExecutor(1) as pool:
+        running = pool.submit(complete_twice, seed)
+        while not running.done() and not any(slot["is_processing"] for slot in server.make_request("GET", "/slots").body):
+            pass
+        compact(0, live_suffix_tokens=64)  # the reclaim moves the live suffix to the first cells
+        assert running.result() == reference
 
 
 def test_preempted_compacted_slot_recomputes_its_prompt():
