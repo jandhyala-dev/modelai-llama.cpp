@@ -4,7 +4,7 @@ This document tracks every bug discovered, investigated, and fixed in modelai-ll
 
 We believe transparency about bugs is a quality signal, not a weakness. Every entry below was found through adversarial testing, fixed with a root-cause analysis, and verified with regression tests.
 
-**Total: 35 fix commits across 57 distinct bugs (36 Critical/Major, 21 Minor/Infra).**
+**Total: 77 entries (48 Critical/Major, 29 Minor/Infra).**
 
 ---
 
@@ -649,6 +649,71 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **Fix:** Both entry points run the pending updates first, and the reclaim refuses while a copy is pending, as it did for a shift. Covered by `test-kv-compact-shared-cache` and `test_compact_a_slot_that_is_still_copied`.
 
+### Gemma 4 Stopped the Server at the First Request After a Compaction
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (crash) |
+| **Status** | Fixed |
+| **Affected** | Gemma 4 models whose last layers reuse the KV of earlier ones (E2B, E4B), from the 2026-12-02 sync on |
+| **Commit** | `19eb038ee` |
+
+**What happened:** Since [#31356](https://github.com/ggml-org/llama.cpp/pull/31356) the graph of these models drops the tokens without output before the layers that reuse KV. The mask and the tensors of a compacted prefix have a row for every token, so the shapes did not match and ggml aborted. A decode of one token did not abort, but it never got the compacted K and V. `test-kv-compact-beta-units` had failed on the generated Gemma 4 models, and the first version of the 2026-12-24 documentation put that down to chance (random weights whose logits barely depend on attention). It was this bug.
+
+**Fix:** The graph keeps all tokens while a compacted prefix runs. The new `test-kv-compact-archs` compacts every generated model that the gate accepts and compares the logits with a cache from which the same tokens were removed. It runs in the main gate, and without the fix it stops at Gemma 4.
+
+### Compaction Was Accepted on Qwen4Exp
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (crash) |
+| **Status** | Fixed (refused) |
+| **Affected** | Qwen4Exp models without n-gram embeddings (PLE), from the 2026-12-02 sync on |
+| **Commit** | `9835a81c6` |
+
+**What happened:** The memory of this architecture keeps a second cache for its indexer, with a row for each KV cell, also when no layer uses the indexer. A reclaim freed the KV cells only, and the next decode found different cells in the two caches and aborted. Without a reclaim, a batch with tokens of several sequences ran without the compacted prefix, because this memory does not split such a batch.
+
+**Fix:** The memory refuses compaction for its KV cache (`qsa_attention`). `test-kv-compact-arch-gate` checks a model with and one without an indexer; it had expected the second one to be supported.
+
+### Tensor Split Gave the Heads of a Compacted Prefix to the Wrong GPU
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (wrong attention without a message, or a crash) |
+| **Status** | Fixed (refused) |
+| **Affected** | `-sm tensor` on several GPUs, from the 2026-04-09 sync on |
+| **Commit** | `9835a81c6` |
+
+**What happened:** With this split mode each GPU holds the K and V of some of the attention heads. The compacted K and V are graph inputs, which every GPU gets as a whole, so each GPU used the compacted heads from the first one on (logits off by up to 14.6 on stories15M). This split mode also cannot run the attention path that beta needs: with `819eda5ec`, which made the server use beta, the next request after a compaction with a solver stopped the server (not in a published version).
+
+**Fix:** The gate refuses a cache that is split over several GPUs (`tensor_split`). A state with a compacted prefix that another configuration saved (a slot file, the disk cache) does not load there either: the server answers a slot restore with an error, and processes the prompt again instead of using the disk cache. `test-kv-compact-arch-gate` checks one and two GPUs and such a state; on a Mac Metal emulates the second GPU (`GGML_METAL_DEVICES=2`).
+
+### An Old Beta Stayed in Use After a Cut
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Major (wrong attention), only with methods outside the default `/compact` allowlist |
+| **Status** | Fixed |
+| **Affected** | A sequence that was compacted with a solver, after a removal of some of its compacted tokens. Before `819eda5ec` such a removal switched beta off, so no published version has this bug |
+| **Commit** | `c8a6b6dfc` |
+
+**What happened:** The beta that was uploaded for the last ubatch was used again if it had the right size. Beta has a value for each compacted token and each token of the ubatch, so 32 compacted tokens with a ubatch of 1 need as much space as 16 with a ubatch of 2. Only the first layer was updated then, because one guard served all layers. In a test over HTTP, 3 of 232 pairs of requests that should give the same answer did not.
+
+**Fix:** A `seq_rm` that removes compacted tokens moves the version of the uploaded tensors, and the guard is per layer. `test-kv-compact-shared-cache` cuts the compacted tokens from 32 to 16 between a ubatch of 1 and one of 2.
+
+### A Compaction Ran Pending Updates Without the Preparation of a Decode
+
+| Field | Value |
+|-------|-------|
+| **Severity** | Critical (crash, wrong results) |
+| **Status** | Fixed |
+| **Affected** | `llama_kv_cache_compact()` directly after `llama_memory_seq_add()`. The error came with `511163b05` and was found before that commit was published |
+| **Commit** | `8c17a1b29`, `846c4a549` |
+
+**What happened:** `511163b05` made a compaction run the K-shift that waits for the next decode. A decode does two things before that, and the compaction did neither: it waits for a draft context, which can still compute in the same compute buffers (wrong logits in the target and the draft), and it reserves larger graphs if a setting changed, such as a sampler or a LoRA (abort). A failed K-shift was not noticed either: the compaction went on with K that was not rotated. The first commit reserves the graphs, which throws if there is no memory for them. The decode loop of the server catches that, but nothing did for a compaction, so the server stopped (second commit).
+
+**Fix:** Library and server share `llama_kv_compact_settle_cache()`, which reserves, runs the updates, synchronizes and reports a failed reservation or update. `test-kv-compact-shared-cache` covers a busy draft context, a changed sampler, a K-shift that fails and a sampler that needs more memory than there is.
+
 ---
 
 ## Minor Bugs
@@ -757,6 +822,14 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **Commits:** `158987403`, `4dc992a19` | Found before the sync was published. A busy slot now shares its prompt prefix with new requests; a compacted slot does not, because those requests did not ask for a lossy context (`test_busy_compacted_slot_keeps_its_prefix`). The key of the disk prompt cache (`--cache-disk`) includes the version of the compacted state, so a file from an older format is not offered (`test-state-restore-compacted-prefix`). Compaction is refused on Nemochonk (`qsa_attention`): its indexer picks the cells that a query attends to, and a compacted token has no indexer key (`test-kv-compact-arch-gate`).
 
+### Compaction Was Accepted on a Draft Context That Uses the Cells of Its Target
+
+**Commit:** `9835a81c6` | Library only. The KV cache of a Gemma 4 draft model (`gemma4-assistant`) has no cells of its own. A compaction of the draft context therefore freed cells of the target, which had no compacted prefix in their place. Now refused (`shared_cells`, `test-kv-compact-arch-gate`). A compaction of the target with such a draft attached works.
+
+### A Compaction Read the KV Cache One Cell at a Time
+
+**Commit:** `62f7369dc` | Each read waits for the GPU if its memory is not visible to the CPU: on an M2 Pro with private Metal buffers a compaction from 1024 to 256 tokens (stories15M) took 2.7 s with `select` and 12 s with the solver. Neighbouring cells now share one read: 19 ms and 0.8 s. With shared buffers, the default on Apple Silicon, nothing changes (3.6 ms and 0.8 s). `test-kv-compact-shared-cache` compacts cells that alternate with those of another sequence, have a block of them in between, or wrap around the end of the cache.
+
 ### Minor Fixes (Bundled in Earlier Commits)
 
 | ID | Description | Fix |
@@ -775,7 +848,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **Severity:** Minor | **Status:** Profiling in place, optimization deferred
 
-Compaction time at 8K: 518ms, 16K: ~1.1s, 32K: ~3.7s. The attention score computation is O(n_prefix × n_queries × n_heads × n_layers). Per-stage timing instrumentation is in place to guide future optimization.
+Compaction time at 8K: 518ms, 16K: ~1.1s, 32K: ~3.7s. (Measured on Apple Silicon with shared buffers; the slow reads with private ones are fixed in `62f7369dc`.) The attention score computation is O(n_prefix × n_queries × n_heads × n_layers). Per-stage timing instrumentation is in place to guide future optimization.
 
 ### Compacted-Prefix `seq_add` / `seq_div` Abort on Negative or Colliding Positions
 
