@@ -288,6 +288,18 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_REQUIRED generate-models
         ENVIRONMENT "GGML_METAL_DEVICES=2" # split mode tensor needs two GPUs, Metal can emulate them
     )
+
+    # every architecture that the gate accepts gives the right logits after a compaction
+    llama_build(test-kv-compact-archs.cpp)
+    target_include_directories(test-kv-compact-archs PRIVATE ${PROJECT_SOURCE_DIR})
+    llama_test(
+        test-kv-compact-archs
+        LABEL main
+        ARGS --models "${MODEL_DIR}"
+    )
+    set_tests_properties(test-kv-compact-archs PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
 endif()
 
 # Target model for test-speculative-rejection-sampling

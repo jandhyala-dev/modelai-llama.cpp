@@ -224,6 +224,8 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     bool prune_shared = !needs_unmasked_nextn &&
                         hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
                         !cparams.embeddings;
+    // fork (modelai): the mask and the tensors of a compacted prefix belong to inp_attn and have a row for every token
+    prune_shared = prune_shared && !inp_attn->has_compacted_prefix();
     for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
         prune_shared = !cparams.embeddings_layer_inp[il];
     }
