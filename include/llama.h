@@ -910,6 +910,10 @@ extern "C" {
     // For ratio-driven requests, hybrid architectures may resolve to a larger
     // effective target to preserve attention-layer context. The return value is
     // the authoritative final compacted-prefix token count, or -1 on failure.
+    // If the target is not smaller than the range, nothing is compacted and the
+    // number of tokens in the range is returned. On a hybrid model a ratio is
+    // divided by all layers / compactable layers (at most by 4): a ratio of 2
+    // does nothing if at most half of the layers can be compacted.
     // After compaction, subsequent llama_decode calls use the compacted prefix.
     LLAMA_API int32_t llama_kv_cache_compact(
             struct llama_context * ctx,

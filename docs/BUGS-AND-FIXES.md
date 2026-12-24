@@ -725,7 +725,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **What happened:** A load dropped the compacted tokens of the destination first, and replaced its cells only if the state had cells. A sequence that was compacted with the default parameters has none left after the reclaim. Loaded over a longer text, its compacted tokens were followed by the rest of that text. The state of an empty sequence did not empty the destination either. A load that failed, for example because the state came from a cache with another number of streams, left the destination without its compacted tokens, and the cells that they had replaced were gone.
 
-**Fix:** A load now replaces the sequence as a whole, and if it fails the sequence stays as it was or is empty. `test-kv-compact-state-load` loads every kind of content over every other kind, for one sequence and for whole contexts, and cuts states off in many places, on four kinds of KV cache. On a Llama model the published version fails 184 of its checks.
+**Fix:** A load now replaces the cells and the compacted tokens of a sequence together. If it fails in this KV cache, the sequence there stays as it was or is empty. An iSWA or a hybrid memory loads its parts one after the other, as upstream does, and after a failure its other parts can hold the new state or still the old one, so a caller has to clear the sequence then. `test-kv-compact-state-load` loads every kind of content over every other kind, for one sequence and for whole contexts, and cuts states off in many places, on four kinds of KV cache. On a Llama model the published version fails 184 of its checks.
 
 ### A Compaction Did Not Wait for a Draft With Its Own Compute Buffers
 
