@@ -20,7 +20,9 @@
 //   9. the query capture of the self-study methods sees every token when it starts after a normal
 //      generation, whose graph the context reuses, and a removed callback is not called again;
 //  10. a non-zero beta (the methods with a solver) stays in use after llama_memory_seq_rm;
-//  11. a compaction first runs the K-shift or the copy to another stream that waits for the next decode.
+//  11. a compaction first runs the K-shift or the copy to another stream that waits for the next decode, also while a
+//      draft context computes in the same compute buffers or after a setting that makes the graphs larger, and gives an
+//      error if that fails.
 // Every measurement uses fresh contexts, so no check removes decoded tokens except the oracle and
 // the context shift, which run only where the memory supports them: on generated iSWA and hybrid
 // models the oracle is skipped (sliding-window layers keep their own cells, a recurrent state cannot
@@ -41,6 +43,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -206,10 +209,13 @@ int main(int argc, char ** argv) {
         "Every morning she watched the boats and dreamed about the sea. ", 512);
     const std::vector<llama_token> text_b_prompt(text_b.begin(), text_b.begin() + n_prompt);
 
-    auto make_ctx = [&](uint32_t n_seq_max, bool unified = true) {
+    auto make_ctx = [&](uint32_t n_seq_max, bool unified = true, const std::function<void(llama_context_params &)> & change = {}) {
         llama_context_params cparams = common_context_params_to_llama(params);
         cparams.n_seq_max  = n_seq_max;
         cparams.kv_unified = unified;
+        if (change) {
+            change(cparams);
+        }
         return llama_init_from_model(model, cparams);
     };
     auto kv_of = [](llama_context * ctx) {
@@ -537,6 +543,29 @@ int main(int argc, char ** argv) {
         check(ok && std::isfinite(d.max_abs) && d.max_abs > 1e-5 && d_rm.max_abs <= 0.01 * d.max_abs,
               "a removal of no tokens keeps it (" + fmt(d_rm) + ", without beta: " + fmt(d) + ")");
     }
+    if (oracle_valid) {
+        // the uploaded beta has a row for each token of the ubatch: 32 compacted tokens for a ubatch of one token take as
+        // much space as 16 for a ubatch of two
+        auto run = [&](bool probe_before, float beta, std::vector<float> & out) {
+            ctx_ptr c; c.ctx = make_ctx(1);
+            auto * kv = kv_of(c.ctx);
+            if (kv == nullptr || !decode_seq(c.ctx, text_a, 0, 0, false) || !compact(c.ctx, kv, 0) || !set_beta(kv, beta) ||
+                !kv->compacted_prefix_reclaim_live_kv(0) || (probe_before && !probe(c.ctx, 0, n_prompt, out)) ||
+                !llama_memory_seq_rm(llama_get_memory(c.ctx), 0, n_target/2, -1) ||
+                !decode_seq(c.ctx, { probe_token, probe_token }, n_target/2, 0, true)) {
+                return false;
+            }
+            const float * logits = llama_get_logits_ith(c.ctx, -1);
+            out.assign(logits, logits + llama_vocab_n_tokens(llama_model_get_vocab(model)));
+            return true;
+        };
+        std::vector<float> l_ref, l_cut, l_zero;
+        const bool ok = run(false, 1.0f, l_ref) && run(true, 1.0f, l_cut) && run(false, 0.0f, l_zero);
+        const auto d      = compare(l_cut, l_ref);
+        const auto d_beta = compare(l_zero, l_ref);
+        check(ok && std::isfinite(d_beta.max_abs) && d_beta.max_abs > 1e-5 && d.max_abs <= 0.01 * d_beta.max_abs,
+              "a cut of the compacted tokens after a decode cuts it too (" + fmt(d) + ", without beta: " + fmt(d_beta) + ")");
+    }
 
     // ------------------------------------------------------------------
     std::printf("\n=== Query capture after one-token decodes ===\n");
@@ -696,23 +725,81 @@ int main(int argc, char ** argv) {
                   kv->compacted_prefix_reclaim_live_kv(0), "a reclaim is refused until the copy is done");
         }
         if (can_shift && oracle_valid) {
-            auto shifted = [&](bool compaction, std::vector<float> & out) {
-                ctx_ptr c; c.ctx = make_ctx(1);
-                if (c.ctx == nullptr || !decode_seq(c.ctx, text_a, 0, 0, false)) {
-                    return false;
-                }
-                llama_memory_t mem = llama_get_memory(c.ctx);
-                if (!llama_memory_seq_rm(mem, 0, 0, 32)) {
+            // the K-shift for the last 160 tokens of the prompt waits for the next decode
+            auto shift = [&](llama_context * ctx) {
+                llama_memory_t mem = llama_get_memory(ctx);
+                if (!decode_seq(ctx, text_a, 0, 0, false) || !llama_memory_seq_rm(mem, 0, 0, 32)) {
                     return false;
                 }
                 llama_memory_seq_add(mem, 0, 32, n_prompt, -32);
-                return (compaction ? compact_api(c.ctx, 0) : llama_memory_seq_rm(mem, 0, n_target, suffix_pos0 - 32)) &&
-                       probe(c.ctx, 0, n_prompt - 32, out);
+                return true;
             };
-            std::vector<float> l_cp, l_or;
-            const bool ok = shifted(true, l_cp) && shifted(false, l_or);
-            const auto d = compare(l_cp, l_or);
-            check(ok && same(d), "right after a shift it matches the kept tokens without compaction (" + fmt(d) + ")");
+            {
+                // a sampler on the backend makes the graphs larger. It is a setting that only the next decode reserves for
+                llama_sampler_ptr sampler(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+                for (int i = 0; i < 2000; ++i) {
+                    llama_sampler_chain_add(sampler.get(), llama_sampler_init_temp(0.99f));
+                }
+                auto shifted = [&](bool compaction, bool sampling, std::vector<float> & out) {
+                    ctx_ptr c; c.ctx = make_ctx(1);
+                    return c.ctx != nullptr && shift(c.ctx) &&
+                           (!sampling || llama_set_sampler(c.ctx, 0, sampler.get())) &&
+                           (compaction ? compact_api(c.ctx, 0) : llama_memory_seq_rm(llama_get_memory(c.ctx), 0, n_target, suffix_pos0 - 32)) &&
+                           llama_set_sampler(c.ctx, 0, nullptr) &&
+                           probe(c.ctx, 0, n_prompt - 32, out);
+                };
+                std::vector<float> l_or, l_cp, l_smpl;
+                const bool ok = shifted(false, false, l_or) && shifted(true, false, l_cp) && shifted(true, true, l_smpl);
+                const auto d      = compare(l_cp, l_or);
+                const auto d_smpl = compare(l_smpl, l_or);
+                check(ok && same(d),      "right after a shift it matches the kept tokens without compaction (" + fmt(d) + ")");
+                check(ok && same(d_smpl), "also after a new setting that makes the graphs larger (" + fmt(d_smpl) + ")");
+            }
+            {
+                // A draft context allocates its graphs in the compute buffers of its target. The decode of a prompt without
+                // outputs returns while the backend still computes (Metal), so the K-shift has to wait for the draft too
+                const auto text_dft = tokenize_n(ctx0, "One day the cat found a small boat and asked the river where it went. ", 4000);
+                auto run = [&](bool compaction, bool draft, std::vector<float> & out, std::vector<float> & out_dft) {
+                    auto large = [](llama_context_params & cparams) {
+                        cparams.n_ctx = cparams.n_batch = 4096;
+                        cparams.n_ubatch = 2048;
+                    };
+                    ctx_ptr c; c.ctx = make_ctx(1, true, large);
+                    ctx_ptr d; d.ctx = make_ctx(1, true, [&](llama_context_params & cparams) { large(cparams); cparams.ctx_other = c.ctx; });
+                    if (c.ctx == nullptr || d.ctx == nullptr || !shift(c.ctx)) {
+                        return false;
+                    }
+                    llama_synchronize(c.ctx);
+                    if (draft && !decode_seq(d.ctx, text_dft, 0, 0, false)) {
+                        return false;
+                    }
+                    return (!compaction || compact_api(c.ctx, 0)) &&
+                           (!draft || probe(d.ctx, 0, (llama_pos) text_dft.size(), out_dft)) &&
+                           (!compaction || probe(c.ctx, 0, n_prompt - 32, out));
+                };
+                std::vector<float> l_ref, l_busy, l_dft_ref, l_dft, unused;
+                const bool ok = run(true, false, l_ref, unused) && run(false, true, unused, l_dft_ref) && run(true, true, l_busy, l_dft);
+                const auto d     = compare(l_busy, l_ref);
+                const auto d_dft = compare(l_dft, l_dft_ref);
+                check(ok && same(d),     "right after a shift, while a draft context computes: the target (" + fmt(d) + ")");
+                check(ok && same(d_dft), "right after a shift, while a draft context computes: the draft (" + fmt(d_dft) + ")");
+            }
+            {
+                // the abort callback stops the K-shift, as if it ran out of memory. Only the CPU backend looks at it
+                bool abort = false;
+                ctx_ptr c; c.ctx = make_ctx(1, true, [](llama_context_params & cparams) { cparams.offload_kqv = false; });
+                bool ok = c.ctx != nullptr && shift(c.ctx);
+                if (ok) {
+                    llama_set_abort_callback(c.ctx, [](void * data) { return *static_cast<bool *>(data); }, &abort);
+                    abort = true;
+                    const bool compacted = compact_api(c.ctx, 0);
+                    abort = false;
+                    check(!compacted && is_range(live_positions(kv_of(c.ctx), 0), 0, n_prompt - 32),
+                          "a compaction gives an error if the shift fails, and changes nothing");
+                    ok = compact_api(c.ctx, 0);
+                }
+                check(ok, "it succeeds when the shift does");
+            }
         }
     }
 

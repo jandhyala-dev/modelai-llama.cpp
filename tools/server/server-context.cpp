@@ -4176,11 +4176,13 @@ private:
                         break;
                     }
 
-                    // the pipelines read the KV cache from the host, and the decode of another slot (a
-                    // prefill without outputs is not synchronized) can still be writing it. The copy of
+                    // the decode of another slot can still be writing the KV cache, and the copy of
                     // this slot to its children waits for the next decode, but the reclaim moves the cells
-                    ctx_tgt->memory_update(false);
-                    llama_synchronize(ctx_tgt);
+                    if (!llama_kv_compact_settle_cache(ctx_tgt, kv)) {
+                        clear_pending();
+                        send_error(task, "A pending update of the KV cache failed", ERROR_TYPE_SERVER);
+                        break;
+                    }
 
                     // Validate method
                     const std::string & method = cp.method;

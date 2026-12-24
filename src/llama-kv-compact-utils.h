@@ -4,6 +4,7 @@
 // Eliminates the dynamic_cast cascade duplicated across API, server, bench, and tests.
 // When new memory types are added, update only this function.
 
+#include "llama-context.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-compacted-prefix.h"
@@ -22,6 +23,19 @@ static inline llama_kv_cache * llama_kv_compact_get_cache(llama_memory_i * mem) 
     if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem)) return hybrid->get_mem_attn();
     if (auto * hiswa = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) return hiswa->get_mem_attn()->get_base();
     return nullptr;
+}
+
+// A compaction reads the KV cache from the host and can move its cells. This runs the updates that would wait for the next
+// decode (a K-shift, copies between streams), then waits for the backends, which can still be writing the cells: a decode
+// without outputs, such as most of a prompt, is not synchronized.
+// Returns false if an update failed, e.g. out of memory. It stays pending until the next decode tries again.
+static inline bool llama_kv_compact_settle_cache(llama_context * ctx, const llama_kv_cache * kv) {
+    // first the same as in decode(): a setting that changed since the last decode (LoRA, sampler) can need larger graphs,
+    // and a draft context can still compute in the shared compute buffers or read the cells
+    ctx->sched_reserve();
+    ctx->memory_update(false);
+    ctx->synchronize();
+    return !kv->has_pending_update();
 }
 
 struct llama_kv_compact_active_prefix_counts {

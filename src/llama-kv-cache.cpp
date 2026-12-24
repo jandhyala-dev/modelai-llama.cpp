@@ -1088,7 +1088,7 @@ bool llama_kv_cache::compacted_prefix_reclaim_live_kv(llama_seq_id seq_id) {
     const uint32_t strm = seq_to_stream[seq_id];
     auto & cells = v_cells[strm];
     // a K-shift or a copy between streams that waits for the next decode refers to the cells where they are now
-    if (cells.get_has_shift() || !sc_info.empty()) {
+    if (has_pending_update()) {
         return false;
     }
 

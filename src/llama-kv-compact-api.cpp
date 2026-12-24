@@ -44,11 +44,6 @@ int32_t llama_kv_cache_compact(
         return -1;
     }
 
-    // compaction reads the KV cache from the host and can move its cells: run the K-shift or the copy between streams
-    // that would wait for the next decode, then wait for the backend, which can still be writing the cache
-    ctx->memory_update(false);
-    ctx->synchronize();
-
     auto * kv = get_kv_cache(ctx);
     if (!kv) {
         LLAMA_LOG_ERROR("%s: no KV cache available\n", __func__);
@@ -58,6 +53,10 @@ int32_t llama_kv_cache_compact(
         const auto reason = kv->compaction_unsupported_reason();
         LLAMA_LOG_ERROR("%s: compaction not supported: %s\n", __func__,
                         reason.empty() ? "unknown" : reason.c_str());
+        return -1;
+    }
+    if (!llama_kv_compact_settle_cache(ctx, kv)) {
+        LLAMA_LOG_ERROR("%s: a pending update of the KV cache failed\n", __func__);
         return -1;
     }
 

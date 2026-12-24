@@ -194,6 +194,9 @@ public:
 
     bool get_has_shift() const;
 
+    // fork (modelai): a K-shift or a copy between streams waits for the next memory update
+    bool has_pending_update() const { return get_has_shift() || !sc_info.empty(); }
+
 #ifdef LLAMA_KV_COMPACTION
     //
     // compacted-prefix internal API
