@@ -141,8 +141,9 @@ static llama_kv_cache * get_kv_cache_base_mut(llama_context * ctx) {
     return kv;
 }
 
+// for the stats: they run before every decode, also of models without such a cache, so no warning here
 static const llama_kv_cache * get_kv_cache_base(llama_context * ctx) {
-    return get_kv_cache_base_mut(ctx);
+    return ctx ? llama_kv_compact_get_cache(ctx->get_memory()) : nullptr;
 }
 
 // Server telemetry should report the logical prefix span represented by the
@@ -1255,21 +1256,38 @@ struct server_slot {
             }
         }
 
-        auto * mem = llama_get_memory(ctx_tgt);
-        const llama_pos pos_min = mem ? llama_memory_seq_pos_min(mem, id) : -1;
-        const llama_pos pos_max = mem ? llama_memory_seq_pos_max(mem, id) : -1;
-        const uint32_t n_kv_compacted = get_compacted_prefix_logical_n_kv(get_kv_cache_base(ctx_tgt), id);
-        const uint32_t n_kv_active = get_server_active_n_kv(ctx_tgt, id);
-
+        // fork (modelai)
         res["kv"] = {
-            { "seq_pos_min",          pos_min },
-            { "seq_pos_max",          pos_max },
-            { "active_n_kv",          n_kv_active },
-            { "active_n_kv_compacted", n_kv_compacted },
-            { "sequence_state_bytes", llama_state_seq_get_size_ext(ctx_tgt, id, 0) },
+            { "seq_pos_min",           kv_stats.pos_min },
+            { "seq_pos_max",           kv_stats.pos_max },
+            { "active_n_kv",           kv_stats.n_active },
+            { "active_n_kv_compacted", kv_stats.n_compacted },
+            { "sequence_state_bytes",  kv_stats.state_bytes },
         };
 
         return res;
+    }
+
+    // fork (modelai): KV cache numbers of the slot, as of the last update_kv_stats()
+    struct {
+        llama_pos pos_min     = -1;
+        llama_pos pos_max     = -1;
+        uint32_t  n_active    = 0;
+        uint32_t  n_compacted = 0;
+        size_t    state_bytes = 0;
+    } kv_stats;
+
+    // reads the KV cache: only for the thread that decodes. The size walks all cells, the rest is cheap
+    void update_kv_stats(bool update_size) {
+        auto * mem = llama_get_memory(ctx_tgt);
+
+        kv_stats.pos_min     = mem ? llama_memory_seq_pos_min(mem, id) : -1;
+        kv_stats.pos_max     = mem ? llama_memory_seq_pos_max(mem, id) : -1;
+        kv_stats.n_active    = get_server_active_n_kv(ctx_tgt, id);
+        kv_stats.n_compacted = get_compacted_prefix_logical_n_kv(get_kv_cache_base(ctx_tgt), id);
+        if (update_size) {
+            kv_stats.state_bytes = llama_state_seq_get_size_ext(ctx_tgt, id, 0);
+        }
     }
 
     // fork (modelai): the start of the prompt is compacted, a lossy stand-in for its tokens
@@ -1461,29 +1479,44 @@ public:
         }
     }
 
-    // fork (modelai): immediate memory, KV, and compaction stats for /metrics and /props
-    modelai_runtime_stats get_modelai_runtime_stats() const {
+    // fork (modelai): memory, KV, and compaction stats for /slots, /metrics and /props
+    // these tasks are also processed on the thread of the queue while a decode changes the KV cache and the compute
+    // buffers, so they only read this copy and the kv_stats of the slots, see queue_tasks.on_yield()
+    modelai_runtime_stats modelai_stats;
+
+    int64_t t_next_stats_sizes_us = 0;
+
+    // reads the context: only for the thread that decodes
+    void update_modelai_stats(bool update_sizes) {
         modelai_runtime_stats out;
         if (ctx_tgt == nullptr) {
             out.compaction_unsupported_reason = "no_kv_cache";
-            return out;
+            modelai_stats = std::move(out);
+            return;
         }
 
-        for (const server_slot & slot : slots) {
+        for (server_slot & slot : slots) {
             if (!slot.is_processing()) {
                 out.n_idle_slots++;
             }
 
-            const uint32_t n_kv_active = get_server_active_n_kv(ctx_tgt, slot.id);
-            out.active_n_kv_total += n_kv_active;
-            out.active_n_kv_max = std::max(out.active_n_kv_max, (uint64_t) n_kv_active);
-            out.sequence_state_bytes_total += llama_state_seq_get_size_ext(ctx_tgt, slot.id, 0);
+            slot.update_kv_stats(update_sizes);
+
+            out.active_n_kv_total += slot.kv_stats.n_active;
+            out.active_n_kv_max = std::max(out.active_n_kv_max, (uint64_t) slot.kv_stats.n_active);
+            out.sequence_state_bytes_total += slot.kv_stats.state_bytes;
         }
 
-        for (const auto & [_, mb] : ctx_tgt->memory_breakdown()) {
-            out.allocated_model_bytes   += mb.model;
-            out.allocated_context_bytes += mb.context;
-            out.allocated_compute_bytes += mb.compute;
+        if (update_sizes) {
+            for (const auto & [_, mb] : ctx_tgt->memory_breakdown()) {
+                out.allocated_model_bytes   += mb.model;
+                out.allocated_context_bytes += mb.context;
+                out.allocated_compute_bytes += mb.compute;
+            }
+        } else {
+            out.allocated_model_bytes   = modelai_stats.allocated_model_bytes;
+            out.allocated_context_bytes = modelai_stats.allocated_context_bytes;
+            out.allocated_compute_bytes = modelai_stats.allocated_compute_bytes;
         }
 
         const auto * kv = get_kv_cache_base(ctx_tgt);
@@ -1497,7 +1530,21 @@ public:
             out.compaction_unsupported_reason = "no_kv_cache";
         }
 
-        return out;
+        modelai_stats = std::move(out);
+    }
+
+    // called before each decode: the sizes take about 0.5 ms per slot with 64k cells, so they are updated for at most
+    // 0.1% of the time (but every 10 s, one slow reading must not stop the updates)
+    void update_modelai_stats_on_yield() {
+        const int64_t t_start_us   = ggml_time_us();
+        const bool    update_sizes = t_start_us >= t_next_stats_sizes_us;
+
+        update_modelai_stats(update_sizes);
+
+        if (update_sizes) {
+            const int64_t t_end_us = ggml_time_us();
+            t_next_stats_sizes_us = t_end_us + std::min<int64_t>(1000 * (t_end_us - t_start_us), 10 * 1000 * 1000);
+        }
     }
 
     server_metrics get_metrics() const {
@@ -2210,6 +2257,9 @@ private:
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
+        });
+        queue_tasks.on_yield([this]() {
+            update_modelai_stats_on_yield(); // fork (modelai)
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -3852,7 +3902,10 @@ private:
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
 
-                    res->modelai             = get_modelai_runtime_stats(); // fork (modelai)
+                    if (!is_yielding) {
+                        update_modelai_stats(true); // fork (modelai)
+                    }
+                    res->modelai             = modelai_stats; // fork (modelai)
                     if (prompt_cache && prompt_cache->disk) {
                         res->cache_disk = prompt_cache->disk->get_stats();
                     }
@@ -3864,6 +3917,10 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SLOT_GET:
                 {
+                    if (!is_yielding) {
+                        update_modelai_stats(true); // fork (modelai)
+                    }
+
                     json slots_data = json::array();
 
                     int n_idle_slots = 0;
@@ -6547,7 +6604,7 @@ server_context_meta server_context::get_meta() const {
         /* model_ftype             */ ftype_name,
 
         /* compaction_supported    */ [&]() {
-            const auto * kv = get_kv_cache_base(impl->ctx_tgt);
+            const auto * kv = get_kv_cache_base_mut(impl->ctx_tgt); // warns once if there is no such cache
             return kv != nullptr && kv->supports_compaction();
         }(),
     };
@@ -8726,7 +8783,8 @@ void server_routes::update_cached_responses(bool is_sleeping) {
         cached_models  = get_res_models(*meta, params);
         cached_props   = get_res_props(*meta, params, true);
         cached_metrics = ctx_server.get_metrics();
-        cached_modelai = ctx_server.get_modelai_runtime_stats(); // fork (modelai)
+        ctx_server.update_modelai_stats(true); // fork (modelai)
+        cached_modelai = ctx_server.modelai_stats;
 
         should_reset_buckets = false;
 

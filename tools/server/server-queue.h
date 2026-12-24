@@ -45,6 +45,7 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
+    std::function<void(void)>                 callback_yield; // fork (modelai)
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -131,6 +132,12 @@ public:
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
+    }
+
+    // fork (modelai): Register the function to be called at the start of yield_to_queue(), on the calling thread
+    // use case: copy the state that work() changes, for the tasks that the worker thread processes in the meantime
+    void on_yield(std::function<void(void)> callback) {
+        callback_yield = std::move(callback);
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

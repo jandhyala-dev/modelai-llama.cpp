@@ -1,5 +1,11 @@
+import os
 import re
+import tempfile
+import threading
+import time
+
 import pytest
+import requests
 from utils import *
 
 server = ServerPreset.tinyllama2()
@@ -240,3 +246,108 @@ def test_completion_contains_id_slot():
     assert "id_slot" in res.body, "missing id_slot in completion response"
     assert isinstance(res.body["id_slot"], int), \
         f"id_slot should be int, got {type(res.body['id_slot'])}"
+
+
+# ---------------------------------------------------------------------------
+# KV numbers while the server decodes
+# ---------------------------------------------------------------------------
+
+def test_kv_stats_while_decoding():
+    """/slots, /metrics and /props are answered during a decode, which changes the KV cache at the same time."""
+    global server
+    server.n_slots = 4
+    server.n_ctx = 8192
+    server.kv_unified = True
+    server.n_predict = -1
+    server.start()
+
+    t_start = time.time()
+    errors = []
+    slots_seen = []
+
+    def run(fn, t_begin, t_end, t_pause):
+        try:
+            # one connection per thread: thousands of short ones use up the local ports
+            with requests.Session() as session:
+                time.sleep(t_begin)
+                while time.time() < t_start + t_end and not errors:
+                    fn(session)
+                    time.sleep(t_pause)
+        except Exception as e:
+            errors.append(repr(e))
+
+    def generate(seed):
+        prompt = [10 + (seed * 31 + i * 7) % 400 for i in range(600)]
+        def fn(session):
+            res = session.post(server.make_url("/completion"), json={
+                "prompt": prompt, "n_predict": 400, "ignore_eos": True, "cache_prompt": False,
+            }, timeout=60)
+            assert res.status_code == 200, res.text
+        return fn
+
+    def poll(path):
+        def fn(session):
+            res = session.get(server.make_url(path), timeout=60)
+            assert res.status_code == 200, res.text
+            if path == "/slots":
+                slots_seen.append(res.json())
+        return fn
+
+    # many requests at once, then only a few: nearly all of these arrive during a decode
+    jobs = [(generate(i), 0, 9, 0) for i in range(4)]
+    jobs += [(poll(path), 0, 6, 0) for path in ["/slots", "/slots", "/slots", "/metrics", "/metrics", "/props"]]
+    jobs += [(poll("/slots"), 6, 9, 0.02)]
+    threads = [threading.Thread(target=run, args=job) for job in jobs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert server.process is not None
+    assert server.process.poll() is None, f"the server stopped with exit code {server.process.poll()}"
+    assert not errors, errors[0]
+
+    # the numbers of a slot belong together, and only the batch that is being decoded can be missing
+    n_cells = set()
+    for slot in (slot for slots in slots_seen for slot in slots):
+        kv = slot["kv"]
+        assert kv["active_n_kv"] == (kv["seq_pos_max"] - kv["seq_pos_min"] + 1 if kv["seq_pos_max"] >= 0 else 0), slot
+        if slot["is_processing"] and slot["n_prompt_tokens_processed"] > 0:
+            n_tokens = slot["n_prompt_tokens_processed"] + slot["next_token"][0]["n_decoded"]
+            assert 0 <= n_tokens - kv["active_n_kv"] <= server.n_batch, slot
+            n_cells.add(kv["active_n_kv"])
+    assert len(n_cells) > 1
+    assert len({slot["kv"]["sequence_state_bytes"] for slots in slots_seen for slot in slots}) > 1
+
+    # an idle server reports the current state
+    slots = server.make_request("GET", "/slots").body
+    kv = server.make_request("GET", "/props").body["modelai"]["runtime"]["kv"]
+    assert not any(slot["is_processing"] for slot in slots)
+    assert kv["active_n_kv_total"] == sum(slot["kv"]["active_n_kv"] for slot in slots) > 0
+    assert kv["sequence_state_bytes_total"] == sum(slot["kv"]["sequence_state_bytes"] for slot in slots) > 0
+
+
+def test_stats_of_a_model_without_kv_cache():
+    """An embedding model reports empty KV numbers, and the stats do not log a warning at every decode."""
+    global server
+    server = ServerPreset.bert_bge_small()
+    server.server_slots = True
+    server.server_metrics = True
+    fd, server.log_path = tempfile.mkstemp(suffix=".log")
+    os.close(fd)
+    try:
+        server.start()
+        for i in range(10):
+            res = server.make_request("POST", "/v1/embeddings", data={"input": f"hello {i}"})
+            assert res.status_code == 200
+        assert server.make_request("GET", "/metrics").status_code == 200
+        modelai = server.make_request("GET", "/props").body["modelai"]
+        assert modelai["capabilities"]["compacted_prefix"]["available"] is False
+        assert modelai["runtime"]["kv"]["active_n_kv_total"] == 0
+        for slot in server.make_request("GET", "/slots").body:
+            assert (slot["kv"]["seq_pos_min"], slot["kv"]["seq_pos_max"], slot["kv"]["active_n_kv"]) == (-1, -1, 0)
+        with open(server.log_path, encoding="utf-8", errors="replace") as f:
+            assert f.read().count("unrecognized memory type") == 1  # when the model is loaded
+    finally:
+        server.stop()
+        os.remove(server.log_path)
