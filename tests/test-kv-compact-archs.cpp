@@ -6,14 +6,17 @@
 // with the logits of the last one or of all of them, more tokens than a ubatch holds, and tokens of two sequences. For the
 // last batch the second sequence is compacted too.
 //
-// The scale of the comparison comes from the model: how far its logits move when one more token is removed. A compaction
-// that goes wrong moves them by a multiple of that. Rounding can come close on Metal, which multiplies matrices in half
-// precision: a number at the edge between two such values can fall to either side. If the input of metis16 changes by one
-// unit in the last place, with no compaction, about one step in 200 is beyond the tolerance (none on the CPU). So a step
-// fails only if it is beyond the tolerance with every one of three prompts.
+// The scale of the comparison comes from the model: how far its logits move when one more token is removed. The tolerance is
+// 3% of that, because an error can move them much less than a missing token does: a wrong K in one layer, or a K and a V that
+// do not belong together. It has a floor for the rounding, which is not always small: Metal multiplies matrices in half
+// precision, the CPU looks up GELU in a table of half-precision values, and a number at the edge between two such values can
+// fall to either side. None of 112000 steps with random models of all architectures was beyond the tolerance, but about one in
+// 1000 of the architectures with the most rounding is, by up to 4 times. So a step fails if it is beyond the tolerance with
+// every one of four prompts, or far beyond it with one of them.
 //
 // If an architecture fails, its graph does not give the compacted tokens to every attention layer, or its memory keeps
-// something else per KV cell. Support it, or refuse it in llama_kv_cache::compaction_unsupported_reason().
+// something else per KV cell. Support it, or refuse it in llama_kv_cache::compaction_unsupported_reason() and add it to the
+// refusals below. The test fails as well if the gate refuses a model that is not in that list.
 //
 // usage: test-kv-compact-archs --models <dir> [--filter <regex>] [-j <workers>] [-v]
 
@@ -43,7 +46,10 @@ namespace {
 constexpr llama_pos n_prompt    = 96;
 constexpr llama_pos suffix_pos0 = 72; // [0, suffix_pos0) is compacted ...
 constexpr llama_pos n_keep      = 32; // ... to its first n_keep tokens
-constexpr int       n_tries     = 3;  // prompts, the next one only after a failure
+constexpr int       n_tries     = 4;  // prompts, the next one only if a step was beyond the tolerance
+constexpr float     tol_effect  = 0.03f; // of the effect of one token
+constexpr float     tol_scale   = 5e-5f; // of the largest logit
+constexpr float     tol_far     = 20.0f; // times the tolerance: not rounding
 
 struct step {
     const char * name;
@@ -73,6 +79,22 @@ struct config {
 const config configs[] = {
     { "unified cache",                      LLAMA_FLASH_ATTN_TYPE_AUTO,     true  },
     { "one stream each, no flash attention", LLAMA_FLASH_ATTN_TYPE_DISABLED, false },
+};
+
+// the generated models that the gate refuses, by reason (docs/kv-compaction-integration.md explains them)
+const std::map<std::string, std::vector<std::string>> refusals = {
+    { "k_only_cache",           { "deepseek2-moe", "glm5-next-moe", "kimi-k3-moe", "kimi-k31-moe", "kimi-linear-moe",
+                                  "mistral4-moe", "raon1-moe", "xing4_0-moe" } },
+    { "mrope_positions",        { "bailingmoe3-moe", "glm4-dense", "glm4moe-moe", "hunyuan_vl-dense", "paddleocr-moe",
+                                  "qwen2vl-dense" } },
+    { "ngram_token_history",    { "qwen4exp-moe" } },
+    { "no_attention_layers",    { "lfm2-dense" } },
+    { "no_kv_cache",            { "deepseek32-moe", "deepseek4-moe", "deepseek41-moe", "dots3note-moe", "dream-dense",
+                                  "glm-dsa-moe", "hy_v4-moe", "hy_v4_flash-moe", "llada-dense", "llada-moe-moe", "mamba-dense",
+                                  "mamba2-dense", "minimax-m3-moe", "mistral-large4-moe", "rnd1-moe" } },
+    { "qsa_attention",          { "qwen4exp-dense-no-ple", "qwen4exp-qsa-no-ple" } },
+    { "relative_position_bias", { "inkling2-moe" } },
+    { "swa_cache",              { "moshi-dense" } },
 };
 
 using logits_t = std::vector<std::vector<float>>; // per step
@@ -221,7 +243,8 @@ result check_model(llama_model * model, bool verbose) {
     float worst = 0.0f; // relative to the tolerance
     for (const auto & cfg : configs) {
         std::vector<bool> passed(std::size(steps), false); // with one of the prompts
-        for (int prompt = 0; prompt < n_tries && std::count(passed.begin(), passed.end(), false) > 0; ++prompt) {
+        bool wrong = false;
+        for (int prompt = 0; prompt < n_tries && !wrong && std::count(passed.begin(), passed.end(), false) > 0; ++prompt) {
             const logits_t compacted = run(model, cfg, variant::COMPACTED, prompt);
             const logits_t reference = run(model, cfg, variant::REFERENCE, prompt);
             const logits_t one_fewer = run(model, cfg, variant::ONE_FEWER, prompt);
@@ -230,21 +253,24 @@ result check_model(llama_model * model, bool verbose) {
                 const float scale  = max_abs(reference[i]);
                 const float effect = max_abs_diff(one_fewer[i], reference[i]);
                 const float diff   = max_abs_diff(compacted[i], reference[i]);
-                const float tol    = std::max(0.5f*effect, 5e-6f*scale);
-                const bool  ok     = diff <= tol;
+                const float tol    = std::max(tol_effect*effect, tol_scale*scale);
+                const bool  usable = effect > 0.0f && std::isfinite(effect); // else the logits do not depend on the cells, or are NaN
+                const bool  ok     = usable && diff <= tol;
 
                 worst     = std::max(worst, diff/tol);
                 passed[i] = passed[i] || ok;
+                wrong     = wrong || diff > tol_far*tol;
 
                 if (!ok || verbose) {
                     char line[256];
                     std::snprintf(line, sizeof(line), "\n    prompt %d, %s, %s: off by %.2e, one token fewer %.2e, largest logit %.2e%s",
-                            prompt + 1, cfg.name, steps[i].name, diff, effect, scale, ok ? "" : " (beyond the tolerance)");
+                            prompt + 1, cfg.name, steps[i].name, diff, effect, scale,
+                            ok ? "" : usable ? " (beyond the tolerance)" : " (nothing to compare)");
                     res.details += line;
                 }
             }
         }
-        if (std::count(passed.begin(), passed.end(), false) > 0) {
+        if (wrong || std::count(passed.begin(), passed.end(), false) > 0) {
             res.status = result::FAIL;
         }
     }
@@ -319,10 +345,25 @@ int main(int argc, char ** argv) {
         w.join();
     }
 
+    std::map<std::string, std::string> expected; // model -> reason
+    for (const auto & [reason, names] : refusals) {
+        for (const auto & name : names) {
+            expected[name] = reason;
+        }
+    }
+
     size_t n_ok = 0, n_failed = 0;
     std::map<std::string, std::string> refused; // reason -> models
     for (size_t i = 0; i < paths.size(); ++i) {
         const std::string name = std::filesystem::path(paths[i]).stem().string();
+
+        const std::string reason     = results[i].status == result::REFUSED ? results[i].details : "";
+        const std::string reason_exp = expected.count(name) > 0 ? expected[name] : "";
+        if (reason != reason_exp && results[i].status != result::FAIL) {
+            auto text = [](const std::string & r) { return r.empty() ? std::string("accepts it") : "refuses it (" + r + ")"; };
+            results[i] = { result::FAIL, "the gate " + text(reason) + ", expected: " + text(reason_exp) };
+        }
+
         switch (results[i].status) {
             case result::OK:      n_ok++;     std::printf("OK   %-22s %s\n", name.c_str(), results[i].details.c_str()); break;
             case result::FAIL:    n_failed++; std::printf("FAIL %-22s %s\n", name.c_str(), results[i].details.c_str()); break;
