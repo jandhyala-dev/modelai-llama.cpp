@@ -237,6 +237,37 @@ Audited fork against arXiv:2602.16284 reference implementation. Identified 16 ga
 
 ---
 
+## Sequence Operations, Server Contract 0.2.0 and Upstream Fixes (2026-12-25)
+
+After the independent review of `660f7c105` (FAIL, findings F1 to F4 and C1 to C6). Details and commits are in `docs/BUGS-AND-FIXES.md`.
+
+### Compacted Sequences
+- The store keeps the replaced positions and the positions whose cells are still hidden as two sets (`llama_pos_set`). After `seq_rm`, `seq_cp`, `seq_keep`, `seq_add` and `seq_div` a compacted sequence attends to what an uncompacted cache would hold without the dropped tokens
+- A copy adds to its destination, and a copy of nothing changes nothing
+- Saved states are version 4. Versions 2 and 3 still load
+
+### Server Contract 0.2.0
+- `/slots`: `logical_tokens` (the positions in use, also under the older name `active_n_kv`), `cells`, `compacted_tokens`, `active_n_kv_compacted` (the replaced positions)
+- `/props`: `endpoint_compact`, `compacted_prefix.endpoint_enabled`, `compacted_prefix.active`
+- `/compact`: `applied`, `outcome`, `range`, and the numbers of the slot before and after
+- `save_restore.validated_for_compacted_path` is true
+- A compaction frees cells and compute, not positions: a slot still ends at its context size
+
+### Tool Calls
+- A streamed tool call whose argument the model wrote as stringified JSON no longer ends with `Invalid diff` (Gemma 4, Qwen2.5, Qwen3.5, Muse). The argument is coerced to the type of the schema in every parse of the message, so the stream and the complete answer carry the same bytes. While such an argument is generated the client receives nothing, then the value in one piece
+
+### Upstream Defects Fixed in the Fork
+- Sliding window with several ubatches in one decode call (Gemma 3 and 4, EXAONE 4)
+- `pos_div()` sign, a state saved while a K-shift or a copy waits, a slot file that is cut off, a failed load of an iSWA or hybrid memory, `seq_keep` with one stream per sequence, a K-shift stopped by the abort callback, the idle timer of the server queue
+- A copy of nothing (`llama_memory_seq_cp()` with an empty range, or of a part of a sequence that has no state) no longer empties its destination where a stream or a recurrent state is copied as a whole
+- `ggml_set` and `ggml_acc` on Metal with rows of more than 1024 values, a failed buffer reservation that left a freed pointer (`ggml-alloc.c`), Chameleon on a prompt longer than one ubatch, PLM with flash attention
+
+### Tests
+- New: `test-kv-compact-seq-ops`, `test-kv-cache-ubatches`, `test-llama-archs-chameleon`, `test-llama-archs-plm`, `test_compact_props_tell_that_the_route_is_off`, `test_hybrid_slot_counts_positions`
+- Extended: `test-kv-compact-shared-cache`, `test-kv-compact-state-load`, `test-kv-compacted-prefix`, `test-kv-compacted-prefix-exec`, `test-chat`, `test-backend-ops`, `test-alloc`, `test_compact.py`
+
+---
+
 ## By the Numbers
 
 | Metric | Value |
