@@ -21,7 +21,8 @@ inline bool llama_compacted_prefix_has_relative_position_bias(const llama_hparam
 
 // a ubatch runs the compacted prefix of seq_id when all its tokens of seq_id lie at or after the live
 // suffix. With allow_other_seqs (a unified cache: one attention stream) the ubatch may also hold tokens
-// of other sequences, which get -inf on the compacted columns (llama_compacted_prefix_set_input_mask)
+// of other sequences, which get -inf on the compacted columns (llama_compacted_prefix_set_input_mask).
+// A token of several sequences belongs to its first one, as in the mask of the live cells
 bool llama_compacted_prefix_can_execute(
         llama_seq_id seq_id,
         const llama_compacted_prefix_store::sequence_state * state,

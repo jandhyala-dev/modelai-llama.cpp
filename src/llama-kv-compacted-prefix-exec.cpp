@@ -81,34 +81,23 @@ bool llama_compacted_prefix_can_execute(
             }
         }
     } else {
-        if (ubatch.n_seq_id == nullptr || ubatch.seq_id == nullptr) {
+        if (ubatch.seq_id == nullptr) {
             return false;
         }
 
-        bool has_seq = false;
-        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-            has_seq = has_seq || ubatch.seq_id_unq[s] == seq_id;
-        }
-        if (!has_seq) {
-            return false;
-        }
-
-        // the tokens of seq_id: each in no other sequence (a mask row cannot both see and hide the
-        // prefix), and at or after the live suffix
+        // a token of several sequences attends to what its first one attends to, as in the mask of the live cells
+        bool has_row = false;
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-            bool in_seq = false;
-            for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
-                in_seq = in_seq || ubatch.seq_id[i][k] == seq_id;
-            }
-            if (!in_seq) {
+            if (ubatch.seq_id[i][0] != seq_id) {
                 continue;
             }
-            if (ubatch.n_seq_id[i] != 1) {
-                return false;
-            }
+            has_row = true;
             if (state->live_suffix_pos0 >= 0 && ubatch.pos[i] < state->live_suffix_pos0) {
                 return false;
             }
+        }
+        if (!has_row) {
+            return false;
         }
     }
 

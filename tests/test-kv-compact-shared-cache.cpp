@@ -16,7 +16,8 @@
 //      tokens like live ones (K carries the rotation of its position);
 //   8. a copy of a compacted sequence (llama_memory_seq_cp: the server starts n > 1 completions and
 //      prompts with a shared prefix this way) attends to the compacted prefix like its source, also
-//      when only the first part of the sequence is copied;
+//      when only a part of the sequence is copied. A copy adds to its target, and a removal or a copy that
+//      leaves no compacted token does not bring back the tokens that the compaction dropped;
 //   9. the query capture of the self-study methods sees every token when it starts after a normal
 //      generation, whose graph the context reuses, and a removed callback is not called again;
 //  10. a non-zero beta (the methods with a solver) stays in use after llama_memory_seq_rm, and follows a cut of the
@@ -373,6 +374,23 @@ int main(int argc, char ** argv) {
         check(ok && same(d), "the original prefix cells are not attended (" + fmt(d) + ")");
     }
 
+    std::printf("\n=== Reclaim before the compacted prefix is in use ===\n");
+    {
+        // until the compacted tokens are in use nothing stands for the cells
+        ctx_ptr c; c.ctx = make_ctx(1);
+        auto * kv = kv_of(c.ctx);
+        bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false);
+        if (ok) {
+            llama_synchronize(c.ctx);
+            llama_kv_compact_pipeline_stats stats = {};
+            ok = kv->compacted_prefix_select_from_live_kv(0, n_target, suffix_pos0, &stats, 0);
+        }
+        check(ok && !kv->compacted_prefix_reclaim_live_kv(0) && is_range(live_positions(kv, 0), 0, n_prompt),
+              "it is refused and frees nothing");
+        check(ok && kv->compacted_prefix_set_execution(0, true) && kv->compacted_prefix_reclaim_live_kv(0) &&
+              is_range(live_positions(kv, 0), suffix_pos0, n_prompt), "it works once the prefix is in use");
+    }
+
     std::printf("\n=== Library API ===\n");
     {
         ctx_ptr c; c.ctx = make_ctx(1);
@@ -644,6 +662,119 @@ int main(int argc, char ** argv) {
         }
         const auto d = compare(dst, logits_ref);
         check(ok && same(d), "onto a sequence that ran its own compacted prefix (" + fmt(d) + ")");
+    }
+
+    // ------------------------------------------------------------------
+    if (oracle_valid) {
+        std::printf("\n=== Parts of a compacted sequence ===\n");
+        // With and without a reclaim, and after a restore, a sequence has to decode as in a cache that only ever lost the
+        // tokens that the compaction drops
+        enum mode { PLAIN, MASKED, RECLAIMED };
+        struct part {
+            const char * what;
+            llama_seq_id seq;    // the one to look at
+            llama_pos    pos0;   // its first position after the operation
+            bool         in_use; // whether it still has compacted tokens
+            llama_pos    p0;     // of the compaction, which keeps [p0, p0 + n_target)
+            llama_pos    next;   // the position of its next token
+            std::function<bool(llama_context *, llama_memory_t)> op;
+            // What the cache holds besides the sequence, before the compaction. It has to be there before the reference
+            // drops its cells: else its tokens go to the cells that the reference has free and the others do not, the next
+            // token adds up its attention in another order, and the weights of a quantized model turn the last bits of that
+            // into 1e-1 of the logits. Two references without any compaction differ by as much
+            std::function<bool(llama_context *)> before = {};
+        };
+        const auto cp = [](llama_seq_id src, llama_seq_id dst, llama_pos p0, llama_pos p1) {
+            return [=](llama_context *, llama_memory_t mem) { llama_memory_seq_cp(mem, src, dst, p0, p1); return true; };
+        };
+        const auto rm = [](llama_pos p0, llama_pos p1) {
+            return [=](llama_context *, llama_memory_t mem) { return llama_memory_seq_rm(mem, 0, p0, p1); };
+        };
+        std::vector<part> parts = {
+            { "no operation",                                       0,   0, true,   0, n_prompt, rm(n_prompt, -1) },
+            { "a copy from 16, inside the kept tokens",             1,  16, true,   0, n_prompt, cp(0, 1, 16, -1) },
+            { "a copy from 32, the first dropped token",            1, 128, false,  0, n_prompt, cp(0, 1, 32, -1) },
+            { "a copy from 64, inside the dropped tokens",          1, 128, false,  0, n_prompt, cp(0, 1, 64, -1) },
+            { "a removal of [0, 16)",                               0,  16, true,   0, n_prompt, rm(0, 16) },
+            { "a removal of [0, 32), all kept tokens",              0, 128, false,  0, n_prompt, rm(0, 32) },
+            { "a removal of [0, 64), kept and dropped tokens",      0, 128, false,  0, n_prompt, rm(0, 64) },
+            { "a removal of [16, 24)",                              0,   0, true,   0, n_prompt, rm(16, 24) },
+            { "an empty copy from an empty sequence",               0,   0, true,   0, n_prompt, cp(1, 0, 0, 0) },
+            { "a copy of [150, 180) from an empty sequence",        0,   0, true,   0, n_prompt, cp(1, 0, 150, 180) },
+            { "a copy of [160, 192) from an uncompacted sequence",  0,   0, true,   0, n_prompt,
+                [&](llama_context *, llama_memory_t mem) {
+                    if (!llama_memory_seq_rm(mem, 0, 160, -1)) {
+                        return false;
+                    }
+                    llama_memory_seq_cp(mem, 1, 0, 160, 192);
+                    return true;
+                },
+                [&](llama_context * ctx) { return decode_seq(ctx, text_b_prompt, 0, 1, false); } },
+            { "compaction from 16: a removal of [16, 48), all kept tokens", 0, 0, false, 16, n_prompt, rm(16, 48) },
+            { "compaction from 16: a copy from 48",                 1, 128, false, 16, n_prompt, cp(0, 1, 48, -1) },
+            { "compaction from 16: a copy from 8",                  1,   8, true,  16, n_prompt, cp(0, 1, 8, -1) },
+        };
+        if (can_shift) {
+            // the kept tokens move apart
+            parts.push_back({ "a removal of [0, 16) and a shift of the rest by -16", 0, 0, true, 0, n_prompt - 16,
+                [](llama_context *, llama_memory_t mem) {
+                    const bool ok = llama_memory_seq_rm(mem, 0, 0, 16);
+                    llama_memory_seq_add(mem, 0, 16, -1, -16);
+                    return ok;
+                } });
+            parts.push_back({ "a shift from 24 on by 8", 0, 0, true, 0, n_prompt + 8,
+                [](llama_context *, llama_memory_t mem) { llama_memory_seq_add(mem, 0, 24, -1, 8); return true; } });
+            parts.push_back({ "a shift from 24 on by 8, then a removal of the kept tokens", 0, 136, false, 0, n_prompt + 8,
+                [](llama_context *, llama_memory_t mem) { llama_memory_seq_add(mem, 0, 24, -1, 8); return llama_memory_seq_rm(mem, 0, 0, 40); } });
+        }
+        for (const auto & t : parts) {
+            bool ok = true;
+            const auto run = [&](mode m, bool restore, std::vector<float> & out) {
+                ctx_ptr c; c.ctx = make_ctx(2);
+                auto * kv = kv_of(c.ctx);
+                if (kv == nullptr || !decode_seq(c.ctx, text_a, 0, 0, false) || (t.before && !t.before(c.ctx))) {
+                    return false;
+                }
+                llama_memory_t mem = llama_get_memory(c.ctx);
+                if (m == PLAIN ? !llama_memory_seq_rm(mem, 0, t.p0 + (llama_pos) n_target, suffix_pos0) : !compact(c.ctx, kv, 0, t.p0)) {
+                    return false;
+                }
+                if ((m == RECLAIMED && !kv->compacted_prefix_reclaim_live_kv(0)) || !t.op(c.ctx, mem)) {
+                    return false;
+                }
+                llama_seq_id seq = t.seq;
+                ctx_ptr r;
+                if (restore) {
+                    // into the other sequence of a new context
+                    std::vector<uint8_t> state(llama_state_seq_get_size(c.ctx, seq));
+                    r.ctx = make_ctx(2);
+                    kv    = kv_of(r.ctx);
+                    if (kv == nullptr || llama_state_seq_get_data(c.ctx, state.data(), state.size(), seq) != state.size() ||
+                        llama_state_seq_set_data(r.ctx, state.data(), state.size(), 1 - seq) != state.size()) {
+                        return false;
+                    }
+                    mem = llama_get_memory(r.ctx);
+                    seq = 1 - seq;
+                }
+                ok = ok && llama_memory_seq_pos_max(mem, seq) == t.next - 1 &&
+                     (m == PLAIN || (llama_memory_seq_pos_min(mem, seq) == t.pos0 && kv->compacted_prefix_execution_enabled(seq) == t.in_use));
+                return probe(restore ? r.ctx : c.ctx, seq, t.next, out);
+            };
+            std::vector<float> l_plain, l_masked, l_reclaimed, l_masked_rs, l_reclaimed_rs;
+            const bool ran = run(PLAIN, false, l_plain) && run(MASKED, false, l_masked) && run(RECLAIMED, false, l_reclaimed) &&
+                             run(MASKED, true, l_masked_rs) && run(RECLAIMED, true, l_reclaimed_rs);
+            logit_diff d = { 1.0, 0.0 };
+            for (const auto * l : { &l_masked, &l_reclaimed, &l_masked_rs, &l_reclaimed_rs }) {
+                const auto di = compare(*l, l_plain);
+                d = { std::min(d.cos, di.cos), std::max(d.max_abs, di.max_abs) };
+                if (!same(di)) {
+                    d = di;
+                    break;
+                }
+            }
+            check(ran && ok, std::string(t.what) + ": its positions and whether it has compacted tokens");
+            check(ran && same(d), std::string(t.what) + ": as without compaction (" + fmt(d) + ")");
+        }
     }
 
     // ------------------------------------------------------------------

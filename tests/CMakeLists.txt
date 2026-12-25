@@ -331,6 +331,18 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_REQUIRED generate-models
     )
 
+    # the sequence operations on a compacted sequence, against the same history without a compaction
+    llama_build(test-kv-compact-seq-ops.cpp)
+    target_include_directories(test-kv-compact-seq-ops PRIVATE ${PROJECT_SOURCE_DIR})
+    llama_test(
+        test-kv-compact-seq-ops
+        LABEL main
+        ARGS "${MODEL_DIR}/llama-dense.gguf" "${MODEL_DIR}/gemma3-dense.gguf" "${MODEL_DIR}/qwen35-dense.gguf" "${MODEL_DIR}/lfm3-dense.gguf"
+    )
+    set_tests_properties(test-kv-compact-seq-ops PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
+
     # compaction of a target whose KV cells a draft context reads
     llama_build(test-kv-compact-draft.cpp)
     target_include_directories(test-kv-compact-draft PRIVATE ${PROJECT_SOURCE_DIR})

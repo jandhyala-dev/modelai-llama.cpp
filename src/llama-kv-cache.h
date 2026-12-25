@@ -573,6 +573,17 @@ private:
     void compacted_prefix_pack_stream_tensors(uint32_t strm, const std::vector<uint32_t> & live_cell_idxs);
     // the part of a K-shift for the compacted tokens: rotates their K for the positions that they moved to
     bool compacted_prefix_apply_k_shift(llama_context * lctx);
+    // takes a sequence out of the cells that its compacted tokens replace. A cell of other sequences stays for them
+    void compacted_prefix_free_hidden_cells(llama_seq_id seq_id);
+    // the same for every sequence of a stream whose compacted tokens are in use
+    void compacted_prefix_free_hidden_cells_in_stream(uint32_t strm);
+    // after seq_add() and seq_div(): the cells that have moved to a replaced position take it out of the replaced ones
+    void compacted_prefix_cells_moved(uint32_t strm);
+    // the parts of seq_rm() and seq_cp() (in one stream, before the cells are copied) for the compacted tokens
+    void compacted_prefix_seq_rm(llama_seq_id seq_id, const llama_pos_set & positions);
+    void compacted_prefix_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1);
+    // false if a token of the ubatch attends to compacted tokens that the ubatch cannot run
+    bool compacted_prefix_can_run(const llama_ubatch & ubatch) const;
 #endif // LLAMA_KV_COMPACTION
 
     const llama_model & model;

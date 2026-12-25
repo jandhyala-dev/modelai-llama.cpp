@@ -3,11 +3,14 @@
 
 #include "ggml.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -186,7 +189,7 @@ int test_basic_shape_and_ops() {
     if (!check(breakdown.begin()->second == store.total_allocated_bytes(), "memory breakdown should match total allocated bytes", rc)) return rc;
 
     store.seq_add(3, 0, 5, 10);
-    if (!check(store.seq_pos_min(3) == 8, "seq_add should shift min position", rc)) return rc;
+    if (!check(store.seq_pos_min(3) == 5, "seq_add should leave the positions that it does not move", rc)) return rc;
     if (!check(store.seq_pos_max(3) == 14, "seq_add should shift max position", rc)) return rc;
 
     store.seq_div(3, 10, 20, 2);
@@ -265,6 +268,10 @@ int test_seq_cp_data_integrity() {
     if (!check(seq4->logical_positions.size() == 2, "partial seq_cp should keep two positions", rc)) return rc;
     if (!check(seq4->logical_positions[0] == 0 && seq4->logical_positions[1] == 4, "partial seq_cp should preserve selected positions", rc)) return rc;
     if (!check(seq4->live_suffix_pos0 == 4, "partial seq_cp should preserve in-range live_suffix_pos0", rc)) return rc;
+    // the cells of a source that is not in use are copied too: once the copy is in use, it has to hide them
+    using ranges = std::vector<std::pair<llama_pos, llama_pos>>;
+    if (!check(seq4->replaced.get_ranges() == ranges({ { 0, 4 } }) && seq4->hidden.get_ranges() == ranges({ { 0, 4 } }),
+               "a copy of a prefix that is not in use should know which of its cells to hide", rc)) return rc;
 
     const auto & copied = seq4->layers[0];
     if (!check(expect_token_value(copied.k_data, copied.layout.n_head_kv, 2, k_token_bytes, 0, 0, 0), "copied K token 0/head 0 should match source token 0", rc)) return rc;
@@ -290,8 +297,8 @@ int test_seq_cp_data_integrity() {
     store.seq_cp(7, 9, 0, 5);
     if (!check(store.execution_enabled(9) && store.get_seq(9)->live_suffix_pos0 == 5, "a partial copy of a prefix in use should be in use", rc)) return rc;
     if (!check(store.get_seq(9)->layers[0].is_zero_beta(), "a copy should know that its beta is zero", rc)) return rc;
-    store.seq_cp(3, 8, -1, -1);
-    if (!check(store.is_enabled(8) && !store.execution_enabled(8), "a copy should replace the in-use flag of its target", rc)) return rc;
+    if (!check(!store.seq_cp(3, 8, -1, -1) && store.execution_enabled(8) && store.get_seq(8)->logical_positions == std::vector<llama_pos>({ 0, 4 }),
+               "a copy of a prefix that is not in use should not replace one that is", rc)) return rc;
 
     // the K of a token that moves has to be rotated by the next K-shift: the moves add up, and a cut or a copy keeps them
     const auto k_shift = [&](llama_seq_id seq_id) { return store.get_seq(seq_id)->layers[0].k_shift; };
@@ -324,8 +331,10 @@ int test_seq_cp_data_integrity() {
     if (!check(store.execution_enabled(11) && !store.get_seq(11)->layers[0].is_zero_beta(), "a cut that keeps a non-zero beta should know it", rc)) return rc;
     store.seq_rm(11, 2, -1);
     if (!check(store.execution_enabled(11) && store.get_seq(11)->layers[0].is_zero_beta(), "a cut that leaves only zero beta should know it", rc)) return rc;
-    store.seq_cp(10, 9, -1, -1);
-    if (!check(!store.is_enabled(9) && !store.execution_enabled(9), "a copy of a sequence without a prefix should clear its target", rc)) return rc;
+    if (!check(!store.seq_cp(10, 9, -1, -1) && store.execution_enabled(9), "a copy of a sequence without a prefix should leave its target as it is", rc)) return rc;
+    if (!check(!store.seq_cp(7, 9, 5, -1) && store.execution_enabled(9), "a copy of a range without compacted tokens should leave its target as it is", rc)) return rc;
+    store.seq_assign(10, 9);
+    if (!check(!store.is_enabled(9), "a copy between streams should clear its target if the source has no prefix", rc)) return rc;
 
     store.seq_cp(3, 3, -1, -1);
     seq3 = store.get_seq(3);
@@ -354,8 +363,14 @@ int test_sequence_edge_cases() {
 
     if (!check(store.configure_seq(7, 4, { 0, 1 }, 1), "configure_seq for edge cases should succeed", rc)) return rc;
     if (!check(expect_throw([&]() { store.seq_div(7, 0, 8, 0); }), "seq_div should reject d == 0", rc)) return rc;
-    if (!check(expect_throw([&]() { store.seq_div(7, 0, 8, 2); }), "seq_div should reject duplicate positions after division", rc)) return rc;
-    if (!check(expect_throw([&]() { store.seq_add(7, 0, 8, -2); }), "seq_add should reject negative positions", rc)) return rc;
+    using positions = std::vector<llama_pos>;
+    store.seq_div(7, 0, 8, 2);
+    if (!check(store.get_seq(7)->logical_positions == positions({ 0, 0 }), "seq_div can give two tokens the same position, as it does for cells", rc)) return rc;
+    if (!check(store.configure_seq(7, 8, { 1, 2, 5 }, 6), "configure_seq for the shift below 0 should succeed", rc)) return rc;
+    if (!check(store.seq_add(7, 0, 5, -2), "seq_add should tell that it dropped a token", rc)) return rc;
+    if (!check(store.get_seq(7)->logical_positions == positions({ 0, 5 }) && store.get_seq(7)->replaced.count() == 4,
+               "seq_add should drop what moves below position 0", rc)) return rc;
+    if (!check(store.seq_add(7, 0, -1, -9) && !store.is_enabled(7), "seq_add should clear a sequence whose last token it drops", rc)) return rc;
 
     if (!check(store.configure_seq(8, 10, { 2, 4, 6 }, 6), "configure_seq overwrite source should succeed", rc)) return rc;
     if (!check(store.configure_seq(8, 11, { 3 }, 3), "configure_seq overwrite destination should succeed", rc)) return rc;
@@ -505,18 +520,36 @@ int test_state_roundtrip() {
     }
     if (!check(restored.execution_enabled(2), "full-store restore should preserve execution flag", rc)) return rc;
 
-    // a version 2 state (no range_pos0, which followed live_suffix_pos0 from version 3 on) loads only
-    // when it starts at position 0; a later first kept position leaves the replaced range unknown
-    auto to_v2 = [](std::vector<uint8_t> buf) {
-        const uint32_t version = 2;
-        std::memcpy(buf.data(), &version, sizeof(version));
-        const size_t off_range = sizeof(uint32_t) /* version */ + sizeof(uint32_t) /* n_seq */ + sizeof(llama_seq_id)
-                               + sizeof(uint32_t) /* logical_token_count */ + sizeof(llama_pos) /* live_suffix_pos0 */;
-        buf.erase(buf.begin() + off_range, buf.begin() + off_range + sizeof(llama_pos));
-        return buf;
+    // Up to version 3 a state had the bounds of one replaced range instead of the replaced and the hidden positions. Version 2
+    // did not have the first bound: it loads only if it starts at position 0, a later first kept position leaves it unknown
+    auto to_old = [](const std::vector<uint8_t> & buf, uint32_t version) {
+        size_t off = sizeof(uint32_t) /* version */ + sizeof(uint32_t) /* n_seq */ + sizeof(llama_seq_id) + sizeof(uint32_t) /* logical_token_count */;
+        std::vector<uint8_t> res(buf.begin(), buf.begin() + off);
+        std::memcpy(res.data(), &version, sizeof(version));
+        const auto get = [&]() { int32_t x; std::memcpy(&x, buf.data() + off, sizeof(x)); off += sizeof(x); return x; };
+        const auto put = [&](int32_t x) { const auto * d = (const uint8_t *) &x; res.insert(res.end(), d, d + sizeof(x)); };
+        GGML_ASSERT(get() == 1); // one replaced range, all of it hidden
+        const llama_pos p0 = get();
+        const llama_pos p1 = get();
+        GGML_ASSERT(get() == 1 && get() == p0 && get() == p1);
+        put(p1);
+        if (version >= 3) {
+            put(p0);
+        }
+        res.insert(res.end(), buf.begin() + off, buf.end());
+        return res;
     };
     {
-        const std::vector<uint8_t> v2 = to_v2(writer.buf);  // first kept position 1
+        const std::vector<uint8_t> v3 = to_old(writer.buf, 3);
+        restored.clear(true);
+        test_io_read_buffer v3_reader(v3);
+        if (!check(restored.state_read(v3_reader, 4), "a version 3 state should restore", rc)) return rc;
+        const auto * seq4 = restored.get_seq(4);
+        if (!check(seq4->range_pos0 == 1 && seq4->live_suffix_pos0 == 8 && seq4->hidden.count() == 7, "a version 3 state should hide the cells of its range", rc)) return rc;
+        if (!check(seq4->layers[0].k_data == seq2->layers[0].k_data && restored.execution_enabled(4), "a version 3 state should restore its tokens", rc)) return rc;
+    }
+    {
+        const std::vector<uint8_t> v2 = to_old(writer.buf, 2);  // first kept position 1
         restored.clear(true);
         test_io_read_buffer v2_reader(v2);
         if (!check(expect_throw([&]() { restored.state_read(v2_reader, 4); }), "a version 2 state that starts after position 0 should be rejected", rc)) return rc;
@@ -525,7 +558,7 @@ int test_state_roundtrip() {
         if (!check(store.configure_seq(3, 12, { 0, 4, 7 }, 8), "configure_seq for the version 2 check should succeed", rc)) return rc;
         test_io_write_buffer writer0;
         store.state_write(writer0, 3);
-        const std::vector<uint8_t> v2 = to_v2(writer0.buf);
+        const std::vector<uint8_t> v2 = to_old(writer0.buf, 2);
         restored.clear(true);
         test_io_read_buffer v2_reader(v2);
         if (!check(restored.state_read(v2_reader, 4), "a version 2 state that starts at position 0 should restore", rc)) return rc;
@@ -535,6 +568,38 @@ int test_state_roundtrip() {
         }
         if (!check(seq4->range_pos0 == 0 && seq4->live_suffix_pos0 == 8, "a version 2 state restores with range_pos0 = 0", rc)) return rc;
         if (!check(seq4->logical_positions == std::vector<llama_pos>({ 0, 4, 7 }), "a version 2 state restores its positions", rc)) return rc;
+    }
+
+    // the positions come back as they were, and broken ones are rejected
+    {
+        if (!check(store.configure_seq(6, 40, { 0, 4 }, 32), "configure_seq for the check of the positions should succeed", rc)) return rc;
+        auto * seq6 = store.get_seq(6);
+        seq6->replaced.rm(8, 16);
+        seq6->hidden = llama_pos_set(20, 24);
+        seq6->update_range();
+        test_io_write_buffer wb;
+        store.state_write(wb, 6);
+        restored.clear(true);
+        test_io_read_buffer rb(wb.buf);
+        if (!check(restored.state_read(rb, 1), "a state with several ranges should restore", rc)) return rc;
+        if (!check(restored.get_seq(1)->replaced.get_ranges() == seq6->replaced.get_ranges() &&
+                   restored.get_seq(1)->hidden.get_ranges() == seq6->hidden.get_ranges() && restored.get_seq(1)->live_suffix_pos0 == 32,
+                   "a state should restore its replaced and hidden positions", rc)) return rc;
+
+        const size_t off = 4*sizeof(uint32_t) + sizeof(uint32_t); // the first bound of the first range
+        const auto broken = [&](int i, int32_t value) {
+            auto buf = wb.buf;
+            std::memcpy(buf.data() + (int) off + i*4, &value, sizeof(value));
+            restored.clear(true);
+            test_io_read_buffer r(buf);
+            return expect_throw([&]() { restored.state_read(r, 1); });
+        };
+        // the values: 0, 8 | 16, 32 | (one hidden range) 1, 20, 24
+        if (!check(broken(0, -1),   "a range below 0 should be rejected",                         rc)) return rc;
+        if (!check(broken(1, 0),    "an empty range should be rejected",                          rc)) return rc;
+        if (!check(broken(2, 8),    "ranges that touch should be rejected",                       rc)) return rc;
+        if (!check(broken(-1, 1 << 30), "more ranges than the state holds should be rejected",    rc)) return rc;
+        if (!check(broken(5, 12),   "a hidden position that is not replaced should be rejected",  rc)) return rc;
     }
 
     // beta reaches every row of a ubatch: a restored NaN or +inf is rejected, -inf (a masked entry) is not
@@ -556,6 +621,129 @@ int test_state_roundtrip() {
         test_io_read_buffer rb(wb.buf);
         if (!check(restored.state_read(rb, 6), "a restored beta of -inf (a masked entry) should be accepted", rc)) return rc;
     }
+
+    return rc;
+}
+
+// llama_pos_set against a plain set of positions
+int test_pos_set() {
+    int rc = 0;
+
+    std::mt19937 rng(7);
+    const auto rnd = [&](int lo, int hi) { return lo + (int) (rng() % (uint32_t) (hi - lo + 1)); }; // [lo, hi]
+
+    for (int run = 0; run < 300; ++run) {
+        llama_pos_set       set;
+        std::set<llama_pos> ref;
+        for (int step = 0; step < 20; ++step) {
+            const llama_pos p0 = rnd(0, 60);
+            const llama_pos p1 = rnd(p0, 64); // can be empty
+            const int op = rnd(0, 5);
+            if (op <= 1) {
+                set.add(p0, p1);
+                for (llama_pos p = p0; p < p1; ++p) { ref.insert(p); }
+            } else if (op == 2) {
+                set.rm(p0, p1);
+                for (llama_pos p = p0; p < p1; ++p) { ref.erase(p); }
+            } else if (op == 3) {
+                std::vector<llama_pos> some;
+                for (int i = 0; i < 5; ++i) { some.push_back(rnd(0, 64)); }
+                const llama_pos_set other(some);
+                if (rnd(0, 1)) {
+                    set.add(other);
+                    ref.insert(some.begin(), some.end());
+                } else {
+                    set.rm(other);
+                    for (const llama_pos p : some) { ref.erase(p); }
+                }
+            } else {
+                const int by = op == 4 ? rnd(-20, 20) : rnd(2, 4);
+                std::set<llama_pos> next;
+                for (const llama_pos p : ref) {
+                    const llama_pos q = p < p0 || p >= p1 ? p : op == 4 ? p + by : p / by;
+                    if (q >= 0) { next.insert(q); }
+                }
+                ref = next;
+                op == 4 ? set.shift(p0, p1, by) : set.div(p0, p1, by);
+            }
+
+            bool same = set.count() == ref.size() && set.empty() == ref.empty() &&
+                set.begin() == (ref.empty() ? -1 : *ref.begin()) && set.end() == (ref.empty() ? -1 : *ref.rbegin() + 1);
+            for (llama_pos p = -2; p < 90; ++p) { same = same && set.has(p) == (ref.count(p) > 0); }
+            const auto & ranges = set.get_ranges();
+            for (size_t i = 0; i < ranges.size(); ++i) {
+                same = same && ranges[i].first < ranges[i].second && (i == 0 || ranges[i - 1].second < ranges[i].first);
+            }
+            if (!check(same, "llama_pos_set should hold the same positions as a plain set", rc)) return rc;
+        }
+    }
+    return rc;
+}
+
+// a copy onto a sequence with compacted tokens of its own: every token keeps its K, V, beta and pending rotation
+int test_seq_cp_merge() {
+    int rc = 0;
+
+    llama_compacted_prefix_store store({
+        {
+            /* layer_id      = */ 0,
+            /* n_head_kv     = */ 2,
+            /* n_embd_head_k = */ 4,
+            /* n_embd_head_v = */ 8,
+            /* type_k        = */ GGML_TYPE_F16,
+            /* type_v        = */ GGML_TYPE_F16,
+        },
+    });
+
+    // a payload that says which token of which sequence and head it is
+    const auto fill = [&](llama_seq_id seq_id, int id) {
+        auto & layer = store.get_seq(seq_id)->layers[0];
+        const size_t n = layer.n_compacted_tokens;
+        for (size_t head = 0; head < 2; ++head) {
+            for (size_t i = 0; i < n; ++i) {
+                const uint16_t x = 0x3c00 + id*64 + head*32 + i; // F16: 1.0 and a bit more
+                auto * k = (uint16_t *) layer.k_data.data() + (head*n + i)*4;
+                auto * v = (uint16_t *) layer.v_data.data() + (head*n + i)*8;
+                std::fill_n(k, 4, x);
+                std::fill_n(v, 8, x);
+                layer.beta_data[head*n + i] = id*64 + head*32 + i;
+            }
+        }
+    };
+    const auto is = [&](llama_seq_id seq_id, size_t i, int id, size_t i_src) {
+        const auto & layer = store.get_seq(seq_id)->layers[0];
+        const size_t n = layer.n_compacted_tokens;
+        bool ok = i < n;
+        for (size_t head = 0; ok && head < 2; ++head) {
+            const uint16_t x = 0x3c00 + id*64 + head*32 + i_src;
+            const auto * k = (const uint16_t *) layer.k_data.data() + (head*n + i)*4;
+            const auto * v = (const uint16_t *) layer.v_data.data() + (head*n + i)*8;
+            ok = std::all_of(k, k + 4, [&](uint16_t y) { return x == y; }) && std::all_of(v, v + 8, [&](uint16_t y) { return x == y; }) &&
+                 layer.beta_data[head*n + i] == (float) (id*64 + head*32 + i_src);
+        }
+        return ok;
+    };
+    using positions = std::vector<llama_pos>;
+
+    if (!check(store.configure_seq(0, 16, { 0, 3, 6 },   10) && store.configure_seq(1, 40, { 3, 12, 14, 20 }, 30, false, 2), "configure_seq for the merge should succeed", rc)) return rc;
+    fill(0, 1);
+    fill(1, 2);
+    if (!check(store.set_execution(0, true) && store.set_execution(1, true), "both prefixes should be in use", rc)) return rc;
+    store.seq_add(1, 20, -1, 1); // 20 -> 21, a rotation that waits
+
+    if (!check(store.seq_cp(1, 0, 3, -1), "seq_cp should tell that the target has other tokens", rc)) return rc;
+    const auto * s0 = store.get_seq(0);
+    if (!check(s0->logical_positions == positions({ 0, 3, 6, 12, 14, 21 }), "the tokens of both should be there, in order", rc)) return rc;
+    if (!check(is(0, 0, 1, 0) && is(0, 2, 1, 2), "the tokens of the target should keep their data", rc)) return rc;
+    if (!check(is(0, 1, 2, 0) && is(0, 3, 2, 1) && is(0, 4, 2, 2) && is(0, 5, 2, 3), "copied tokens should bring their data and replace one at the same position", rc)) return rc;
+    if (!check(s0->layers[0].k_shift == positions({ 0, 0, 0, 0, 0, 1 }), "a rotation that waits should come along", rc)) return rc;
+    if (!check(s0->range_pos0 == 0 && s0->live_suffix_pos0 == 31 && s0->replaced.count() == 30, "the target should stand for the positions of both", rc)) return rc;
+    if (!check(store.execution_enabled(0) && !s0->layers[0].is_zero_beta() && s0->logical_token_count == 40, "the target should stay in use", rc)) return rc;
+    if (!check(store.get_seq(1)->logical_positions == positions({ 3, 12, 14, 21 }), "the source should stay as it is", rc)) return rc;
+
+    // again: nothing changes
+    store.seq_cp(1, 0, 3, -1);
+    if (!check(s0->logical_positions == positions({ 0, 3, 6, 12, 14, 21 }) && is(0, 1, 2, 0) && s0->replaced.count() == 30, "the same copy again should change nothing", rc)) return rc;
 
     return rc;
 }
@@ -915,10 +1103,16 @@ static int test_payload_validation() {
 }
 
 int main() {
+    if (const int rc = test_pos_set()) {
+        return rc;
+    }
     if (const int rc = test_basic_shape_and_ops()) {
         return rc;
     }
     if (const int rc = test_seq_cp_data_integrity()) {
+        return rc;
+    }
+    if (const int rc = test_seq_cp_merge()) {
         return rc;
     }
     if (const int rc = test_sequence_edge_cases()) {

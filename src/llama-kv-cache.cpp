@@ -659,8 +659,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
-    if (compacted_prefix.seq_rm(seq_id, p0, p1)) {
-        ++compacted_prefix_version_counter;
+    // fork (modelai)
+    for (llama_seq_id s = 0; s < (llama_seq_id) seq_to_stream.size(); ++s) {
+        if (seq_id < 0 || seq_id == s) {
+            compacted_prefix_seq_rm(s, { p0, p1 });
+        }
     }
 
     if (seq_id >= 0) {
@@ -712,10 +715,6 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     GGML_ASSERT(seq_id_src >= 0 && (size_t) seq_id_src < seq_to_stream.size());
     GGML_ASSERT(seq_id_dst >= 0 && (size_t) seq_id_dst < seq_to_stream.size());
 
-    compacted_prefix.seq_cp(seq_id_src, seq_id_dst, p0, p1);
-    // the target can have held as many compacted tokens before: its cached tensors would look current
-    ++compacted_prefix_version_counter;
-
     const auto s0 = seq_to_stream[seq_id_src];
     const auto s1 = seq_to_stream[seq_id_dst];
 
@@ -737,12 +736,22 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
             p1 = std::numeric_limits<llama_pos>::max();
         }
 
+        // fork (modelai): the target gets what the source attends to, not the cells that compacted tokens replace
+        compacted_prefix_seq_cp(seq_id_src, seq_id_dst, p0, p1);
+
+        const auto * prefix_src = compacted_prefix.get_seq(seq_id_src);
+        const bool   hides_src  = prefix_src->hides_cells();
+
         for (uint32_t i = 0; i < cells.size(); ++i) {
             if (!cells.pos_in(i, p0, p1)) {
                 continue;
             }
 
             if (cells.seq_has(i, seq_id_src)) {
+                if (hides_src && prefix_src->hidden.has(cells.pos_get(i))) {
+                    continue;
+                }
+
                 cells.seq_add(i, seq_id_dst);
             }
         }
@@ -763,6 +772,11 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     }
 
     GGML_ASSERT(is_full && "seq_cp() is only supported for full KV buffers");
+
+    // fork (modelai): the target stream becomes a copy, also the cells that compacted tokens replace
+    compacted_prefix.seq_assign(seq_id_src, seq_id_dst);
+    // the target can have held as many compacted tokens before: its cached tensors would look current
+    ++compacted_prefix_version_counter;
 
     // enqueue the copy operation - the buffer copy will be performed during the next update
     sc_info.ssrc.push_back(s0);
@@ -845,8 +859,6 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_add() is only supported for n_pos_per_embd() == 1");
 
-    compacted_prefix.seq_add(seq_id, p0, p1, shift);
-
     auto & cells = v_cells[seq_to_stream[seq_id]];
     auto & head  = v_heads[seq_to_stream[seq_id]];
 
@@ -869,6 +881,12 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
         return;
     }
 
+    // fork (modelai): cells are hidden by position, and a moved cell moves for all of its sequences
+    compacted_prefix_free_hidden_cells_in_stream(seq_to_stream[seq_id]);
+    if (compacted_prefix.seq_add(seq_id, p0, p1, shift)) {
+        ++compacted_prefix_version_counter;
+    }
+
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (!cells.pos_in(i, p0, p1)) {
             continue;
@@ -886,6 +904,9 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     head = new_head != cells.size() ? new_head : 0;
+
+    // fork (modelai)
+    compacted_prefix_cells_moved(seq_to_stream[seq_id]);
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
@@ -896,8 +917,6 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_div() is only supported for n_pos_per_embd() == 1");
-
-    compacted_prefix.seq_div(seq_id, p0, p1, d);
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
 
@@ -918,6 +937,10 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
         return;
     }
 
+    // fork (modelai): see seq_add()
+    compacted_prefix_free_hidden_cells_in_stream(seq_to_stream[seq_id]);
+    compacted_prefix.seq_div(seq_id, p0, p1, d);
+
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (!cells.pos_in(i, p0, p1)) {
             continue;
@@ -927,6 +950,9 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
             cells.pos_div(i, d);
         }
     }
+
+    // fork (modelai)
+    compacted_prefix_cells_moved(seq_to_stream[seq_id]);
 }
 
 llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
@@ -1118,8 +1144,9 @@ bool llama_kv_cache::compacted_prefix_reclaim_live_kv(llama_seq_id seq_id) {
         return false;
     }
 
+    // only for a prefix that is in use: until then nothing stands for the cells
     const auto * state = compacted_prefix.get_seq(seq_id);
-    if (state == nullptr || !state->enabled || state->live_suffix_pos0 < 0) {
+    if (state == nullptr || !state->enabled || !state->is_execution_enabled() || state->replaced.empty()) {
         return false;
     }
 
@@ -1130,26 +1157,12 @@ bool llama_kv_cache::compacted_prefix_reclaim_live_kv(llama_seq_id seq_id) {
         return false;
     }
 
-    // drop the sequence from the cells its compacted prefix replaces; a cell that another sequence
-    // shares (seq_cp) stays for that sequence. Cells below range_pos0 stay live.
-    const uint32_t n_scan = cells.used_max_p1();
-    uint32_t first_freed = cells.size();
-    for (uint32_t idx = 0; idx < n_scan; ++idx) {
-        if (cells.is_empty(idx) || !cells.seq_has(idx, seq_id)) {
-            continue;
-        }
-        const llama_pos pos = cells.pos_get(idx);
-        if (pos >= state->range_pos0 && pos < state->live_suffix_pos0) {
-            if (cells.seq_rm(idx, seq_id) && first_freed == cells.size()) {
-                first_freed = idx;
-            }
-        }
-    }
+    compacted_prefix_free_hidden_cells(seq_id);
 
     std::vector<uint32_t> keep_idxs;
     keep_idxs.reserve(cells.get_used());
     bool shared = false;
-    for (uint32_t idx = 0; idx < n_scan; ++idx) {
+    for (uint32_t idx = 0; idx < cells.used_max_p1(); ++idx) {
         if (cells.is_empty(idx)) {
             continue;
         }
@@ -1161,9 +1174,6 @@ bool llama_kv_cache::compacted_prefix_reclaim_live_kv(llama_seq_id seq_id) {
     // that sequence's cells would race with a decode of it still in flight and copy every cell of the
     // stream; the freed cells are reused by the next allocations instead.
     if (shared) {
-        if (first_freed < v_heads[strm]) {
-            v_heads[strm] = first_freed;
-        }
         return true;
     }
 
@@ -1193,6 +1203,145 @@ bool llama_kv_cache::compacted_prefix_reclaim_live_kv(llama_seq_id seq_id) {
     return true;
 }
 
+void llama_kv_cache::compacted_prefix_free_hidden_cells(llama_seq_id seq_id) {
+    auto * state = compacted_prefix.get_seq(seq_id);
+    if (state == nullptr || state->hidden.empty()) {
+        return;
+    }
+
+    auto & cells = v_cells[seq_to_stream[seq_id]];
+    auto & head  = v_heads[seq_to_stream[seq_id]];
+
+    const uint32_t n_scan = cells.used_max_p1();
+    for (uint32_t i = 0; i < n_scan; ++i) {
+        if (cells.is_empty(i) || !cells.seq_has(i, seq_id) || !state->hidden.has(cells.pos_get(i))) {
+            continue;
+        }
+        // start the next search for free cells at the first one
+        if (cells.seq_rm(i, seq_id) && i < head) {
+            head = i;
+        }
+    }
+
+    state->hidden.clear();
+}
+
+void llama_kv_cache::compacted_prefix_free_hidden_cells_in_stream(uint32_t strm) {
+    for (llama_seq_id s = 0; s < (llama_seq_id) seq_to_stream.size(); ++s) {
+        if (seq_to_stream[s] == strm && compacted_prefix.get_seq(s)->hides_cells()) {
+            compacted_prefix_free_hidden_cells(s);
+        }
+    }
+}
+
+// A position of a sequence has a compacted token, a hidden cell or nothing behind it while it is replaced. A cell that
+// seq_add() or seq_div() has moved to one stands for itself there, as a copied cell does: the position is no longer replaced,
+// and a compacted token at it goes. The hidden cells of the stream are freed before the move, so every cell counts
+void llama_kv_cache::compacted_prefix_cells_moved(uint32_t strm) {
+    const auto & cells = v_cells[strm];
+
+    for (llama_seq_id s = 0; s < (llama_seq_id) seq_to_stream.size(); ++s) {
+        const auto * state = compacted_prefix.get_seq(s);
+        if (seq_to_stream[s] != strm || !state->enabled || !state->is_execution_enabled() || state->replaced.empty()) {
+            continue;
+        }
+
+        std::vector<llama_pos> positions;
+        for (uint32_t i = 0; i < cells.used_max_p1(); ++i) {
+            if (!cells.is_empty(i) && cells.seq_has(i, s) && state->replaced.has(cells.pos_get(i))) {
+                positions.push_back(cells.pos_get(i));
+            }
+        }
+        if (!positions.empty()) {
+            compacted_prefix_seq_rm(s, llama_pos_set(std::move(positions)));
+        }
+    }
+}
+
+void llama_kv_cache::compacted_prefix_seq_rm(llama_seq_id seq_id, const llama_pos_set & positions) {
+    const auto * state = compacted_prefix.get_seq(seq_id);
+    if (!state->enabled) {
+        return;
+    }
+
+    // without a compacted token left the sequence would attend to the replaced cells again, also to those of tokens that
+    // the compaction dropped
+    if (state->hides_cells() && state->has_only(positions)) {
+        compacted_prefix_free_hidden_cells(seq_id);
+    }
+
+    if (compacted_prefix.seq_rm(seq_id, positions)) {
+        ++compacted_prefix_version_counter;
+    }
+}
+
+void llama_kv_cache::compacted_prefix_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    const auto * src = compacted_prefix.get_seq(seq_id_src);
+          auto * dst = compacted_prefix.get_seq(seq_id_dst);
+    if (!src->enabled && !dst->enabled) {
+        return;
+    }
+
+    auto & cells = v_cells[seq_to_stream[seq_id_src]];
+    auto & head  = v_heads[seq_to_stream[seq_id_src]];
+
+    // the cells that the source attends to are copied
+    std::vector<llama_pos> pos_copied;
+    for (uint32_t i = 0; i < cells.used_max_p1(); ++i) {
+        if (cells.pos_in(i, p0, p1) && cells.seq_has(i, seq_id_src) && !(src->hides_cells() && src->hidden.has(cells.pos_get(i)))) {
+            pos_copied.push_back(cells.pos_get(i));
+        }
+    }
+    const bool has_tokens = src->enabled && src->has_token_in(p0, p1);
+    if (pos_copied.empty() && !has_tokens) {
+        return;
+    }
+
+    // a copied cell can be at a position whose cells the target hides, and takes the place of a compacted token
+    if (dst->hides_cells()) {
+        compacted_prefix_free_hidden_cells(seq_id_dst);
+    }
+    compacted_prefix_seq_rm(seq_id_dst, llama_pos_set(std::move(pos_copied)));
+
+    if (!compacted_prefix.seq_cp(seq_id_src, seq_id_dst, p0, p1)) {
+        return;
+    }
+    // the target can have held as many compacted tokens before: its cached tensors would look current
+    ++compacted_prefix_version_counter;
+
+    if (!src->is_execution_enabled()) {
+        return;
+    }
+
+    // a copied compacted token takes the place of a cell. The other cells of the target stand for themselves
+    std::vector<llama_pos> pos_kept;
+    for (uint32_t i = 0; i < cells.used_max_p1(); ++i) {
+        if (!cells.pos_in(i, p0, p1) || !cells.seq_has(i, seq_id_dst)) {
+            continue;
+        }
+        if (!src->has_token(cells.pos_get(i))) {
+            pos_kept.push_back(cells.pos_get(i));
+        } else if (cells.seq_rm(i, seq_id_dst) && i < head) {
+            head = i;
+        }
+    }
+    dst->replaced.rm(llama_pos_set(std::move(pos_kept)));
+    dst->update_range();
+}
+
+bool llama_kv_cache::compacted_prefix_can_run(const llama_ubatch & ubatch) const {
+    if (!has_compacted_prefix() || ubatch.seq_id == nullptr) {
+        return true;
+    }
+    llama_compacted_prefix_exec_candidate exec;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (compacted_prefix.execution_enabled(ubatch.seq_id[i][0])) {
+            return resolve_compacted_prefix_exec(ubatch, exec);
+        }
+    }
+    return true;
+}
+
 bool llama_kv_cache::compacted_prefix_needs_seq_split(const llama_batch_allocr & balloc) const {
     uint32_t n_compacted = 0;
     for (llama_seq_id s = 0; s < (llama_seq_id) seq_to_stream.size(); ++s) {
@@ -1213,7 +1362,7 @@ void llama_kv_cache::compacted_prefix_hide_replaced_cells(
     }
 
     const auto * state = compacted_prefix.get_seq(seq_id);
-    if (state == nullptr || !state->enabled || state->live_suffix_pos0 <= state->range_pos0) {
+    if (state == nullptr || !state->hides_cells()) {
         return;
     }
 
@@ -1234,8 +1383,7 @@ void llama_kv_cache::compacted_prefix_hide_replaced_cells(
         if (j < 0 || (uint32_t) j >= cells.size() || cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
             continue;
         }
-        const llama_pos pos = cells.pos_get(j);
-        if (pos >= state->range_pos0 && pos < state->live_suffix_pos0) {
+        if (state->hidden.has(cells.pos_get(j))) {
             cols.push_back(c);
         }
     }
@@ -1805,7 +1953,7 @@ bool llama_kv_cache::resolve_compacted_prefix_exec(
         return false;
     }
 
-    if (ubatch.n_seqs_unq == 0 || ubatch.seq_id_unq == nullptr) {
+    if (ubatch.n_seqs_unq == 0 || ubatch.seq_id_unq == nullptr || ubatch.seq_id == nullptr) {
         return false;
     }
 
@@ -1817,10 +1965,11 @@ bool llama_kv_cache::resolve_compacted_prefix_exec(
         return false;
     }
 
+    // a token of several sequences attends to what its first one attends to (set_input_attn_mask)
     llama_seq_id seq_id = -1;
-    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-        const llama_seq_id sid = ubatch.seq_id_unq[s];
-        if (!compacted_prefix.execution_enabled(sid)) {
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const llama_seq_id sid = ubatch.seq_id[i][0];
+        if (sid == seq_id || !compacted_prefix.execution_enabled(sid)) {
             continue;
         }
         if (seq_id >= 0) {
@@ -1909,6 +2058,13 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     bool success = true;
 
     for (const auto & ubatch : ubatches) {
+        // fork (modelai): the compacted tokens are a part of the history, a decode without them would give wrong results
+        if (!compacted_prefix_can_run(ubatch)) {
+            LLAMA_LOG_ERROR("%s: a ubatch cannot run the compacted prefix of its sequence\n", __func__);
+            success = false;
+            break;
+        }
+
         // only find a suitable slot for the ubatch. don't modify the cells yet
         const auto sinfo_new = find_slot(ubatch, false);
         if (sinfo_new.empty()) {

@@ -147,6 +147,65 @@ int test_execution_gate() {
     return rc;
 }
 
+// A token of several sequences belongs to its first one, as in the mask of the live cells: it attends to the compacted
+// prefix of that sequence, and to no other one
+int test_tokens_of_several_sequences() {
+    int rc = 0;
+
+    llama_compacted_prefix_store store({
+        {
+            /* layer_id      = */ 0,
+            /* n_head_kv     = */ 1,
+            /* n_embd_head_k = */ 2,
+            /* n_embd_head_v = */ 2,
+            /* type_k        = */ GGML_TYPE_F32,
+            /* type_v        = */ GGML_TYPE_F32,
+        },
+    });
+    if (!check(store.configure_seq(4, 16, { 0, 2 }, 4) && store.set_execution(4, true), "sequence 4 should run a compacted prefix", rc)) return rc;
+    const auto * seq = store.get_seq(4);
+
+    // token 0 is in the sequences 4 and 1, token 1 in 1 and 4, token 2 in 1 only
+    std::vector<llama_pos>    pos       = { 4, 4, 5 };
+    std::vector<int32_t>      n_seq_id  = { 2, 2, 1 };
+    std::vector<llama_seq_id> ids[3]    = { { 4, 1 }, { 1, 4 }, { 1 } };
+    std::vector<llama_seq_id *> seq_id  = { ids[0].data(), ids[1].data(), ids[2].data() };
+    std::vector<llama_seq_id> seq_id_unq = { 1, 4 };
+
+    llama_ubatch ubatch = {};
+    ubatch.n_tokens   = pos.size();
+    ubatch.pos        = pos.data();
+    ubatch.n_seq_id   = n_seq_id.data();
+    ubatch.seq_id     = seq_id.data();
+    ubatch.n_seqs_unq = seq_id_unq.size();
+    ubatch.seq_id_unq = seq_id_unq.data();
+
+    llama_compacted_prefix_exec_candidate exec = {};
+    if (!check(llama_compacted_prefix_can_execute(4, seq, ubatch, &exec, /* allow_other_seqs = */ true) && exec.seq_id == 4,
+               "the prefix should run for the token whose first sequence has it", rc)) return rc;
+    if (!check(!llama_compacted_prefix_can_execute(4, seq, ubatch, &exec, /* allow_other_seqs = */ false),
+               "with one stream per sequence a ubatch of two sequences should not run it", rc)) return rc;
+
+    llama_hparams hparams = {};
+    hparams.use_alibi = false;
+
+    ggml_test_ctx tctx(1u << 15);
+    auto * mask = ggml_new_tensor_4d(tctx.ctx, GGML_TYPE_F32, 2, 3, 1, 1); // 2 compacted tokens for each of the 3 rows
+    llama_compacted_prefix_set_input_mask(mask, *seq, ubatch, hparams, /* causal_attn = */ true, /* seq_id = */ 4);
+    const auto * m = reinterpret_cast<const float *>(mask->data);
+    if (!check(m[0] == 0.0f && m[1] == 0.0f, "the token of the sequences 4 and 1 should attend to the compacted tokens", rc)) return rc;
+    if (!check(m[2] == -INFINITY && m[3] == -INFINITY, "the token of the sequences 1 and 4 should not", rc)) return rc;
+    if (!check(m[4] == -INFINITY && m[5] == -INFINITY, "the token of sequence 1 should not", rc)) return rc;
+
+    // no token has 4 as its first sequence: nothing to run
+    ids[0] = { 1, 4 };
+    seq_id[0] = ids[0].data();
+    if (!check(!llama_compacted_prefix_can_execute(4, seq, ubatch, &exec, /* allow_other_seqs = */ true),
+               "the prefix should not run if no token has its sequence first", rc)) return rc;
+
+    return rc;
+}
+
 int test_materialization_and_mask() {
     int rc = 0;
 
@@ -520,6 +579,9 @@ int main() {
         return rc;
     }
     if (const int rc = test_materialization_and_mask()) {
+        return rc;
+    }
+    if (const int rc = test_tokens_of_several_sequences()) {
         return rc;
     }
     if (const int rc = test_type_and_shape_guards()) {
