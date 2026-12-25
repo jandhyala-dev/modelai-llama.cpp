@@ -1078,6 +1078,14 @@ uint32_t llama_kv_cache::compacted_prefix_active_n_kv(llama_seq_id seq_id) const
     return get_n_kv(sinfo);
 }
 
+uint32_t llama_kv_cache::seq_n_cells(llama_seq_id seq_id) const {
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return 0;
+    }
+
+    return v_cells[seq_to_stream[seq_id]].seq_n_cells(seq_id);
+}
+
 void llama_kv_cache::compacted_prefix_pack_stream_tensors(
         uint32_t strm, const std::vector<uint32_t> & live_cell_idxs) {
     const uint32_t n_live = live_cell_idxs.size();

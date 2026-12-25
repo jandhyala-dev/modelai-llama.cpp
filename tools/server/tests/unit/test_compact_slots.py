@@ -247,3 +247,70 @@ def test_moved_compacted_tokens(feature: str):
     assert all(p["logprob"] is not None for p in res["completion_probabilities"])
     assert n_compacted(0) > 0
     assert "applying K-shift to compacted tokens" in read_log()
+
+
+def generated_model(name: str) -> str:
+    """A model that ctest generates with random weights (test-llama-archs), next to the server binary."""
+    binary = os.environ.get("LLAMA_SERVER_BIN_PATH", "../../../build/bin/llama-server")
+    path = os.path.join(os.path.dirname(os.path.abspath(binary)), "..", "tests", "test-models", name)
+    if not os.path.exists(path):
+        pytest.skip(f"{name} is not generated, run ctest first")
+    return path
+
+
+def test_hybrid_slot_counts_positions(tmp_path):
+    """The recurrent part of a hybrid model keeps only the last position: the slot still has all of its positions in
+    use. A ratio is divided by the share of the attention layers, so a small one changes nothing and says so."""
+    global server
+    server.model_hf_repo = None
+    server.model_hf_file = None
+    server.model_file = generated_model("qwen35-dense.gguf")
+    server.n_slots = 1
+    server.n_ctx = 256
+    server.n_gpu_layer = 0
+    server.slot_save_path = str(tmp_path)
+    server.start()
+
+    def kv():
+        res = server.make_request("GET", "/slots")
+        assert res.status_code == 200
+        return res.body[0]["kv"]
+
+    assert (kv()["logical_tokens"], kv()["active_n_kv"], kv()["seq_pos_max"]) == (0, 0, -1)
+
+    n = 120
+    res = server.make_request("POST", "/completion", data={
+        "prompt": [10 + i % 20 for i in range(n)], "id_slot": 0, "cache_prompt": True, "n_predict": 0})
+    assert res.status_code == 200, res.body
+    before = kv()
+    assert (before["logical_tokens"], before["active_n_kv"], before["seq_pos_max"]) == (n, n, n - 1)
+    assert (before["cells"], before["compacted_tokens"], before["active_n_kv_compacted"]) == (n, 0, 0)
+
+    # two layers, one of them attention: ratio 2 asks for all tokens, ratio 4 for half of them
+    res = server.make_request("POST", "/compact", data={"id_slot": 0, "method": "select", "ratio": 2.0})
+    assert res.status_code == 200, res.body
+    assert (res.body["applied"], res.body["outcome"], res.body["reclaimed"]) == (False, "hybrid_noop", False)
+    assert (res.body["original_tokens"], res.body["compacted_tokens"]) == (n, n)
+    assert (res.body["logical_tokens_before"], res.body["logical_tokens_after"]) == (n, n)
+    assert res.body["hybrid"]["skipped_noop"] is True
+    assert kv() == before
+
+    res = server.make_request("POST", "/compact", data={"id_slot": 0, "method": "select", "ratio": 4.0})
+    assert res.status_code == 200, res.body
+    assert (res.body["applied"], res.body["outcome"], res.body["reclaimed"]) == (True, "applied", True)
+    assert (res.body["original_tokens"], res.body["compacted_tokens"]) == (n, n // 2)
+    assert (res.body["logical_tokens_before"], res.body["logical_tokens_after"]) == (n, n)
+    assert (res.body["cells_before"], res.body["cells_after"]) == (n, 0)
+    after = kv()
+    assert (after["logical_tokens"], after["active_n_kv"], after["seq_pos_max"]) == (n, n, n - 1)
+    assert (after["cells"], after["compacted_tokens"], after["active_n_kv_compacted"]) == (0, n // 2, n)
+
+    res = server.make_request("POST", "/slots/0?action=save", data={"filename": "hybrid.bin"})
+    assert res.status_code == 200 and res.body["n_saved"] == n
+    res = server.make_request("POST", "/slots/0?action=erase")
+    assert res.status_code == 200
+    assert kv()["logical_tokens"] == 0
+    res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "hybrid.bin"})
+    assert res.status_code == 200 and res.body["n_restored"] == n
+    assert kv() == after
+

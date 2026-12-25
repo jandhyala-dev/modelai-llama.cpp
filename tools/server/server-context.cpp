@@ -56,7 +56,10 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 constexpr const char * MODELAI_CONTRACT_NAME = "modelai-llama.cpp";
-constexpr const char * MODELAI_CONTRACT_VERSION = "0.1.0";
+// 0.2.0: the counts of /slots and /compact are positions (also on hybrid and sliding-window models), the cells and the stored
+// compacted tokens have fields of their own, active_n_kv_compacted is the number of replaced positions, /props tells whether
+// the /compact route is there, and /compact tells whether it changed anything
+constexpr const char * MODELAI_CONTRACT_VERSION = "0.2.0";
 
 // caps is the boolean capability map from common_chat_templates_get_caps(); a missing or
 // non-boolean entry counts as unsupported
@@ -163,49 +166,36 @@ static const llama_compacted_prefix_store::sequence_state * get_compacted_prefix
     return state;
 }
 
-static uint32_t get_compacted_prefix_logical_n_kv(const llama_kv_cache * kv, llama_seq_id seq_id) {
-    const auto * state = get_compacted_prefix_state(kv, seq_id);
-    if (state == nullptr) {
-        return 0;
-    }
+// The numbers of a sequence that the server reports. They are different things, and only the first one counts against the
+// context size of the slot:
+//   logical   the positions in use. A compaction does not change them, and a memory that keeps only a window (SWA) or only
+//             the last position (the recurrent part of a hybrid) still has all of them in use, so it is not max - min + 1
+//   cells     the rows that the sequence occupies in the attention cache, also those that its compacted prefix hides until
+//             a reclaim
+//   stored    the compacted tokens. They are kept apart from the cells
+//   replaced  the positions that the compacted tokens stand for
+struct server_kv_counts {
+    uint32_t logical  = 0;
+    uint32_t cells    = 0;
+    uint32_t stored   = 0;
+    uint32_t replaced = 0;
+};
 
-    return state->live_suffix_pos0 >= 0
-        ? (uint32_t) state->live_suffix_pos0
-        : state->logical_token_count;
-}
+static server_kv_counts get_server_kv_counts(llama_context * ctx, llama_seq_id seq_id) {
+    server_kv_counts res;
 
-static uint32_t get_server_active_n_kv(llama_context * ctx, llama_seq_id seq_id, uint32_t fallback_if_empty = 0) {
     auto * mem = llama_get_memory(ctx);
-    const llama_pos pos_min = mem ? llama_memory_seq_pos_min(mem, seq_id) : -1;
     const llama_pos pos_max = mem ? llama_memory_seq_pos_max(mem, seq_id) : -1;
-    const uint32_t live_n_kv = (pos_min >= 0 && pos_max >= pos_min)
-        ? (uint32_t) (pos_max - pos_min + 1)
-        : 0;
+    res.logical = pos_max >= 0 ? (uint32_t) pos_max + 1 : 0;
 
-    const auto * kv = get_kv_cache_base(ctx);
-    const auto * state = get_compacted_prefix_state(kv, seq_id);
-    if (state == nullptr) {
-        return live_n_kv > 0 ? live_n_kv : fallback_if_empty;
+    if (const auto * kv = get_kv_cache_base(ctx)) {
+        const auto prefix = llama_kv_compact_get_active_prefix_counts(kv, seq_id);
+        res.cells    = kv->seq_n_cells(seq_id);
+        res.stored   = prefix.compacted_tokens;
+        res.replaced = prefix.logical_tokens;
     }
 
-    const uint32_t compacted_n_kv = get_compacted_prefix_logical_n_kv(kv, seq_id);
-    if (live_n_kv == 0) {
-        return compacted_n_kv;
-    }
-
-    // When the memory module reports positions below live_suffix_pos0 while a
-    // compacted prefix is active, those positions are the compacted tensor
-    // width, not an extra live suffix. Only add the live range when it starts
-    // at or beyond the retained suffix boundary.
-    if (state->live_suffix_pos0 >= 0 && pos_min >= state->live_suffix_pos0) {
-        return compacted_n_kv + live_n_kv;
-    }
-
-    if (compacted_n_kv == 0) {
-        return fallback_if_empty;
-    }
-
-    return std::max(compacted_n_kv, live_n_kv);
+    return res;
 }
 
 static json build_modelai_server_capabilities(const common_params & params, const server_context_meta & meta, bool is_router_server, bool compaction_enabled = false, bool compaction_flash_overridden = false) {
@@ -234,7 +224,9 @@ static json build_modelai_server_capabilities(const common_params & params, cons
         } },
         { "save_restore", {
             { "available",                    params.endpoint_slots },
-            { "validated_for_compacted_path", false },
+            // a saved slot has its compacted tokens with it: test-kv-compact-state-load, test_compact.py and
+            // test_compact_slots.py load one into a used slot, into a new server and from a file that is cut off
+            { "validated_for_compacted_path", true },
         } },
         { "structured_output", {
             { "json_schema", true },
@@ -259,7 +251,11 @@ static json build_modelai_server_capabilities(const common_params & params, cons
             { "slots_endpoint",    params.endpoint_slots },
         } },
         { "compacted_prefix", {
+            // three questions with an answer each: can this model be compacted, is the /compact route there, and does a
+            // sequence run a compacted prefix right now ("enabled" is the older name of "active")
             { "available",                  meta.compaction_supported },
+            { "endpoint_enabled",           params.endpoint_compact },
+            { "active",                     compaction_enabled },
             { "enabled",                    compaction_enabled },
             { "zero_beta_flash_compatible", true },
             { "flash_attn_overridden",      compaction_flash_overridden },
@@ -1264,11 +1260,15 @@ struct server_slot {
         }
 
         // fork (modelai)
+        // see server_kv_counts. active_n_kv is the older name of logical_tokens
         res["kv"] = {
             { "seq_pos_min",           kv_stats.pos_min },
             { "seq_pos_max",           kv_stats.pos_max },
-            { "active_n_kv",           kv_stats.n_active },
-            { "active_n_kv_compacted", kv_stats.n_compacted },
+            { "logical_tokens",        kv_stats.counts.logical },
+            { "active_n_kv",           kv_stats.counts.logical },
+            { "cells",                 kv_stats.counts.cells },
+            { "compacted_tokens",      kv_stats.counts.stored },
+            { "active_n_kv_compacted", kv_stats.counts.replaced },
             { "sequence_state_bytes",  kv_stats.state_bytes },
         };
 
@@ -1277,11 +1277,10 @@ struct server_slot {
 
     // fork (modelai): KV cache numbers of the slot, as of the last update_kv_stats()
     struct {
-        llama_pos pos_min     = -1;
-        llama_pos pos_max     = -1;
-        uint32_t  n_active    = 0;
-        uint32_t  n_compacted = 0;
-        size_t    state_bytes = 0;
+        llama_pos        pos_min     = -1;
+        llama_pos        pos_max     = -1;
+        server_kv_counts counts;
+        size_t           state_bytes = 0;
     } kv_stats;
 
     // reads the KV cache: only for the thread that decodes. The size walks all cells, the rest is cheap
@@ -1290,8 +1289,7 @@ struct server_slot {
 
         kv_stats.pos_min     = mem ? llama_memory_seq_pos_min(mem, id) : -1;
         kv_stats.pos_max     = mem ? llama_memory_seq_pos_max(mem, id) : -1;
-        kv_stats.n_active    = get_server_active_n_kv(ctx_tgt, id);
-        kv_stats.n_compacted = get_compacted_prefix_logical_n_kv(get_kv_cache_base(ctx_tgt), id);
+        kv_stats.counts      = get_server_kv_counts(ctx_tgt, id);
         if (update_size) {
             kv_stats.state_bytes = llama_state_seq_get_size_ext(ctx_tgt, id, 0);
         }
@@ -1509,8 +1507,8 @@ public:
 
             slot.update_kv_stats(update_sizes);
 
-            out.active_n_kv_total += slot.kv_stats.n_active;
-            out.active_n_kv_max = std::max(out.active_n_kv_max, (uint64_t) slot.kv_stats.n_active);
+            out.active_n_kv_total += slot.kv_stats.counts.logical;
+            out.active_n_kv_max = std::max(out.active_n_kv_max, (uint64_t) slot.kv_stats.counts.logical);
             out.sequence_state_bytes_total += slot.kv_stats.state_bytes;
         }
 
@@ -4301,8 +4299,8 @@ private:
                     // reported counts (an empty range at p0 = 0 is the no-op it always was)
                     const uint32_t compactable = (uint32_t) std::max<llama_pos>(0, live_suffix_pos0 - cp.p0);
 
-                    // Capture active_n_kv before compaction (needed by both noop and normal paths).
-                    const uint32_t n_kv_before = get_server_active_n_kv(ctx_tgt, seq_id, prompt_tokens);
+                    // the numbers before the compaction, for the result of a no-op too
+                    const server_kv_counts counts_before = get_server_kv_counts(ctx_tgt, seq_id);
 
                     // Compute base requested target.
                     uint32_t requested_target_tokens;
@@ -4329,20 +4327,27 @@ private:
                         explicit_target,
                         explicit_target ? 0.0 : (double) cp.ratio);
 
-                    auto send_noop_result = [&](uint32_t noop_compacted_tokens,
+                    // a request that changes nothing is a success too, and says so: applied is false and outcome tells why
+                    auto send_noop_result = [&](const char * outcome,
+                                                uint32_t noop_compacted_tokens,
                                                 uint32_t noop_original_tokens) {
                         auto res = std::make_unique<server_task_result_compact>();
                         res->id                  = task.id;
                         res->id_slot             = id_slot;
                         res->method              = method;
+                        res->applied             = false;
+                        res->outcome             = outcome;
+                        res->range_p0            = cp.p0;
+                        res->range_p1            = live_suffix_pos0;
+                        res->live_suffix_tokens  = live_suffix;
+                        res->counts_before       = { counts_before.logical, counts_before.cells, counts_before.stored, counts_before.replaced };
+                        res->counts_after        = res->counts_before;
                         res->compacted_tokens    = noop_compacted_tokens;
                         res->original_tokens     = noop_original_tokens;
                         res->compression_ratio   = noop_compacted_tokens > 0
                             ? (double) noop_original_tokens / (double) noop_compacted_tokens
                             : 1.0;
                         res->compaction_time_ms  = 0.0;
-                        res->active_n_kv_before  = n_kv_before;
-                        res->active_n_kv_after   = n_kv_before;
                         res->reclaimed           = false;
                         res->hybrid_detected             = budget.hybrid_detected;
                         res->hybrid_skipped_noop         = budget.skipped_noop;
@@ -4362,7 +4367,9 @@ private:
                     // the live KV was reclaimed — re-compaction is a no-op.
                     const auto active_prefix = llama_kv_compact_get_active_prefix_counts(kv, seq_id);
                     if (active_prefix.compacted_tokens > 0) {
+                        // the numbers of the prefix that is there, whatever range this request asks for
                         send_noop_result(
+                            "already_compacted",
                             active_prefix.compacted_tokens,
                             std::max(active_prefix.compacted_tokens, active_prefix.logical_tokens));
                         break;
@@ -4370,13 +4377,13 @@ private:
 
                     // Short-circuit near-no-op hybrid outcomes.
                     if (!explicit_target && budget.skipped_noop) {
-                        send_noop_result(compactable, compactable);
+                        send_noop_result("hybrid_noop", compactable, compactable);
                         break;
                     }
 
                     const uint32_t target_tokens = budget.effective_target_tokens;
                     if (target_tokens >= compactable) {
-                        send_noop_result(compactable, compactable);
+                        send_noop_result(compactable == 0 ? "empty_range" : "target_not_smaller", compactable, compactable);
                         break;
                     }
 
@@ -4515,18 +4522,23 @@ private:
                         SRV_WRN("compaction took %.0f ms (exceeds timeout %lld ms) — consider reducing compression ratio or using a faster method\n",
                                 t_compact_ms, (long long)timeout_ms);
                     }
-                    const uint32_t n_kv_after = get_server_active_n_kv(ctx_tgt, seq_id);
+                    const server_kv_counts counts_after = get_server_kv_counts(ctx_tgt, seq_id);
 
                     auto res = std::make_unique<server_task_result_compact>();
                     res->id                = task.id;
                     res->id_slot           = id_slot;
                     res->method            = method;
+                    res->applied           = true;
+                    res->outcome           = "applied";
+                    res->range_p0          = cp.p0;
+                    res->range_p1          = live_suffix_pos0;
+                    res->live_suffix_tokens = live_suffix;
+                    res->counts_before     = { counts_before.logical, counts_before.cells, counts_before.stored, counts_before.replaced };
+                    res->counts_after      = { counts_after.logical,  counts_after.cells,  counts_after.stored,  counts_after.replaced };
                     res->compacted_tokens  = target_tokens;
                     res->original_tokens   = compactable;
                     res->compression_ratio = compactable > 0 ? (double) compactable / target_tokens : 0.0;
                     res->compaction_time_ms = t_compact_ms;
-                    res->active_n_kv_before = n_kv_before;
-                    res->active_n_kv_after  = n_kv_after;
                     res->reclaimed          = reclaimed;
                     // Copy hybrid budget resolution metadata.
                     res->hybrid_detected             = budget.hybrid_detected;
@@ -7128,6 +7140,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "endpoint_slots",              params.endpoint_slots },
         { "endpoint_props",              params.endpoint_props },
         { "endpoint_metrics",            params.endpoint_metrics },
+        { "endpoint_compact",            params.endpoint_compact }, // fork (modelai): whether POST /compact is there
         { "ui",                          params.ui },
         { "ui_settings",                 meta.json_ui_settings },
         { "chat_template",               tmpl_default },

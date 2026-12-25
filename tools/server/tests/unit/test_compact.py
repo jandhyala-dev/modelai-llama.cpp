@@ -5,13 +5,20 @@ server = ServerPreset.tinyllama2()
 
 
 @pytest.fixture(autouse=True)
-def create_server():
+def create_server(tmp_path):
     global server
     server = ServerPreset.tinyllama2()
     server.server_slots = True
     server.server_metrics = True
     server.endpoint_compact = True
+    server.slot_save_path = str(tmp_path)
     server.temperature = 0.0
+
+
+def slot_kv(id_slot: int) -> dict:
+    res = server.make_request("GET", "/slots")
+    assert res.status_code == 200
+    return next(slot for slot in res.body if slot["id"] == id_slot)["kv"]
 
 
 def _find_two_token_prompt() -> tuple[str, ServerResponse]:
@@ -192,6 +199,10 @@ def test_compact_props_reflects_state():
     caps = props.body["modelai"]["capabilities"]["compacted_prefix"]
     assert caps["available"] is True   # stories260K supports compaction
     assert caps["enabled"] is False    # no compaction performed yet
+    assert caps["active"] is False
+    # whether the route is there is a question of its own
+    assert caps["endpoint_enabled"] is True
+    assert props.body["endpoint_compact"] is True
 
     # Fill slot 0 with prompt tokens
     res = server.make_request("POST", "/completion", data={
@@ -216,6 +227,39 @@ def test_compact_props_reflects_state():
     caps = props.body["modelai"]["capabilities"]["compacted_prefix"]
     assert caps["available"] is True
     assert caps["enabled"] is True
+    assert caps["active"] is True
+    assert caps["endpoint_enabled"] is True
+    assert props.body["endpoint_compact"] is True
+
+
+def test_compact_props_tell_that_the_route_is_off():
+    """Without --endpoint-compact the model can still be compacted, but /props says that the route is not there,
+    and it is not."""
+    global server
+    server.endpoint_compact = False
+    server.start()
+
+    def route_flags():
+        props = server.make_request("GET", "/props")
+        assert props.status_code == 200
+        caps = props.body["modelai"]["capabilities"]["compacted_prefix"]
+        return caps["available"], caps["endpoint_enabled"], props.body["endpoint_compact"], caps["active"]
+
+    assert route_flags() == (True, False, False, False)
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "Once upon a time there was a little cat named Whiskers who lived in a cozy house",
+        "id_slot": 0,
+        "cache_prompt": True,
+        "n_predict": 4,
+    })
+    assert res.status_code == 200
+    before = slot_kv(0)
+
+    res = server.make_request("POST", "/compact", data={"id_slot": 0, "method": "select", "ratio": 2.0})
+    assert res.status_code == 404
+    assert route_flags() == (True, False, False, False)
+    assert slot_kv(0) == before
 
 
 def test_compact_solver_method():
@@ -286,6 +330,9 @@ def test_compact_dense_two_token_ratio_floor_is_noop_success():
     assert body["active_n_kv_before"] == 2
     assert body["active_n_kv_after"] == 2
     assert body["reclaimed"] is False
+    assert body["applied"] is False
+    assert body["outcome"] == "target_not_smaller"
+    assert slot_kv(0)["active_n_kv_compacted"] == 0
 
 
 def test_compact_noop_after_prior_compaction_reports_compacted_prefix_coverage():
@@ -310,6 +357,14 @@ def test_compact_noop_after_prior_compaction_reports_compacted_prefix_coverage()
     })
     assert first.status_code == 200
     first_compacted = first.body["compacted_tokens"]
+    assert first.body["applied"] is True
+    assert first.body["outcome"] == "applied"
+    assert first.body["reclaimed"] is True
+    # the positions in use stay, the cells go
+    assert [first.body[k] for k in ("logical_tokens_before", "logical_tokens_after")] == [prompt_tokens, prompt_tokens]
+    assert [first.body[k] for k in ("cells_before", "cells_after")] == [prompt_tokens, 0]
+    assert [first.body[k] for k in ("replaced_tokens_before", "replaced_tokens_after")] == [0, prompt_tokens]
+    after_first = slot_kv(0)
 
     second = server.make_request("POST", "/compact", data={
         "id_slot": 0,
@@ -326,12 +381,17 @@ def test_compact_noop_after_prior_compaction_reports_compacted_prefix_coverage()
     assert body["active_n_kv_before"] == prompt_tokens
     assert body["active_n_kv_after"] == prompt_tokens
     assert body["reclaimed"] is False
+    assert body["applied"] is False
+    assert body["outcome"] == "already_compacted"
 
-    slots = server.make_request("GET", "/slots")
-    assert slots.status_code == 200
-    slot0 = next(slot for slot in slots.body if slot["id"] == 0)
-    assert slot0["kv"]["active_n_kv"] == prompt_tokens
-    assert slot0["kv"]["active_n_kv_compacted"] == prompt_tokens
+    kv = slot_kv(0)
+    assert kv == after_first
+    assert kv["logical_tokens"] == prompt_tokens
+    assert kv["active_n_kv"] == prompt_tokens
+    assert kv["seq_pos_max"] == prompt_tokens - 1
+    assert kv["active_n_kv_compacted"] == prompt_tokens
+    assert kv["compacted_tokens"] == first_compacted
+    assert kv["cells"] == 0
 
 
 def test_compact_prompt_and_continue():
@@ -551,9 +611,13 @@ def test_compact_p0_counts_only_the_compacted_range():
             "prompt": prompt,
             "id_slot": slot,
             "cache_prompt": True,
+            "return_tokens": True,
             "n_predict": 4,
         })
         assert res.status_code == 200
+    tokens = server.make_request("POST", "/tokenize", data={"content": prompt, "add_special": True}).body["tokens"]
+    # the slot holds the prompt and what it generated, but for the last token
+    tokens += res.body["tokens"][:-1]
 
     res = server.make_request("POST", "/compact", data={"id_slot": 0, "method": "select", "ratio": 2.0})
     assert res.status_code == 200
@@ -568,9 +632,70 @@ def test_compact_p0_counts_only_the_compacted_range():
     assert res.body["compacted_tokens"] == (n_range + 1) // 2
     assert abs(res.body["compression_ratio"] - n_range / res.body["compacted_tokens"]) < 1e-6
 
+    # the slot counts the positions that the compacted tokens stand for, not the position where they end
+    n_kept = (n_range + 1) // 2
+    assert res.body["range"] == {"p0": p0, "p1": n_all}
+    kv = slot_kv(1)
+    assert kv["logical_tokens"] == n_all
+    assert kv["active_n_kv"] == n_all
+    assert kv["seq_pos_max"] == n_all - 1
+    assert kv["active_n_kv_compacted"] == n_range
+    assert kv["compacted_tokens"] == n_kept
+    assert kv["cells"] == p0  # the reclaim leaves the tokens before the range, there is no live suffix
+
     res = server.make_request("POST", "/compact", data={"id_slot": 1, "method": "select", "ratio": 2.0, "p0": p0})
     assert res.status_code == 200
     assert res.body["original_tokens"] == n_range
+    assert res.body["compacted_tokens"] == n_kept
+    assert res.body["applied"] is False
+    assert res.body["outcome"] == "already_compacted"
+    assert slot_kv(1) == kv
+
+    assert len(tokens) == n_all
+    res = server.make_request("POST", "/slots/1?action=save", data={"filename": "range.bin"})
+    assert res.status_code == 200
+    assert res.body["n_saved"] == n_all
+
+    def continuation():
+        res = server.make_request("POST", "/completion", data={
+            "prompt": tokens + [tokens[1], tokens[2]],
+            "id_slot": 1,
+            "cache_prompt": True,
+            "return_tokens": True,
+            "n_predict": 5,
+        })
+        assert res.status_code == 200
+        assert res.body["timings"]["cache_n"] == n_all
+        return res.body["tokens"]
+
+    reference = continuation()
+    grown = slot_kv(1)
+    assert grown["logical_tokens"] == n_all + 2 + 5 - 1
+    assert grown["active_n_kv_compacted"] == n_range
+
+    # a prompt that leaves the old one inside the replaced range, after the kept tokens: the range ends there
+    n_cut = p0 + n_kept + 2
+    assert n_cut < n_all
+    res = server.make_request("POST", "/completion", data={
+        "prompt": tokens[:n_cut] + [tokens[1], tokens[2]],
+        "id_slot": 1,
+        "cache_prompt": True,
+        "n_predict": 0,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["cache_n"] == n_cut
+    cut = slot_kv(1)
+    assert cut["logical_tokens"] == n_cut + 2
+    assert cut["active_n_kv_compacted"] == n_cut - p0
+    assert cut["compacted_tokens"] == n_kept
+
+    # the saved slot comes back with its numbers into a slot that now holds something else, and goes on as before
+    res = server.make_request("POST", "/slots/1?action=restore", data={"filename": "range.bin"})
+    assert res.status_code == 200
+    assert res.body["n_restored"] == n_all
+    restored = slot_kv(1)
+    assert {k: restored[k] for k in kv if k != "sequence_state_bytes"} == {k: kv[k] for k in kv if k != "sequence_state_bytes"}
+    assert continuation() == reference
 
 
 def test_compact_p0_at_or_after_the_live_suffix_returns_400():
@@ -609,3 +734,5 @@ def test_compact_live_suffix_covering_the_prompt_is_a_noop():
     assert res.status_code == 200
     assert res.body["compacted_tokens"] == 0
     assert res.body["reclaimed"] is False
+    assert res.body["applied"] is False
+    assert res.body["outcome"] == "empty_range"

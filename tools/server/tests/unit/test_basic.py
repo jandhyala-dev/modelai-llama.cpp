@@ -74,7 +74,7 @@ def test_server_props():
     runtime = modelai["runtime"]
 
     assert contract["name"] == "modelai-llama.cpp"
-    assert contract["contract_version"] == "0.1.0"
+    assert contract["contract_version"] == "0.2.0"
     assert contract["engine_version"]
     assert contract["engine_commit"] != "unknown"
     assert contract["upstream_base_commit"] != "unknown"
@@ -85,7 +85,7 @@ def test_server_props():
     assert caps["structured_output"]["json_schema"] is True
     assert caps["prompt_cache"]["enabled"] is True
     assert caps["save_restore"]["available"] is True
-    assert caps["save_restore"]["validated_for_compacted_path"] is False
+    assert caps["save_restore"]["validated_for_compacted_path"] is True
     # compaction availability is model-dependent (stories260K is a standard causal
     # model — no SWA, no M-RoPE — so it supports compaction at the runtime level)
     assert isinstance(caps["compacted_prefix"]["available"], bool)

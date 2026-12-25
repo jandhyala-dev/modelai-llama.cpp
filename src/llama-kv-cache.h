@@ -218,6 +218,9 @@ public:
 
     size_t compacted_prefix_bytes(llama_seq_id seq_id = -1) const;
     uint32_t compacted_prefix_active_n_kv(llama_seq_id seq_id) const;
+    // the cells that hold seq_id: the rows that it occupies in the cache, also those that its compacted prefix hides until a
+    // reclaim. The compacted tokens themselves use no cells
+    uint32_t seq_n_cells(llama_seq_id seq_id) const;
     // frees the cells of seq_id that its compacted prefix replaces and moves the remaining cells of the
     // stream, of every sequence, to its front; the caller synchronizes the context first
     bool compacted_prefix_reclaim_live_kv(llama_seq_id seq_id);

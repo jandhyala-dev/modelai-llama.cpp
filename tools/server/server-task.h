@@ -708,9 +708,24 @@ struct server_task_result_compact : server_task_result {
     uint32_t    original_tokens      = 0;
     double      compression_ratio    = 0.0;
     double      compaction_time_ms   = 0.0;
-    uint32_t    active_n_kv_before   = 0;
-    uint32_t    active_n_kv_after    = 0;
     bool        reclaimed            = false;
+
+    // false if the request changed nothing: outcome then tells why (already_compacted, hybrid_noop, target_not_smaller)
+    bool        applied              = false;
+    std::string outcome;
+    // the positions [p0, p1) that the request asked to compact, and the tokens after p1 that it left as they are
+    llama_pos   range_p0             = 0;
+    llama_pos   range_p1             = 0;
+    uint32_t    live_suffix_tokens   = 0;
+    // positions in use, occupied cells, stored compacted tokens, replaced positions (server_kv_counts)
+    struct counts {
+        uint32_t logical  = 0;
+        uint32_t cells    = 0;
+        uint32_t stored   = 0;
+        uint32_t replaced = 0;
+    };
+    counts      counts_before;
+    counts      counts_after;
 
     // Hybrid budget resolution metadata
     bool        hybrid_detected              = false;
@@ -733,9 +748,20 @@ struct server_task_result_compact : server_task_result {
             { "original_tokens",     original_tokens },
             { "compression_ratio",   compression_ratio },
             { "compaction_time_ms",  compaction_time_ms },
-            { "active_n_kv_before",  active_n_kv_before },
-            { "active_n_kv_after",   active_n_kv_after },
             { "reclaimed",           reclaimed },
+            { "applied",             applied },
+            { "outcome",             outcome },
+            { "range",               { { "p0", range_p0 }, { "p1", range_p1 } } },
+            { "live_suffix_tokens",  live_suffix_tokens },
+            // a compaction leaves the positions in use as they are. active_n_kv_* are the older names of logical_tokens_*
+            { "logical_tokens_before", counts_before.logical },
+            { "logical_tokens_after",  counts_after.logical },
+            { "active_n_kv_before",  counts_before.logical },
+            { "active_n_kv_after",   counts_after.logical },
+            { "cells_before",        counts_before.cells },
+            { "cells_after",         counts_after.cells },
+            { "replaced_tokens_before", counts_before.replaced },
+            { "replaced_tokens_after",  counts_after.replaced },
         };
 
         if (hybrid_detected) {
