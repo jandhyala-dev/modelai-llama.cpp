@@ -561,6 +561,30 @@ int main(int argc, char ** argv) {
 
     // ------------------------------------------------------------------
     std::printf("\n=== Copy of a compacted sequence ===\n");
+    // An empty range from seq 1 must leave both the compacted prefix and the live tail of seq 0 intact.
+    // Check the next decode too, since a copy between streams can be deferred until then.
+    for (const bool unified : { true, false }) {
+        ctx_ptr c; c.ctx = make_ctx(2, unified);
+        auto * kv = kv_of(c.ctx);
+        bool ok = kv != nullptr && decode_seq(c.ctx, text_a, 0, 0, false) && compact(c.ctx, kv, 0) &&
+                  kv->compacted_prefix_reclaim_live_kv(0);
+        if (ok) {
+            auto * mem = llama_get_memory(c.ctx);
+            for (const llama_pos start : { 0, -1, 32 }) {
+                llama_memory_seq_cp(mem, 1, 0, start, std::max(0, start));
+                if (!kv->compacted_prefix_execution_enabled(0) || llama_memory_seq_pos_max(mem, 0) != n_prompt - 1) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        std::vector<float> logits;
+        ok = ok && probe(c.ctx, 0, n_prompt, logits);
+        const auto d = compare(logits, logits_ref);
+        check(ok && same(d), std::string("empty copy preserves the destination, ") +
+              (unified ? "unified" : "separate streams") + " (" + fmt(d) + ")");
+    }
+
     // seq 1 = the first p1 tokens of seq 0 (-1: all of them). Its next token must decode as the one of
     // seq 0 does when seq 0 itself is cut at p1. p1 below suffix_pos0 cuts the replaced range.
     auto copy_vs_source = [&](const char * what, llama_pos p1, bool reclaim, bool unified, float beta = 0.0f) {

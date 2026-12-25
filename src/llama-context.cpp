@@ -5464,6 +5464,12 @@ void llama_memory_seq_cp(
         return;
     }
 
+    // Some backends copy a whole stream or recurrent state. An empty range must
+    // leave the destination untouched before any of those copies are queued.
+    if (p1 >= 0 && p1 <= std::max<llama_pos>(0, p0)) {
+        return;
+    }
+
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
