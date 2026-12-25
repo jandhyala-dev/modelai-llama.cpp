@@ -1015,6 +1015,53 @@ struct test_set : public test_case {
     }
 };
 
+// GGML_OP_SET
+// fork (modelai): a block of dst at a position, with the strides of dst (ggml_set_1d, ggml_set_2d)
+struct test_set_block : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne_dst;
+    const std::array<int64_t, 4> ne_src;
+    const std::array<int64_t, 4> pos;
+    const bool inplace;
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, ne_dst, ne_src, pos, inplace);
+    }
+
+    // a copy is exact, and one wrong value in a long row must not pass
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    test_set_block(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne_dst = {1025, 3, 1, 1},
+            std::array<int64_t, 4> ne_src = {16, 1, 1, 1},
+            std::array<int64_t, 4> pos = {4, 0, 0, 0}, bool inplace = false)
+        : type(type), ne_dst(ne_dst), ne_src(ne_src), pos(pos), inplace(inplace) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * src = ggml_new_tensor(ctx, type, 4, ne_src.data());
+        ggml_set_name(src, "src");
+
+        ggml_tensor * dst = ggml_new_tensor(ctx, type, 4, ne_dst.data());
+        ggml_set_name(dst, "dst");
+
+        size_t offset = 0;
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            offset += pos[i]*dst->nb[i];
+        }
+        ggml_tensor * out;
+        if (inplace) {
+            out = ggml_set_inplace(ctx, dst, src, dst->nb[1], dst->nb[2], dst->nb[3], offset);
+        } else {
+            out = ggml_set(ctx, dst, src, dst->nb[1], dst->nb[2], dst->nb[3], offset);
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_CPY
 struct test_cpy : public test_case {
     const ggml_type type_src;
@@ -4249,6 +4296,22 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_set(GGML_TYPE_I32, GGML_TYPE_I32, {6, 5, 4, 3}, dim, true));
     }
 
+    // fork (modelai): dst rows longer than a threadgroup (at most 1024 threads on Metal)
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_I32}) {
+        for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
+            test_cases.emplace_back(new test_set(type, type, {512, 3, 2, 2}, dim, false)); // dst rows of 1024
+            test_cases.emplace_back(new test_set(type, type, {513, 3, 2, 2}, dim, false)); // dst rows of 1026
+        }
+        for (bool inplace : {false, true}) {
+            test_cases.emplace_back(new test_set_block(type, { 1024, 1, 1, 1}, {  16, 1, 1, 1}, {    4, 0, 0, 0}, inplace));
+            test_cases.emplace_back(new test_set_block(type, { 1025, 1, 1, 1}, {  16, 1, 1, 1}, {    4, 0, 0, 0}, inplace));
+            test_cases.emplace_back(new test_set_block(type, { 1025, 5, 1, 1}, {1000, 2, 1, 1}, {   25, 2, 0, 0}, inplace));
+            test_cases.emplace_back(new test_set_block(type, { 2049, 3, 2, 2}, {   7, 2, 1, 2}, { 1030, 1, 1, 0}, inplace));
+            test_cases.emplace_back(new test_set_block(type, {65536, 3, 1, 1}, {8192, 1, 1, 1}, {    4, 0, 0, 0}, inplace)); // Chameleon
+            test_cases.emplace_back(new test_set_block(type, {65537, 2, 1, 1}, {   1, 1, 1, 1}, {65536, 1, 0, 0}, inplace));
+        }
+    }
+
     // same-type copy
     for (ggml_type type : all_types) {
         const auto nk = ggml_blck_size(type);
@@ -4848,6 +4911,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {256, 16, 2, 3}, 1));
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {128, 16, 2, 3}, 2));
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {64, 16, 2, 3}, 3));
+    // fork (modelai): rows of a longer than a threadgroup (at most 1024 threads on Metal)
+    test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {1024, 17, 2, 3}, {1024, 16, 2, 3}, -1));
+    test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {1025, 17, 2, 3}, {1025, 16, 2, 3}, -1));
+    test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {1025, 1, 1, 1}, {16, 1, 1, 1}, -1));
+    test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {2049, 17, 2, 3}, {128, 16, 2, 3}, 2));
+    test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {65537, 2, 1, 1}, {65537, 1, 1, 1}, -1));
 
     test_cases.emplace_back(new test_pad());
     test_cases.emplace_back(new test_pad(GGML_TYPE_F32, {33, 17, 2, 1}, 4, 3, true)); // circular
