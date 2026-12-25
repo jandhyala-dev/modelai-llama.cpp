@@ -844,6 +844,7 @@ Each hazard class below has caused a real bug in this fork (details in `docs/BUG
 | An empty range that a backend takes for everything | `llama_memory_seq_cp()` with `p0 == p1` replaced a whole stream and a whole recurrent state, and a part of a sequence without recurrent state took the state of its destination | For every range argument: the empty range, the range that ends before it starts and the range without tokens, on every memory (KV, iSWA, recurrent, hybrid), with one stream and with one stream per sequence. Check the positions of the destination, not only its next logits: all contexts of a comparison can be wrong in the same way |
 | A step that only the complete message gets | The coercion of stringified tool arguments ran on the complete message only, so the last partial parse was not the start of the final one and a streamed tool call ended with `Invalid diff` | 3g: for every change to a parsed message, what a longer input gives must start with what a shorter one gave. Test a cut after every token, and keep the check of incremental diffs on for every case in `test-chat` |
 | An operation that borrows a kernel without its dispatch | `ggml_set` and `ggml_acc` on Metal ran the copy kernel with one threadgroup per row, where the kernel needs one per 1024 values: longer rows were copied in part | For a backend operation that reuses a kernel: compare its dispatch and arguments with the operation that owns the kernel, and test sizes above each limit of the device (threads per threadgroup), exactly |
+| A test that passes because it did not run | `test-backend-sampler` exits 0 in a tenth of a second when `LLAMACPP_TEST_MODELFILE` is not set. The model gate counted it as passed for months, and with a model it fails on upstream's own assertion | 7: in every gate, read the output of tests that finish at once for a skip message, and count skipped tests apart from passed ones. Run the gate again with what the skipped tests need (B7) |
 
 ### Repository contracts (section 12)
 
@@ -914,6 +915,7 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
 - `ctest --test-dir build -L 'main|behavior' -LE 'model|python' --output-on-failure`: all pass (upstream moved many former `main` tests to `behavior`)
 - the `python` tests (`test-jinja-py`, `test-conversion-fp8`, `test-kv-cache-scales`) with torch, transformers and jinja2 available: all pass
 - `ctest --test-dir build -L model -E 'perf|longctx|workload' --output-on-failure`: the failing set equals the known-failure table below, signatures included
+- The tests that take their model from the environment (`common_get_model_or_exit()`: `test-backend-sampler`, `test-autorelease`, `test-model-load-cancel`) exit 0 without it. Run them with `LLAMACPP_TEST_MODELFILE=<stories15M-q4_0.gguf>` too, and compare with the known-failure table
 - Flash-attention compacted path: `USE_FLASH=1 ./build/bin/test-kv-compact-quality -m <model> -c 2048`. The non-flash tests do not cover it.
 - Vocab files are real files, not git-LFS pointers: `grep -rl '^version https://git-lfs' models/ggml-vocabs/` prints nothing. Fetch each hit from `https://huggingface.co/ggml-org/vocabs/resolve/main/<path>`.
 
@@ -935,18 +937,23 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
   3. every fork-owned file whose build or tests changed: TRACED
   4. all other upstream-only code: BUILD/TEST ONLY
 
-### Known test failures (as of `a74ef05a5`, 2026-12-02)
+### Known test failures (as of the 2026-12-25 sync)
 
 Update this table in the same commit that changes it, with proof of origin (for example, a worktree build of pure upstream or of the pre-merge fork).
 
-None. The four compaction failures listed after the 2026-12 sync were fixed in `a74ef05a5` (docs/BUGS-AND-FIXES.md): two tests asserted outdated behavior (`test-kv-compacted-prefix-pack`, `test-kv-compact-quality-gate`), and two exposed fork bugs (`test-kv-compact-quality-multi`: the next decode refused after compacting a whole prompt; `test-kv-compact-parallel-slots`: reclaim refused on a shared cache).
+| Test | Signature | Origin |
+|------|-----------|--------|
+| `test-backend-sampler`, only with `LLAMACPP_TEST_MODELFILE` set to stories15M-q4_0 | `sampled token = 4755, expected = 2787`, `tests/test-backend-sampler.cpp:905: GGML_ASSERT(backend_token == bias_token) failed` | Upstream's test expects a token with a bias of +10 to be sampled with seed 88; its probability is 0.32. The same on the published `660f7c105` (`build/` of 2026-12-24) and on the candidate, found by the reviewer. docs/UPSTREAM-SYNC.md, Open Upstream Bugs |
+
+No other. The four compaction failures listed after the 2026-12 sync were fixed in `a74ef05a5` (docs/BUGS-AND-FIXES.md): two tests asserted outdated behavior (`test-kv-compacted-prefix-pack`, `test-kv-compact-quality-gate`), and two exposed fork bugs (`test-kv-compact-quality-multi`: the next decode refused after compacting a whole prompt; `test-kv-compact-parallel-slots`: reclaim refused on a shared cache).
 
 ---
 
 ## CHANGE LOG
 
 **2026-12-25**, after the independent review of `660f7c105` and the fixes that followed:
-- Appendix A: hazard rows for one range that operations cut up, a trial run that does not undo all it did, a number named for one thing and computed as another, an update in place that can stop half-way, data saved while work on it waits, a reference whose cells are in another place, an empty range that a backend takes for everything, a step that only the complete message gets, and an operation that borrows a kernel without its dispatch.
+- Appendix A: hazard rows for one range that operations cut up, a trial run that does not undo all it did, a number named for one thing and computed as another, an update in place that can stop half-way, data saved while work on it waits, a reference whose cells are in another place, an empty range that a backend takes for everything, a step that only the complete message gets, an operation that borrows a kernel without its dispatch, and a test that passes because it did not run.
+- B7: the tests that take their model from the environment are run with it. Known test failures: the sampler test of upstream.
 
 **2026-12-24**, after the 2026-12-24 upstream sync:
 - Appendix A: hazard rows for fork code on a path that upstream moves to another thread, reused graphs that keep old settings, fork fixes that nothing calls any more, cached properties that a copy does not refresh, work that waits for the next decode, and tests that compare two runs with the same error.
