@@ -388,18 +388,24 @@ struct common_chat_input {
 
 common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const std::string & text);
 
+// fork (modelai, #21384): the parameter schemas of the tools, by tool name, for the coercion of
+// stringified tool-call arguments. They are parsed once, a streamed message is parsed with every token.
+using common_chat_tool_schemas = std::shared_ptr<const std::map<std::string, common_json>>;
+
+common_chat_tool_schemas common_chat_tool_schemas_parse(const std::vector<common_chat_tool> & tools);
+
 // per-message parsing syntax
 // should be derived from common_chat_params
 struct common_chat_parser_params {
     common_chat_format format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
-    std::vector<common_chat_tool> tools; // fork (modelai): schema coercion of tool-call arguments
+    common_chat_tool_schemas tool_schemas; // fork (modelai): schema coercion of tool-call arguments
     common_chat_input  generation_prompt;
     bool               debug  = false; // Enable debug output for PEG parser
     common_peg_arena   parser = {};
     common_chat_parser_params() = default;
     common_chat_parser_params(const common_chat_params & chat_params) {
         format  = chat_params.format;
-        tools = chat_params.tools;
+        tool_schemas = common_chat_tool_schemas_parse(chat_params.tools);
         generation_prompt = common_chat_input(chat_params.generation_prompt);
     }
 };

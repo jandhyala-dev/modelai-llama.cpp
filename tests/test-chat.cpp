@@ -8,6 +8,7 @@
 #include "../src/llama-grammar.h"
 #include "../src/unicode.h"
 #include "../tools/server/server-chat.h"
+#include "../tools/server/server-task.h"
 #include "chat-auto-parser.h"
 #include "chat.h"
 #include "json-schema-to-grammar.h"
@@ -700,6 +701,21 @@ static common_chat_tool union_payload_tool{
         "required": ["payload"]
     })",
 };
+
+// fork (modelai, #21384): the "edit" tool of the stringified argument tests, with "edits" typed by the caller
+static const std::string edits_item_schema =
+    R"({"type": "object", "properties": {"newText": {"type": "string"}, "oldText": {"type": "string"}}, "required": ["newText", "oldText"]})";
+static const std::string edits_array_schema  = R"({"type": "array", "items": )" + edits_item_schema + "}";
+static const std::string edits_string_schema = R"({"type": "string"})";
+static const std::string edits_union_schema  = R"({"type": ["array", "string"], "items": )" + edits_item_schema + "}";
+
+static common_chat_tool edits_tool(const std::string & edits_schema) {
+    return {
+        /* .name = */ "edit",
+        /* .description = */ "edit",
+        /* .parameters = */ R"({"type": "object", "properties": {"edits": )" + edits_schema + R"(}, "required": ["edits"]})",
+    };
+}
 
 static common_chat_tool manage_todo_list_tool{
     /* .name = */ "manage_todo_list",
@@ -3735,8 +3751,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 "<|tool_call>call:edit{edits:<|\"|>[{\"newText\":\"const x = { \\\"color\\\": 0xff0000 };\",\"oldText\":\"const x = { \\\"color\\\": 0x3366ff };\"}]<|\"|>,path:<|\"|>/tmp/foo.js<|\"|>}<tool_call|>")
             .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
             .tools({ edit_batch_tool })
-            .expect_incremental_diffs(false)
-            .expect_grammar_match(false)
             .expect_tool_calls({
                 { "edit", R"({"edits":[{"newText":"const x = { \"color\": 0xff0000 };","oldText":"const x = { \"color\": 0x3366ff };"}],"path":"/tmp/foo.js"})", {} },
             })
@@ -3749,6 +3763,79 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_tool_calls({
                 { "set_payload", R"({"payload":"[1,2,3]"})", {} },
             })
+            .run();
+
+        // The same stringified array under the three schemas a client may send: an array when the
+        // schema asks for an array only, the string it is when the schema allows a string.
+        // See test_stringified_tool_arguments() for what is streamed on the way there.
+        {
+            const std::string call =
+                "<|tool_call>call:edit{edits:<|\"|>[{\"newText\":\"βeta\",\"oldText\":\"alpha\"}]<|\"|>}<tool_call|>";
+
+            tst.test(call)
+                .tools({ edits_tool(edits_array_schema) })
+                .expect_tool_calls({ { "edit", R"({"edits":[{"newText":"βeta","oldText":"alpha"}]})", {} } })
+                .run();
+
+            tst.test(call)
+                .tools({ edits_tool(edits_string_schema) })
+                .expect_tool_calls({ { "edit", R"({"edits":"[{\"newText\":\"βeta\",\"oldText\":\"alpha\"}]"})", {} } })
+                .run();
+
+            tst.test(call)
+                .tools({ edits_tool(edits_union_schema) })
+                .expect_tool_calls({ { "edit", R"({"edits":"[{\"newText\":\"βeta\",\"oldText\":\"alpha\"}]"})", {} } })
+                .run();
+        }
+
+        // Two calls in one message, each with a stringified array
+        tst.test(
+                "<|tool_call>call:edit{edits:<|\"|>[{\"newText\":\"b\",\"oldText\":\"a\"}]<|\"|>}<tool_call|>"
+                "<|tool_call>call:edit{edits:<|\"|>[{\"newText\":\"d\",\"oldText\":\"c\"}]<|\"|>}<tool_call|>")
+            .tools({ edits_tool(edits_array_schema) })
+            .parallel_tool_calls(true)
+            .expect_tool_calls({
+                { "edit", R"({"edits":[{"newText":"b","oldText":"a"}]})", {} },
+                { "edit", R"({"edits":[{"newText":"d","oldText":"c"}]})", {} },
+            })
+            .run();
+
+        // Brackets, quotes and escapes, in the stringified array and in the plain string next to it
+        tst.test(
+                "<|tool_call>call:edit{edits:<|\"|>[{\"newText\":\"a]\\\"b[ {x} \\\\ \\u00e9\\n\",\"oldText\":\"]},{\"}]<|\"|>,"
+                "path:<|\"|>/tmp/[a] \"b\" {c}\\d.js<|\"|>}<tool_call|>")
+            .tools({ edit_batch_tool })
+            .expect_tool_calls({
+                { "edit", R"({"edits":[{"newText":"a]\"b[ {x} \\ é\n","oldText":"]},{"}],"path":"/tmp/[a] \"b\" {c}\\d.js"})", {} },
+            })
+            .run();
+
+        // An empty stringified array
+        tst.test(
+                "<|tool_call>call:edit{edits:<|\"|>[]<|\"|>}<tool_call|>")
+            .tools({ edits_tool(edits_array_schema) })
+            .expect_tool_calls({ { "edit", R"({"edits":[]})", {} } })
+            .run();
+
+        // A string that does not hold a JSON array stays the string the model wrote, although the
+        // schema asks for an array: the parser does not make up a value, the client rejects the call.
+        // The same goes for JSON of another type, and for an array without its closing bracket.
+        tst.test(
+                "<|tool_call>call:edit{edits:<|\"|>replace alpha [by] \"beta\"<|\"|>}<tool_call|>")
+            .tools({ edits_tool(edits_array_schema) })
+            .expect_tool_calls({ { "edit", R"({"edits":"replace alpha [by] \"beta\""})", {} } })
+            .run();
+
+        tst.test(
+                "<|tool_call>call:edit{edits:<|\"|>{\"newText\":\"b\",\"oldText\":\"a\"}<|\"|>}<tool_call|>")
+            .tools({ edits_tool(edits_array_schema) })
+            .expect_tool_calls({ { "edit", R"({"edits":"{\"newText\":\"b\",\"oldText\":\"a\"}"})", {} } })
+            .run();
+
+        tst.test(
+                "<|tool_call>call:edit{edits:<|\"|>[{\"newText\":\"b\",\"oldText\":\"a\"}<|\"|>}<tool_call|>")
+            .tools({ edits_tool(edits_array_schema) })
+            .expect_tool_calls({ { "edit", R"({"edits":"[{\"newText\":\"b\",\"oldText\":\"a\"}"})", {} } })
             .run();
 
         // Tool call with empty dict
@@ -10484,6 +10571,467 @@ static void test_msg_diffs_compute() {
     }
 }
 
+//
+// fork (modelai, #21384): stringified tool arguments, parsed in one piece and streamed
+//
+
+static const std::vector<std::string> gemma4_specials = {
+    "<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>",
+    "<|tool_response>", "<tool_response|>", "<|tool>", "<tool|>", "<|\"|>", "<|think|>",
+};
+
+// Makes the pieces special tokens of the templates, like peg_tester::specials()
+static common_peg_tokens fake_specials(common_chat_templates * tmpls, const std::vector<std::string> & pieces) {
+    common_peg_tokens specials;
+    llama_token       id = FAKE_TEXT_TOKEN + 1;
+    for (const auto & piece : pieces) {
+        specials.ids.emplace(piece, id);
+        specials.tokens.emplace(id, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
+        id++;
+    }
+    if (!pieces.empty()) {
+        common_chat_templates_set_specials(tmpls, specials);
+    }
+    return specials;
+}
+
+// What a client holds after appending the deltas of a streamed message
+struct streamed_tool_calls {
+    common_chat_msg                    last;  // the last parse
+    std::vector<common_chat_tool_call> calls; // the deltas, appended
+
+    streamed_tool_calls() { last.role = "assistant"; }
+
+    // Throws when msg does not extend the last parse, or when the deltas do not add up to it
+    void add(const common_chat_msg & msg) {
+        for (const auto & diff : common_chat_msg_diff::compute_diffs(last, msg)) {
+            if (diff.tool_call_index == std::string::npos) {
+                continue;
+            }
+            if (calls.size() <= diff.tool_call_index) {
+                calls.resize(diff.tool_call_index + 1);
+            }
+            calls[diff.tool_call_index].name      += diff.tool_call_delta.name;
+            calls[diff.tool_call_index].arguments += diff.tool_call_delta.arguments;
+        }
+        assert_equals(msg.tool_calls.size(), calls.size());
+        for (size_t i = 0; i < calls.size(); i++) {
+            assert_equals(msg.tool_calls[i].name, calls[i].name);
+            assert_equals(msg.tool_calls[i].arguments, calls[i].arguments);
+        }
+        last = msg;
+    }
+};
+
+// Arguments are compared as JSON when the expected ones are JSON, and byte by byte when they are cut
+static void assert_arguments_equal(const std::string & expected, const std::string & actual) {
+    const json expected_json = json::parse_no_throw(expected);
+    if (expected_json.is_discarded()) {
+        assert_equals(expected, actual);
+    } else {
+        assert_equals(expected_json.dump(), json::parse(actual).dump());
+    }
+}
+
+// Parses the output of a model in one piece, and streamed chunk by chunk with the stream cut after
+// every chunk, and checks that a client that appends the deltas always ends with the same calls.
+// Returns the arguments of the last call that the client holds after each chunk.
+static std::vector<std::string> check_streamed_tool_calls(const common_chat_templates *        tmpls,
+                                                          const common_peg_tokens &            specials,
+                                                          const common_chat_templates_inputs & inputs,
+                                                          const std::string &                  output,
+                                                          const std::vector<std::string> &     expected_arguments,
+                                                          bool                                 by_byte = false) {
+    const bool tokenized = !specials.ids.empty();
+
+    common_chat_session_params params;
+    if (tokenized) {
+        params.tokenize = [&](const std::string & text) { return fake_input(fake_tokenize(specials, text)); };
+    }
+    const common_chat_session fresh(tmpls, nullptr, inputs, params);
+
+    // in one piece
+    const common_chat_msg whole =
+        common_chat_session(fresh).finish(tokenized ? fake_input(fake_tokenize(specials, output)) : common_chat_input(output));
+    assert_equals(expected_arguments.size(), whole.tool_calls.size());
+    for (size_t i = 0; i < expected_arguments.size(); i++) {
+        assert_equals(std::string("edit"), whole.tool_calls[i].name);
+        assert_arguments_equal(expected_arguments[i], whole.tool_calls[i].arguments);
+    }
+
+    // a token arrives whole, text arrives one character or one byte at a time
+    std::vector<common_chat_input> chunks;
+    for (const auto & token : fake_tokenize(specials, output)) {
+        if (tokenized) {
+            chunks.push_back(fake_input({ token }));
+        } else if (by_byte) {
+            for (const char c : token.piece) {
+                chunks.emplace_back(std::string(1, c));
+            }
+        } else {
+            chunks.emplace_back(token.piece);
+        }
+    }
+
+    std::vector<std::string> sent;
+    common_chat_session      session = fresh;
+    streamed_tool_calls      stream;
+
+    for (size_t n = 0; n <= chunks.size(); n++) {
+        // the stream ends here, with all the chunks or cut: what its end adds completes what was sent
+        streamed_tool_calls cut = stream;
+        cut.add(common_chat_session(session).finish());
+
+        if (n == chunks.size()) {
+            // the same calls as in one piece, to the byte
+            assert_equals(whole.tool_calls.size(), cut.calls.size());
+            for (size_t i = 0; i < cut.calls.size(); i++) {
+                assert_equals(whole.tool_calls[i].arguments, cut.calls[i].arguments);
+            }
+            break;
+        }
+
+        // arguments that are cut do not parse, so that no client takes them for a complete call
+        for (size_t i = 0; i < cut.calls.size(); i++) {
+            const json arguments = json::parse_no_throw(cut.calls[i].arguments);
+            const json complete  = json::parse_no_throw(whole.tool_calls.at(i).arguments);
+            if (!arguments.is_discarded() && (complete.is_discarded() || arguments.dump() != complete.dump())) {
+                throw std::runtime_error("cut after " + std::to_string(n) + " chunks, the arguments look complete: " + cut.calls[i].arguments);
+            }
+        }
+
+        stream.add(session.feed(chunks[n]));
+
+        // nothing that was sent has to change: it is the start of the complete arguments
+        for (size_t i = 0; i < stream.calls.size(); i++) {
+            if (!string_starts_with(whole.tool_calls.at(i).arguments, stream.calls[i].arguments)) {
+                throw std::runtime_error("chunk " + std::to_string(n) + " sent arguments that the complete ones do not start with: " +
+                                         stream.calls[i].arguments);
+            }
+        }
+
+        // parsing the same input once more changes nothing
+        if (session.feed(common_chat_input()) != stream.last) {
+            throw std::runtime_error("chunk " + std::to_string(n) + ": the same input gives another message");
+        }
+
+        sent.push_back(stream.calls.empty() ? "" : stream.calls.back().arguments);
+    }
+
+    return sent;
+}
+
+// The first arguments that differ from the given ones, among those sent after them
+static std::string sent_after(const std::vector<std::string> & sent, const std::string & arguments) {
+    auto it = std::find(sent.begin(), sent.end(), arguments);
+    it      = std::find_if(it, sent.end(), [&](const std::string & s) { return s != arguments; });
+    return it == sent.end() ? "(nothing)" : *it;
+}
+
+static void test_stringified_tool_arguments() {
+    LOG_DBG("%s\n", __func__);
+
+    // how a format writes a call of "edit" whose "edits" is a string
+    struct format {
+        std::string                                     name;
+        common_chat_templates_ptr                       tmpls;
+        common_peg_tokens                               specials;
+        std::function<std::string(const std::string &)> call;
+    };
+    auto load = [](const std::string & path, const std::vector<std::string> & pieces,
+                   std::function<std::string(const std::string &)> call) {
+        format fmt{ path, read_templates(path), {}, std::move(call) };
+        fmt.specials = fake_specials(fmt.tmpls.get(), pieces);
+        return fmt;
+    };
+
+    // Gemma 4 has its own string delimiters, the other formats write the string as JSON: in a JSON
+    // object, in a tag, and in a Muse parameter, which upstream types by its schema (#35590)
+    const format gemma4 = load("models/templates/google-gemma-4-31B-it.jinja", gemma4_specials, [](const std::string & str) {
+        return "<|tool_call>call:edit{edits:<|\"|>" + str + "<|\"|>}<tool_call|>";
+    });
+    const format qwen25 = load("models/templates/Qwen-Qwen2.5-7B-Instruct.jinja", {}, [](const std::string & str) {
+        return "<tool_call>\n{\"name\": \"edit\", \"arguments\": {\"edits\": " + json(str).dump() + "}}\n</tool_call>";
+    });
+    const format qwen35 = load("models/templates/Qwen3.5-4B.jinja", {}, [](const std::string & str) {
+        return "</think>\n\n<tool_call>\n<function=edit>\n<parameter=edits>\n" + json(str).dump() + "\n</parameter>\n</function>\n</tool_call>";
+    });
+    const format muse = load("models/templates/muse-glimmer-1.5.jinja", { "<|start|>", "<|message|>", "<|eom|>" }, [](const std::string & str) {
+        return " to=edit<|message|><atem:function_calls>\n<atem:invoke name=\"edit\">\n<atem:parameter name=\"edits\">" + json(str).dump() +
+               "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    });
+
+    // what the string holds, and whether that is a JSON array
+    struct payload {
+        const char * name;
+        std::string  str;
+        bool         is_array;
+    };
+    const std::vector<payload> payloads = {
+        { "unicode",                      R"([{"newText":"βeta","oldText":"alpha"}])",                                   true  },
+        { "brackets, quotes and escapes", R"([{"newText":"a]\"b[ {x} \\ \u00e9\n \ud83d\ude00 😀","oldText":"]},{"}])", true  },
+        { "empty array",                  R"([])",                                                                       true  },
+        { "not JSON",                     R"(replace alpha [by] "beta")",                                                false },
+        { "array without its end",        R"([{"newText":"b","oldText":"a"})",                                           false },
+        { "JSON of another type",         R"({"newText":"b","oldText":"a"})",                                            false },
+    };
+    const std::string unicode = payloads[0].str;
+    const std::string escapes = payloads[1].str;
+
+    // the arguments with "edits" as an array, and as the string that the model wrote
+    auto as_array  = [](const std::string & str) { return R"({"edits":)" + str + "}"; };
+    auto as_string = [](const std::string & str) { return R"({"edits":)" + json(str).dump() + "}"; };
+
+    auto check = [](const format & fmt, const std::vector<common_chat_tool> & tools, const std::string & output,
+                    const std::vector<std::string> & expected_arguments, bool by_byte = false) {
+        common_chat_templates_inputs inputs;
+        inputs.messages            = { message_user };
+        inputs.tools               = tools;
+        inputs.parallel_tool_calls = true;
+        inputs.reasoning_format    = COMMON_REASONING_FORMAT_AUTO;
+
+        return check_streamed_tool_calls(fmt.tmpls.get(), fmt.specials, inputs, output, expected_arguments, by_byte);
+    };
+
+    // every test runs, so that a failure names all the cases it breaks
+    size_t n_run    = 0;
+    size_t n_failed = 0;
+
+    auto run = [&](const std::string & name, const std::function<void()> & test) {
+        n_run++;
+        try {
+            test();
+        } catch (const std::exception & e) {
+            n_failed++;
+            LOG_ERR("test_stringified_tool_arguments: FAILED %s: %s\n", name.c_str(), e.what());
+        }
+    };
+
+    // the schema asks for an array only: an array when the string holds one, in every format
+    for (const auto * fmt : { &gemma4, &qwen25, &qwen35, &muse }) {
+        for (const auto & p : payloads) {
+            run(fmt->name + ", array, " + p.name, [&] {
+                check(*fmt, { edits_tool(edits_array_schema) }, fmt->call(p.str), { p.is_array ? as_array(p.str) : as_string(p.str) });
+            });
+        }
+    }
+
+    // the schema allows a string: the string, as it is
+    for (const auto * fmt : { &gemma4, &qwen25 }) {
+        for (const auto & p : payloads) {
+            run(fmt->name + ", string, " + p.name, [&] {
+                check(*fmt, { edits_tool(edits_string_schema) }, fmt->call(p.str), { as_string(p.str) });
+            });
+            run(fmt->name + ", union, " + p.name, [&] {
+                check(*fmt, { edits_tool(edits_union_schema) }, fmt->call(p.str), { as_string(p.str) });
+            });
+        }
+    }
+
+    // text can be split anywhere, also inside an escape sequence or a character
+    run("split at every byte", [&] {
+        check(qwen25, { edits_tool(edits_array_schema) }, qwen25.call(escapes), { as_array(escapes) }, /* by_byte= */ true);
+        check(qwen35, { edits_tool(edits_array_schema) }, qwen35.call(escapes), { as_array(escapes) }, /* by_byte= */ true);
+        // the escape sequences of the string itself, and of its key
+        check(qwen25, { edits_tool(edits_array_schema) },
+              "<tool_call>\n{\"name\": \"edit\", \"arguments\": {\"\\u0065dits\": "
+              R"("[{\"newText\":\"\u03b2eta\\n\",\"oldText\":\"\ud83d\ude00\"}]")"
+              "}}\n</tool_call>",
+              { R"({"edits":[{"newText":"βeta\n","oldText":"😀"}]})" }, /* by_byte= */ true);
+    });
+
+    // the argument is held back while its string is open, and sent whole once it is known to be an
+    // array, the arguments around it are sent as they come
+    run("array, what is sent", [&] {
+        const auto sent = check(gemma4, { edit_batch_tool },
+                                "<|tool_call>call:edit{edits:<|\"|>" + unicode + "<|\"|>,path:<|\"|>a.js<|\"|>}<tool_call|>",
+                                { R"({"edits":)" + unicode + R"(,"path":"a.js"})" });
+        assert_equals(R"({"edits":)" + unicode, sent_after(sent, R"({"edits":)"));
+        assert_equals(R"({"edits":)" + unicode + ",", sent_after(sent, R"({"edits":)" + unicode));
+        assert_equals(R"({"edits":)" + unicode + R"(,"path":"a)", sent_after(sent, R"({"edits":)" + unicode + R"(,"path":")"));
+    });
+
+    // a string that turns out not to hold an array is held back as well: until it is closed, it could
+    run("array, a string that stays a string is sent whole", [&] {
+        const std::string str  = payloads[3].str;
+        const auto        sent = check(gemma4, { edits_tool(edits_array_schema) }, gemma4.call(str), { as_string(str) });
+        assert_equals(R"({"edits":)" + json(str).dump(), sent_after(sent, R"({"edits":)"));
+    });
+
+    // a string that the schema allows is sent as it comes
+    for (const auto & schema : { edits_string_schema, edits_union_schema }) {
+        run("string and union, what is sent", [&] {
+            const auto sent = check(gemma4, { edits_tool(schema) }, gemma4.call(unicode), { as_string(unicode) });
+            assert_equals(std::string(R"({"edits":")"), sent_after(sent, R"({"edits":)"));
+            assert_equals(std::string(R"({"edits":"[)"), sent_after(sent, R"({"edits":")"));
+        });
+    }
+
+    // a stream that is cut inside the string: nothing of the argument was sent, and the end of the
+    // stream adds the string as far as it got, which does not parse
+    run("cut inside the string", [&] {
+        const auto sent = check(gemma4, { edits_tool(edits_array_schema) },
+                                "<|tool_call>call:edit{edits:<|\"|>[{\"newText\":\"βe",
+                                { R"({"edits":"[{\"newText\":\"βe)" });
+        assert_equals(std::string(R"({"edits":)"), sent.back());
+    });
+
+    // cut after the string: the array was sent and stays an array, the arguments are not closed
+    run("cut after the string", [&] {
+        const auto sent = check(gemma4, { edits_tool(edits_array_schema) },
+                                "<|tool_call>call:edit{edits:<|\"|>" + unicode + "<|\"|>",
+                                { R"({"edits":)" + unicode });
+        assert_equals(R"({"edits":)" + unicode, sent.back());
+    });
+
+    // two calls in one message: the first one keeps its arguments while the second one is held back
+    run("two calls", [&] {
+        const std::string other = R"([{"newText":"d","oldText":"c"}])";
+        check(gemma4, { edits_tool(edits_array_schema) }, gemma4.call(unicode) + gemma4.call(other), { as_array(unicode), as_array(other) });
+        check(qwen25, { edits_tool(edits_array_schema) }, qwen25.call(unicode) + "\n" + qwen25.call(other), { as_array(unicode), as_array(other) });
+    });
+
+    // nested arrays: stringified as a whole, item by item, and both at once
+    run("nested arrays", [&] {
+        const common_chat_tool tool = edits_tool(R"({"type": "array", "items": {"type": "array", "items": {"type": "integer"}}})");
+        check(gemma4, { tool }, gemma4.call("[[1,2],[3]]"), { R"({"edits":[[1,2],[3]]})" });
+        check(gemma4, { tool }, gemma4.call(R"(["[1,2]","[3]"])"), { R"({"edits":[[1,2],[3]]})" });
+
+        const auto sent = check(gemma4, { tool }, "<|tool_call>call:edit{edits:[<|\"|>[1,2]<|\"|>,<|\"|>[3]<|\"|>]}<tool_call|>",
+                                { R"({"edits":[[1,2],[3]]})" });
+        assert_equals(std::string(R"({"edits":[[1,2])"), sent_after(sent, R"({"edits":[)"));
+        assert_equals(std::string(R"({"edits":[[1,2],[3])"), sent_after(sent, R"({"edits":[[1,2],)"));
+    });
+
+    // a stringified object in an array that is not stringified, next to a string that looks like one
+    run("objects", [&] {
+        const common_chat_tool tool = edits_tool(R"({"type": "array", "items": {"type": "object", "properties": {
+            "newText": {"type": "string"},
+            "range": {"type": "object", "properties": {"from": {"type": "integer"}, "to": {"type": "array"}}}
+        }}})");
+        check(gemma4, { tool },
+              "<|tool_call>call:edit{edits:[{newText:<|\"|>{}<|\"|>,range:<|\"|>{\"from\":1,\"to\":[2]}<|\"|>}]}<tool_call|>",
+              { R"({"edits":[{"newText":"{}","range":{"from":1,"to":[2]}}]})" });
+    });
+
+    if (n_failed > 0) {
+        throw std::runtime_error(std::to_string(n_failed) + " of " + std::to_string(n_run) + " stringified argument tests failed");
+    }
+}
+
+// The same through the server: the chunks of a chat completion, as they are written to the client
+static void test_stringified_tool_arguments_server() {
+    LOG_DBG("%s\n", __func__);
+
+    auto       tmpls    = read_templates("models/templates/google-gemma-4-31B-it.jinja");
+    const auto specials = fake_specials(tmpls.get(), gemma4_specials);
+
+    common_chat_session_params params;
+    params.tokenize = [&](const std::string & text) { return fake_input(fake_tokenize(specials, text)); };
+
+    // what a client of the chat completions API rebuilds from the chunks
+    struct client_view {
+        std::map<size_t, common_chat_tool_call> calls;
+        std::vector<std::string>                finish_reasons;
+
+        void read(const json & chunks) {
+            for (const auto & chunk : chunks) {
+                if (!finish_reasons.empty()) {
+                    throw std::runtime_error("a chunk follows the finish reason");
+                }
+                const auto & choice = chunk.at("choices").at(0);
+                if (!choice.at("finish_reason").is_null()) {
+                    finish_reasons.push_back(choice.at("finish_reason").get<std::string>());
+                }
+                if (!choice.at("delta").contains("tool_calls")) {
+                    continue;
+                }
+                for (const auto & part : choice.at("delta").at("tool_calls")) {
+                    auto & call = calls[part.at("index").get<size_t>()];
+                    call.id += part.value("id", "");
+                    if (part.contains("function")) {
+                        call.name      += part.at("function").value("name", "");
+                        call.arguments += part.at("function").value("arguments", "");
+                    }
+                }
+            }
+        }
+    };
+
+    // output: what the model generates before it stops, or before it hits the token limit when cut
+    auto check = [&](const std::string & schema, const std::string & output, bool cut, const std::string & expected_arguments) {
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user };
+        inputs.tools    = { edits_tool(schema) };
+
+        const common_chat_session session(tmpls.get(), nullptr, inputs, params);
+        const auto                tokens        = fake_tokenize(specials, output);
+        const stop_type           stop          = cut ? STOP_TYPE_LIMIT_TOKEN : STOP_TYPE_EOS;
+        const std::string         finish_reason = cut ? "length" : "tool_calls";
+
+        // not streamed
+        json call;
+        {
+            task_result_state             state(session);
+            server_task_result_cmpl_final res{};
+            res.content  = fake_input(tokens);
+            res.stream   = false;
+            res.stop     = stop;
+            res.res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+            res.update(state);
+
+            const json choice = res.to_json().at("choices").at(0);
+            assert_equals(finish_reason, choice.at("finish_reason").get<std::string>());
+            assert_equals(size_t(1), choice.at("message").at("tool_calls").size());
+            call = choice.at("message").at("tool_calls").at(0);
+        }
+        const std::string arguments = call.at("function").at("arguments").get<std::string>();
+        assert_equals(std::string("edit"), call.at("function").at("name").get<std::string>());
+        assert_equals(false, call.at("id").get<std::string>().empty());
+        assert_arguments_equal(expected_arguments, arguments);
+
+        // streamed, one token per chunk
+        client_view client;
+        {
+            task_result_state state(session);
+            for (size_t i = 0; i < tokens.size(); i++) {
+                server_task_result_cmpl_partial res{};
+                res.content   = fake_input({ tokens[i] });
+                res.n_decoded = (int32_t) i + 1;
+                res.res_type  = TASK_RESPONSE_TYPE_OAI_CHAT;
+                res.update(state);
+                client.read(res.to_json());
+            }
+            server_task_result_cmpl_final res{};
+            res.stream   = true;
+            res.stop     = stop;
+            res.res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+            res.update(state);
+            client.read(res.to_json());
+        }
+        // one call at index 0, one finish reason, and the arguments of the response that is not streamed
+        assert_equals(size_t(1), client.finish_reasons.size());
+        assert_equals(finish_reason, client.finish_reasons[0]);
+        assert_equals(size_t(1), client.calls.size());
+        assert_equals(size_t(1), client.calls.count(0));
+        assert_equals(std::string("edit"), client.calls[0].name);
+        assert_equals(false, client.calls[0].id.empty());
+        assert_equals(arguments, client.calls[0].arguments);
+    };
+
+    const std::string edits  = R"([{"newText":"βeta","oldText":"alpha"}])";
+    const std::string start  = "<|tool_call>call:edit{edits:<|\"|>";
+    const std::string output = start + edits + "<|\"|>}<tool_call|>";
+
+    check(edits_array_schema, output, /* cut= */ false, R"({"edits":)" + edits + "}");
+    check(edits_string_schema, output, /* cut= */ false, R"({"edits":)" + json(edits).dump() + "}");
+    check(edits_union_schema, output, /* cut= */ false, R"({"edits":)" + json(edits).dump() + "}");
+
+    // the token limit is hit inside the string, and right after it: the arguments stay cut
+    check(edits_array_schema, start + "[{\"newText\":\"βe", /* cut= */ true, R"({"edits":"[{\"newText\":\"βe)");
+    check(edits_array_schema, start + edits + "<|\"|>", /* cut= */ true, R"({"edits":)" + edits);
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -10576,6 +11124,8 @@ int main(int argc, char ** argv) {
         test_tool_choice_prompt_hints();
         test_chat_session();
         test_qwen4_chat_session();
+        test_stringified_tool_arguments();
+        test_stringified_tool_arguments_server();
         test_chat_json_depth();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();

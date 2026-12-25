@@ -1541,13 +1541,19 @@ static bool schema_includes_type(const json & schema, const char * type_name) {
     return false;
 }
 
+// A string where the schema asks for an object or an array, and not for a string, may be a
+// stringified value.
+static bool schema_coerces_string(const json & schema) {
+    return !schema_includes_type(schema, "string") &&
+           (schema_includes_type(schema, "object") || schema_includes_type(schema, "array"));
+}
+
 static bool coerce_stringified_tool_argument(const json & schema, json & value) {
     bool changed = false;
     const bool wants_object = schema_includes_type(schema, "object");
     const bool wants_array  = schema_includes_type(schema, "array");
-    const bool wants_string = schema_includes_type(schema, "string");
 
-    if (value.is_string() && !wants_string && (wants_object || wants_array)) {
+    if (value.is_string() && schema_coerces_string(schema)) {
         try {
             json parsed = json::parse(value.get<std::string>());
             if ((wants_object && parsed.is_object()) || (wants_array && parsed.is_array())) {
@@ -1578,33 +1584,167 @@ static bool coerce_stringified_tool_argument(const json & schema, json & value) 
     return changed;
 }
 
-static void normalize_tool_call_arguments_with_schema(const std::vector<common_chat_tool> & tools, common_chat_msg & msg) {
-    if (tools.empty() || msg.tool_calls.empty()) {
+// The schemas of what a container holds: its properties when it is an object, the schema of its
+// items when it is an array. Null when the schema does not describe such a container.
+static const json * schema_children(const json * schema, bool is_object) {
+    const char * key = is_object ? "properties" : "items";
+    if (!schema || !schema_includes_type(*schema, is_object ? "object" : "array") || !schema->contains(key) ||
+        !schema->at(key).is_object()) {
+        return nullptr;
+    }
+    return &schema->at(key);
+}
+
+// Position after the closing quote of the JSON string that starts at pos, npos when it is not closed.
+static size_t json_string_end(const std::string & text, size_t pos) {
+    for (size_t i = pos + 1; i < text.size(); i++) {
+        if (text[i] == '\\') {
+            i++;
+        } else if (text[i] == '"') {
+            return i + 1;
+        }
+    }
+    return std::string::npos;
+}
+
+// Coerces the stringified values in the arguments of one tool call. The arguments may end anywhere,
+// as they do while the call is streamed, and are not parsed and dumped as a whole: a stringified
+// value is replaced by its JSON text and everything else is kept as written. The result for a
+// longer text therefore starts with the result for a shorter one, which is what lets a client
+// append the argument deltas.
+// can_grow: more text may follow. The arguments then stop before an unclosed string that may be a
+// stringified value, as it is only known to be one, or not, once it is closed.
+static std::string coerce_stringified_tool_arguments(const json & schema, const std::string & args, bool can_grow) {
+    struct container {
+        const json * children;  // see schema_children()
+        bool         is_object;
+        bool         is_key;    // in an object: the next string is a key
+    };
+
+    size_t pos = args.find_first_not_of(" \t\r\n");
+    if (pos == std::string::npos || args[pos] != '{') {
+        return args;
+    }
+
+    std::vector<container> open;
+    std::string            result;
+    size_t                 n_done = 0;        // args[0, n_done) is in the result, as written or coerced
+    const json *           next   = &schema;  // schema of the value that starts next, null when it has none
+
+    for (; pos < args.size(); pos++) {
+        const char c = args[pos];
+
+        if (c == '{' || c == '[') {
+            const bool is_object = c == '{';
+            open.push_back({ schema_children(next, is_object), is_object, is_object });
+            next = is_object ? nullptr : open.back().children;
+        } else if (c == '}' || c == ']') {
+            if (open.empty()) {
+                break;
+            }
+            open.pop_back();
+            next = nullptr;
+        } else if (c == ',') {
+            if (open.empty()) {
+                break;
+            }
+            open.back().is_key = open.back().is_object;
+            next               = open.back().is_object ? nullptr : open.back().children;
+        } else if (c == '"') {
+            const size_t end = json_string_end(args, pos);
+
+            if (!open.empty() && open.back().is_key) {
+                if (end == std::string::npos) {
+                    break;
+                }
+                open.back().is_key = false;
+                next               = nullptr;
+                if (const json * properties = open.back().children) {
+                    // most keys are written as they are, the others go through the JSON parser
+                    std::string key      = args.substr(pos + 1, end - pos - 2);
+                    bool        is_valid = true;
+                    if (std::any_of(key.begin(), key.end(), [](char k) { return k == '\\' || static_cast<unsigned char>(k) < 0x20; })) {
+                        const json parsed = json::parse_no_throw(args.substr(pos, end - pos));
+                        is_valid          = parsed.is_string();
+                        key               = is_valid ? parsed.get<std::string>() : "";
+                    }
+                    if (is_valid && properties->contains(key)) {
+                        next = &properties->at(key);
+                    }
+                }
+            } else {
+                if (next && schema_coerces_string(*next)) {
+                    if (end == std::string::npos && can_grow) {
+                        // held back until the string is closed
+                        result.append(args, n_done, pos - n_done);
+                        return result;
+                    }
+                    if (end != std::string::npos) {
+                        json value = json::parse_no_throw(args.substr(pos, end - pos));
+                        if (value.is_string() && coerce_stringified_tool_argument(*next, value)) {
+                            result.append(args, n_done, pos - n_done);
+                            result += value.dump();
+                            n_done = end;
+                        }
+                    }
+                }
+                next = nullptr;
+                if (end == std::string::npos) {
+                    break;
+                }
+            }
+
+            pos = end - 1;
+        }
+    }
+
+    result.append(args, n_done, std::string::npos);
+    return result;
+}
+
+common_chat_tool_schemas common_chat_tool_schemas_parse(const std::vector<common_chat_tool> & tools) {
+    if (tools.empty()) {
+        return nullptr;
+    }
+
+    auto schemas = std::make_shared<std::map<std::string, json>>();
+    for (const auto & tool : tools) {
+        // note: $ref subschemas are not followed (they never were: the former
+        // common_schema_info::resolve_refs only normalized the $ref strings)
+        json schema = json::parse_no_throw(tool.parameters);
+
+        // a stringified value is only looked for in an argument that is typed as an object or an array
+        bool has_container = false;
+        if (const json * properties = schema_children(&schema, /* is_object= */ true)) {
+            for (const auto & property : *properties) {
+                has_container = has_container || schema_includes_type(property, "object") || schema_includes_type(property, "array");
+            }
+        }
+
+        // the first tool of a name is the one that counts, also when it has nothing to coerce
+        schemas->emplace(tool.name, has_container ? std::move(schema) : json());
+    }
+    return schemas;
+}
+
+// Runs on every parse of a message, partial ones included: what a partial parse returns is sent to
+// the client, so it must be the start of what the complete parse returns.
+static void normalize_tool_call_arguments_with_schema(const common_chat_tool_schemas & schemas, common_chat_msg & msg, bool is_partial) {
+    if (!schemas) {
         return;
     }
 
     for (auto & tool_call : msg.tool_calls) {
-        auto tool_it = std::find_if(tools.begin(), tools.end(), [&](const common_chat_tool & tool) {
-            return tool.name == tool_call.name;
-        });
-
-        if (tool_it == tools.end() || tool_it->parameters.empty()) {
+        const auto it = schemas->find(tool_call.name);
+        if (it == schemas->end() || it->second.is_null()) {
             continue;
         }
 
+        // of a partial parse, only the last call can still grow
+        const bool can_grow = is_partial && &tool_call == &msg.tool_calls.back();
+
         try {
-            json args = json::parse(tool_call.arguments);
-            if (!args.is_object()) {
-                continue;
-            }
-
-            // note: $ref subschemas are not followed (they never were: the former
-            // common_schema_info::resolve_refs only normalized the $ref strings)
-            const json schema = json::parse(tool_it->parameters);
-
-            if (coerce_stringified_tool_argument(schema, args)) {
-                tool_call.arguments = args.dump();
-            }
+            tool_call.arguments = coerce_stringified_tool_arguments(it->second, tool_call.arguments, can_grow);
         } catch (const std::exception &) {
         }
     }
@@ -2150,9 +2290,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
                 fprintf(stderr, "\nAST for partial parse (fail):\n%s\n", ctx.ast.dump().c_str());
                 fflush(stderr);
             }
-            if (!is_partial) {
-                normalize_tool_call_arguments_with_schema(params.tools, msg);
-            }
+            normalize_tool_call_arguments_with_schema(params.tool_schemas, msg, is_partial);
             return msg;
         }
         LOG_WRN("%s: unparsed %s output: %s\n", __func__, common_chat_format_name(params.format), ctx.input.substr(result.end).c_str());
@@ -2172,9 +2310,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         mapper = std::make_unique<common_chat_peg_mapper>(msg);
     }
     mapper->from_ast(ctx.ast, result);
-    if (!is_partial) {
-        normalize_tool_call_arguments_with_schema(params.tools, msg);
-    }
+    normalize_tool_call_arguments_with_schema(params.tool_schemas, msg, is_partial);
 
     if (ctx.is_debug()) {
         fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx.ast.dump().c_str());
@@ -2208,7 +2344,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     parser_params.format            = applied.format;
     parser_params.debug             = params.debug;
     parser_params.parser            = std::move(applied.parser);
-    parser_params.tools             = applied.tools; // fork (modelai): schema coercion of tool-call arguments
+    parser_params.tool_schemas      = common_chat_tool_schemas_parse(applied.tools); // fork (modelai): schema coercion of tool-call arguments
 
     if (vocab) {
         parser_params.generation_prompt = common_chat_input_tokenize(vocab, applied.generation_prompt);
