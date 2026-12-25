@@ -922,20 +922,53 @@ int main(int argc, char ** argv) {
                 check(ok && same(d_dft), "right after a shift, while a draft context computes: the draft (" + fmt(d_dft) + ")");
             }
             {
-                // the abort callback stops the K-shift, as if it ran out of memory. Only the CPU backend looks at it
-                bool abort = false;
-                ctx_ptr c; c.ctx = make_ctx(1, true, [](llama_context_params & cparams) { cparams.offload_kqv = false; });
-                bool ok = c.ctx != nullptr && shift(c.ctx);
-                if (ok) {
-                    llama_set_abort_callback(c.ctx, [](void * data) { return *static_cast<bool *>(data); }, &abort);
-                    abort = true;
-                    const bool compacted = compact_api(c.ctx, 0);
-                    abort = false;
-                    check(!compacted && is_range(live_positions(kv_of(c.ctx), 0), 0, n_prompt - 32),
-                          "a compaction gives an error if the shift fails, and changes nothing");
-                    ok = compact_api(c.ctx, 0);
+                // The abort callback cannot stop a K-shift between two layers: the shift rotates the K of the cells in place, and
+                // the next try would rotate the layers that were done once more. The callback is asked after every node of a
+                // graph, so it stops after its n-th call, for several n. Only the CPU backend looks at it
+                struct abort_state {
+                    bool armed = false;
+                    int  calls = 0;
+                    int  after = 0;
+                };
+                auto run = [&](int after, bool compaction, std::vector<float> & out) {
+                    abort_state abort;
+                    ctx_ptr c; c.ctx = make_ctx(1, true, [](llama_context_params & cparams) { cparams.offload_kqv = false; });
+                    if (c.ctx == nullptr || !shift(c.ctx)) {
+                        return false;
+                    }
+                    llama_set_abort_callback(c.ctx, [](void * data) {
+                        auto * state = static_cast<abort_state *>(data);
+                        return state->armed && ++state->calls >= state->after;
+                    }, &abort);
+                    abort.after = after;
+                    abort.armed = after > 0;
+                    // the shift runs with the compaction, which goes on, or with a decode, which the callback then stops
+                    bool done = true;
+                    if (compaction) {
+                        done = compact_api(c.ctx, 0);
+                    } else if (abort.armed && decode_seq(c.ctx, { probe_token }, n_prompt - 32, 0, true)) {
+                        // the callback was not asked often enough, or by a backend that does not ask it: the token is decoded
+                        done = llama_memory_seq_rm(llama_get_memory(c.ctx), 0, n_prompt - 32, -1);
+                    }
+                    abort.armed = false;
+                    return done && probe(c.ctx, 0, n_prompt - 32, out);
+                };
+                for (const bool compaction : { false, true }) {
+                    std::vector<float> l_ref, l_abort;
+                    bool ok = run(0, compaction, l_ref);
+                    logit_diff d = { 1.0, 0.0 };
+                    for (const int after : { 1, 2, 3, 5, 8, 13 }) {
+                        ok = ok && run(after, compaction, l_abort);
+                        const auto di = compare(l_abort, l_ref);
+                        if (!ok || !same(di)) {
+                            d = di;
+                            break;
+                        }
+                        d = { std::min(d.cos, di.cos), std::max(d.max_abs, di.max_abs) };
+                    }
+                    check(ok && same(d), std::string("an abort during the shift does not rotate a layer twice, ") +
+                          (compaction ? "with a compaction" : "with a decode") + " (" + fmt(d) + ")");
                 }
-                check(ok, "it succeeds when the shift does");
             }
         }
     }

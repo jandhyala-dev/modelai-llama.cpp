@@ -807,7 +807,15 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
+    // fork (modelai): the other streams hold other sequences, which lose their compacted tokens and their cells
     compacted_prefix.seq_keep(seq_id);
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        if (s != seq_to_stream[seq_id]) {
+            v_cells[s].reset();
+            v_heads[s] = 0;
+        }
+    }
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
     auto & head  = v_heads[seq_to_stream[seq_id]];
@@ -3767,6 +3775,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;
+    }
+
+    // the context runs them before it saves a state, so one of them has failed
+    if (!io.layout_only() && has_pending_update()) {
+        throw std::runtime_error("a K-shift or a copy of the KV cache has not been done");
     }
 
     io.write(&n_stream, sizeof(n_stream));

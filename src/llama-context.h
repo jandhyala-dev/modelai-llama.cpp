@@ -376,6 +376,10 @@ private:
     size_t state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
     size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
 
+    // fork (modelai): what both have in common
+    void state_settle();
+    void state_read_memory(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
+
     //
     // members
     //

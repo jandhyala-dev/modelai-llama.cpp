@@ -6,9 +6,9 @@
 //   1. a loaded sequence is the one that was saved, whatever the destination held before, and decodes like it;
 //   2. the other sequences stay as they are, also one that shares its cells with the destination;
 //   3. the same holds for a whole context, which replaces all sequences;
-//   4. a load that fails in the KV cache with the compacted tokens leaves the sequence there as it was, or empty. An iSWA or a
-//      hybrid memory loads its parts one after the other, and after a failure its other parts can hold the new state or still
-//      the old one. That is the same without a compaction, so a caller has to clear the sequence after a failed load.
+//   4. a load that fails leaves the sequence as it was, or empty: in all parts of an iSWA or a hybrid memory, which load one
+//      after the other. The same holds for a file that is cut off;
+//   5. a K-shift or a copy to another stream that waits for the next decode runs before a state is saved or loaded.
 //
 // usage: test-kv-compact-state-load <model>...
 
@@ -17,7 +17,6 @@
 #include "llama-cpp.h"
 #include "llama.h"
 #include "src/llama-context.h"
-#include "src/llama-io.h"
 #include "src/llama-kv-cache.h"
 #include "src/llama-kv-compact-utils.h"
 
@@ -25,6 +24,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
+#include <functional>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -55,6 +57,8 @@ struct content {
     bool         copy;     // a copy of sequence 0
 };
 
+bool can_compact = false; // the models that cannot be compacted run the other cases
+
 const content contents[] = {
     { "nothing",                        0, -1, false, false },
     { "a text",                        56, -1, false, false },
@@ -65,6 +69,10 @@ const content contents[] = {
     { "a longer compacted text",      100,  0, true,  false },
     { "a copy of sequence 0",          40, -1, false, true  },
 };
+
+bool skip(const content & c) {
+    return c.n_live >= 0 && !can_compact;
+}
 
 llama_context_ptr make_ctx(llama_model * model, bool unified) {
     llama_context_params cparams = llama_context_default_params();
@@ -123,27 +131,6 @@ bytes save_all(llama_context * ctx) {
     return res;
 }
 
-// what the KV cache that holds the compacted tokens has of a sequence (-1: of all), without the other parts of the memory
-bytes save_kv(llama_context * ctx, llama_seq_id seq) {
-    struct writer : llama_io_write_i {
-        bytes buf;
-        void write(const void * src, size_t size) override {
-            buf.insert(buf.end(), (const uint8_t *) src, (const uint8_t *) src + size);
-        }
-        void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-            buf.resize(buf.size() + size);
-            ggml_backend_tensor_get(tensor, buf.data() + buf.size() - size, offset, size);
-        }
-        size_t n_bytes() override {
-            return buf.size();
-        }
-    };
-    writer io;
-    llama_synchronize(ctx);
-    llama_kv_compact_get_cache(ctx->get_memory())->state_write(io, seq, 0);
-    return io.buf;
-}
-
 bool load(llama_context * ctx, llama_seq_id seq, const bytes & state, llama_state_seq_flags flags = 0) {
     return llama_state_seq_set_data_ext(ctx, state.data(), state.size(), seq, flags) == state.size();
 }
@@ -186,7 +173,7 @@ void check_load(llama_model * model, bool unified) {
                 fill(ctx, 0, 0, src);
                 state = save(ctx, 0, flags);
             };
-            if (src.copy) {
+            if (src.copy || skip(src)) {
                 continue;
             }
 
@@ -204,8 +191,8 @@ void check_load(llama_model * model, bool unified) {
 
             llama_context_ptr ctx = make_ctx(model, unified);
             for (const content & dst : contents) {
-                if (dst.copy && !unified) {
-                    continue; // a copy to another stream waits for the next decode
+                if ((dst.copy && !unified) || skip(dst)) {
+                    continue; // check_pending() has the copies to another stream
                 }
                 const std::string what = std::string(src.name) + (flags != 0 ? " (on the device)" : "") + ", loaded over " + dst.name;
 
@@ -227,7 +214,7 @@ void check_load_all(llama_model * model, bool unified) {
     const content & text = contents[1];
 
     for (const content & src : contents) {
-        if (src.copy) {
+        if (src.copy || skip(src)) {
             continue;
         }
         auto load_all = [](llama_context * ctx, const bytes & state) {
@@ -252,7 +239,7 @@ void check_load_all(llama_model * model, bool unified) {
 
         llama_context_ptr ctx = make_ctx(model, unified);
         for (const content & dst : contents) {
-            if (dst.copy) {
+            if (dst.copy || skip(dst)) {
                 continue;
             }
             const std::string what = std::string("a whole context with ") + src.name + ", loaded over one with " + dst.name;
@@ -272,7 +259,12 @@ void check_load_all(llama_model * model, bool unified) {
 void check_failed_load(llama_model * model, bool unified) {
     const content & src_all = contents[1];
 
+    const std::string file = "test-kv-compact-state-load-" + std::to_string(std::random_device()()) + ".tmp";
+
     for (const content & src : { contents[1], contents[2], contents[3] }) {
+        if (skip(src)) {
+            continue;
+        }
         llama_context_ptr ctx_src       = make_ctx(model, unified);
         llama_context_ptr ctx_src_other = make_ctx(model, !unified);
         fill(ctx_src.get(),       0, 0, src);
@@ -284,76 +276,228 @@ void check_failed_load(llama_model * model, bool unified) {
         const bytes whole       = save_all(ctx_src.get());
         const bytes whole_other = save_all(ctx_src_other.get());
 
+        // a memory without streams (recurrent, DeepSeek V4) takes the state of both settings: nothing to refuse there
+        const bool other_kind     = !load(make_ctx(model, unified).get(), 1, state_other);
+        const bool other_kind_all = llama_state_set_data(make_ctx(model, unified).get(), whole_other.data(), whole_other.size()) == 0;
+
+        const llama_token token = 1;
+        const size_t      n_file = llama_state_seq_save_file(ctx_src.get(), file.c_str(), 0, &token, 1);
+        bytes file_data(n_file);
+        {
+            std::ifstream in(file, std::ios::binary);
+            in.read((char *) file_data.data(), n_file);
+            GGML_ASSERT(in && in.peek() == EOF);
+        }
+
         for (const content & dst : contents) {
-            if (dst.copy) {
+            if (dst.copy || skip(dst)) {
                 continue;
             }
             const std::string what = std::string(src.name) + ", loaded over " + dst.name;
 
             llama_context_ptr ctx = make_ctx(model, unified);
-            const bytes empty     = save_kv(ctx.get(), 1);
-            const bytes empty_all = save_kv(ctx.get(), -1);
+            const bytes empty     = save(ctx.get(), 1);
+            const bytes empty_all = save_all(ctx.get());
             fill(ctx.get(), 0, 2, src_all);
             fill(ctx.get(), 1, 1, dst);
 
             const bytes before_all = save_all(ctx.get());
             const bytes before     = save(ctx.get(), 1);
-
-            // the state of a cache with another number of streams
-            check(!load(ctx.get(), 1, state_other) && save_all(ctx.get()) == before_all, what + ": a state of another kind of cache changes nothing");
-            check(llama_state_set_data(ctx.get(), whole_other.data(), whole_other.size()) == 0 && save_all(ctx.get()) == before_all,
-                  what + ": a whole context of another kind changes nothing");
-
-            // A state that is cut off in the KV cache with the compacted tokens, which comes first. Only this cache is checked
-            const bytes  kv_before     = save_kv(ctx.get(), 1);
-            const bytes  kv_before_all = save_kv(ctx.get(), -1);
-            const size_t n_kv          = save_kv(ctx_src.get(), 0).size();
-            const size_t n_prefix      = src.n_live < 0 ? 8 : 0; // the size of a state without compacted tokens is known
-            const size_t n_head        = 2*sizeof(uint32_t);
-
-            std::set<size_t> cuts;
-            for (size_t i = 0; i < 48; ++i) {
-                cuts.insert(i);                                   // the header and the first cells
-                cuts.insert(n_head + n_kv - n_prefix - i);        // the end of the cells
-                cuts.insert(n_head + (n_kv - 1)*i/48);            // anywhere
-            }
-            size_t n_bad = 0, n_unchanged = 0;
-            for (const size_t cut : cuts) {
-                if (cut >= n_head + n_kv) {
-                    continue;
-                }
-                const bool  loaded = llama_state_seq_set_data(ctx.get(), state.data(), cut, 1) != 0;
-                const bytes now    = save_kv(ctx.get(), 1);
-                if (loaded || (now != kv_before && now != empty)) {
-                    if (n_bad++ == 0) {
-                        std::printf("  the first bad cut is at %zu of %zu bytes\n", cut, n_head + n_kv);
-                    }
-                }
-                n_unchanged += now == kv_before;
-                GGML_ASSERT(load(ctx.get(), 1, before));
-            }
-            check(n_bad == 0, what + ": cut off, it leaves the sequence in this cache as it was or empty (" + std::to_string(n_bad) + " of " + std::to_string(cuts.size()) + " do not)");
-            check(n_unchanged >= n_head, what + ": cut off in its header, it changes nothing");
-
-            // the same for a whole context, only if there is nothing but this KV cache
-            if (dynamic_cast<llama_kv_cache *>(ctx->get_memory()) == nullptr) {
-                continue;
-            }
-            n_bad = 0;
-            for (size_t i = 0; i < 160; ++i) {
-                const size_t cut    = i < 96 ? i : (whole.size() - 1)*(i - 96)/63;
-                const bool   loaded = llama_state_set_data(ctx.get(), whole.data(), cut) != 0;
-                const bytes  now    = save_kv(ctx.get(), -1);
-                if (loaded || (now != kv_before_all && now != empty_all)) {
-                    if (n_bad++ == 0) {
-                        std::printf("  the first bad cut is at %zu of %zu bytes\n", cut, whole.size());
-                    }
-                }
+            const bytes other      = save(ctx.get(), 0);
+            const auto  restore    = [&]() {
                 GGML_ASSERT(llama_state_set_data(ctx.get(), before_all.data(), before_all.size()) == before_all.size());
+            };
+            const logits ref_other = decode(ctx.get(), 0, 2, src_all.n_tokens, 1);
+            restore();
+
+            // whether a failed load of sequence 1 left it as it was (0), empty (1), or with something else (2)
+            const auto left = [&]() {
+                const bytes now = save(ctx.get(), 1);
+                // a load can take a cell of the other sequence that the sliding window of its next token does not reach
+                const bool other_ok = save(ctx.get(), 0) == other || same(decode(ctx.get(), 0, 2, src_all.n_tokens, 1), ref_other, to_source);
+                return !other_ok ? 2 : now == before ? 0 : now == empty ? 1 : 2;
+            };
+            const auto left_all = [&]() {
+                const bytes now = save_all(ctx.get());
+                return now == before_all ? 0 : now == empty_all ? 1 : 2;
+            };
+
+            // the state of a cache with another number of streams. A cache in one part checks that before it changes anything
+            const int limit = dynamic_cast<llama_kv_cache *>(ctx->get_memory()) != nullptr ? 0 : 1;
+            if (other_kind) {
+                check(!load(ctx.get(), 1, state_other) && left() <= limit, what + ": a state of another kind of cache does not leave a part of it");
+                restore();
             }
-            check(n_bad == 0, what + ": a whole context that is cut off leaves the cache as it was or empty (" + std::to_string(n_bad) + " of 160 do not)");
+            if (other_kind_all) {
+                check(llama_state_set_data(ctx.get(), whole_other.data(), whole_other.size()) == 0 && left_all() <= limit,
+                      what + ": a whole context of another kind does not leave a part of it");
+                restore();
+            }
+
+            // a state that is cut off
+            const auto cuts_of = [](size_t size, size_t n) {
+                std::set<size_t> cuts;
+                for (size_t i = 0; i < n; ++i) {
+                    cuts.insert(std::min(i, size - 1)); // the header and the first cells
+                    cuts.insert(size - 1 - i);          // the end: the compacted tokens, or the last part of the memory
+                    cuts.insert((size - 1)*i/n);        // anywhere
+                }
+                return cuts;
+            };
+            const auto check_cuts = [&](const char * kind, const std::set<size_t> & cuts, const std::function<bool(size_t)> & load_cut, const std::function<int()> & left) {
+                int n_bad = 0;
+                for (const size_t cut : cuts) {
+                    const bool loaded = load_cut(cut);
+                    if (loaded || left() == 2) {
+                        if (n_bad++ == 0) {
+                            std::printf("  the first bad cut is at %zu\n", cut);
+                        }
+                    }
+                    restore();
+                }
+                check(n_bad == 0, what + ": " + kind + " that is cut off leaves it as it was or empty (" + std::to_string(n_bad) + " of " + std::to_string(cuts.size()) + " do not)");
+            };
+            check_cuts("a state", cuts_of(state.size(), 48), [&](size_t cut) {
+                return llama_state_seq_set_data(ctx.get(), state.data(), cut, 1) != 0;
+            }, left);
+            check_cuts("a whole context", cuts_of(whole.size(), 32), [&](size_t cut) {
+                return llama_state_set_data(ctx.get(), whole.data(), cut) != 0;
+            }, left_all);
+            check_cuts("a file", cuts_of(n_file, 12), [&](size_t cut) {
+                {
+                    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+                    out.write((const char *) file_data.data(), cut);
+                    GGML_ASSERT(out);
+                }
+                llama_token out;
+                size_t n_out = 0;
+                return llama_state_seq_load_file(ctx.get(), file.c_str(), 1, &out, 1, &n_out) != 0;
+            }, left);
         }
     }
+    std::remove(file.c_str());
+}
+
+// llama_memory_seq_add() and a copy to another stream change K and V with the next decode. A state that is saved before it
+// has to have the new ones, and a load must not mix with a copy that comes after it
+void check_pending(llama_model * model, bool unified) {
+    const content & other = contents[1];
+
+    for (const content & src : { contents[1], contents[3], contents[4] }) {
+        if (skip(src)) {
+            continue;
+        }
+        const auto filled = [&]() {
+            llama_context_ptr ctx = make_ctx(model, unified);
+            fill(ctx.get(), 0, 0, src);
+            return ctx;
+        };
+        const int n = src.n_tokens;
+
+        bytes  state_other;
+        logits ref, ref_other;
+        {
+            llama_context_ptr ctx = filled();
+            fill(ctx.get(), 1, 1, other);
+            state_other = save(ctx.get(), 1);
+            ref         = decode(ctx.get(), 0, 0, n, 3);
+            ref_other   = decode(ctx.get(), 1, 1, other.n_tokens, 3);
+        }
+
+        if (llama_memory_can_shift(llama_get_memory(filled().get()))) {
+            llama_context_ptr ctx = filled();
+            llama_memory_seq_add(llama_get_memory(ctx.get()), 0, 0, -1, 5);
+            const bytes  state       = save(ctx.get(), 0);
+            const logits ref_shifted = decode(ctx.get(), 0, 0, n + 5, 3);
+
+            llama_context_ptr ctx_dst = make_ctx(model, unified);
+            check(load(ctx_dst.get(), 1, state) && same(decode(ctx_dst.get(), 1, 0, n + 5, 3), ref_shifted, to_source),
+                  std::string(src.name) + ", saved right after a shift");
+        }
+        if (unified) {
+            continue; // a copy only adds its cells to the other sequence
+        }
+        {
+            llama_context_ptr ctx = filled();
+            llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, 1, -1, -1);
+            const bytes state = save(ctx.get(), 1);
+
+            llama_context_ptr ctx_dst = make_ctx(model, unified);
+            check(load(ctx_dst.get(), 0, state) && same(decode(ctx_dst.get(), 0, 0, n, 3), ref, to_source),
+                  std::string(src.name) + ", saved right after it was copied to another stream");
+        }
+        {
+            llama_context_ptr ctx = filled();
+            llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, 1, -1, -1);
+            check(load(ctx.get(), 1, state_other) && same(decode(ctx.get(), 1, 1, other.n_tokens, 3), ref_other, to_source) &&
+                  same(decode(ctx.get(), 0, 0, n, 3), ref, to_source), std::string(src.name) + ", copied, then another state loaded over the copy");
+        }
+        {
+            llama_context_ptr ctx = filled();
+            llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, 1, -1, -1);
+            check(load(ctx.get(), 0, state_other) && same(decode(ctx.get(), 0, 1, other.n_tokens, 3), ref_other, to_source) &&
+                  same(decode(ctx.get(), 1, 0, n, 3), ref, to_source), std::string(src.name) + ", copied, then another state loaded over the source");
+        }
+    }
+}
+
+// a sampler for the backend whose graph needs more memory than there is: the context cannot reserve its graphs, and with
+// that it cannot run the updates that a state waits for
+llama_sampler_ptr make_huge_sampler() {
+    static llama_sampler_i iface = {
+        /* .name              = */ [](const llama_sampler *) { return "huge"; },
+        /* .accept            = */ nullptr,
+        /* .apply             = */ [](llama_sampler *, llama_token_data_array *) {},
+        /* .reset             = */ nullptr,
+        /* .clone             = */ nullptr,
+        /* .free              = */ nullptr,
+        /* .backend_init      = */ [](llama_sampler *, ggml_backend_buffer_type_t, uint32_t) { return true; },
+        /* .backend_accept    = */ nullptr,
+        /* .backend_apply     = */ [](llama_sampler *, ggml_context * ctx, ggml_cgraph * gf, llama_sampler_data * data) {
+            ggml_tensor * first = ggml_view_1d(ctx, data->logits, 1, 0);
+            ggml_build_forward_expand(gf, ggml_repeat_4d(ctx, first, 1 << 30, 1 << 18, 1, 1)); // 1 PiB
+        },
+        /* .backend_set_input = */ nullptr,
+        /* .backend_reset     = */ nullptr,
+        /* .copy_state        = */ nullptr,
+    };
+    llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init(&iface, nullptr));
+    return chain;
+}
+
+// a state that cannot be saved is an error, and the file that was there stays
+void check_failed_save(llama_model * model) {
+    const content & src = contents[1];
+    const std::string file = "test-kv-compact-state-save-" + std::to_string(std::random_device()()) + ".tmp";
+    const auto read_file = [&]() {
+        std::ifstream in(file, std::ios::binary);
+        return bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+
+    llama_context_ptr ctx = make_ctx(model, true);
+    fill(ctx.get(), 0, 0, src);
+    const llama_token token = 1;
+    const size_t n_saved = llama_state_seq_save_file(ctx.get(), file.c_str(), 0, &token, 1);
+    const bytes  saved   = read_file();
+    check(n_saved > 0 && saved.size() == n_saved, "a state is saved to a file");
+
+    // the context tries to reserve its graphs once for a new setting, so each try gets a new sampler
+    std::vector<llama_sampler_ptr> samplers;
+    const auto set_huge = [&]() {
+        samplers.push_back(make_huge_sampler());
+        return llama_set_sampler(ctx.get(), 0, nullptr) && llama_set_sampler(ctx.get(), 0, samplers.back().get());
+    };
+    if (set_huge()) {
+        check(llama_state_seq_get_size(ctx.get(), 0) == 0, "a state that cannot be saved has no size");
+        check(set_huge() && llama_state_seq_save_file(ctx.get(), file.c_str(), 0, &token, 1) == 0 && read_file() == saved,
+              "a state that cannot be saved leaves the file as it was");
+        check(set_huge() && !llama_state_save_file(ctx.get(), file.c_str(), &token, 1) && read_file() == saved,
+              "a whole context that cannot be saved leaves the file as it was");
+        check(llama_set_sampler(ctx.get(), 0, nullptr) && llama_state_seq_save_file(ctx.get(), file.c_str(), 0, &token, 1) == n_saved &&
+              read_file() == saved, "it is saved again without that sampler");
+    }
+    std::remove(file.c_str());
 }
 
 } // namespace
@@ -377,14 +521,23 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "failed to load %s\n", argv[i]);
             return 1;
         }
+        {
+            llama_context_ptr ctx = make_ctx(model.get(), true);
+            const auto * kv = llama_kv_compact_get_cache(ctx->get_memory());
+            can_compact = kv != nullptr && kv->supports_compaction();
+        }
         for (const bool unified : { true, false }) {
             n_checks = 0;
             to_load.largest = to_source.largest = 0.0f;
             const int n_failed_before = n_failed;
-            std::printf("%s, %s\n", argv[i], unified ? "one stream" : "one stream per sequence");
+            std::printf("%s, %s%s\n", argv[i], unified ? "one stream" : "one stream per sequence", can_compact ? "" : ", no compaction");
             check_load(model.get(), unified);
             check_load_all(model.get(), unified);
+            check_pending(model.get(), unified);
             check_failed_load(model_cpu.get(), unified);
+            if (unified) {
+                check_failed_save(model.get());
+            }
             std::printf("  %d checks, %d failed, logits off by up to %.1e (source: %.1e) of the largest one\n",
                     n_checks, n_failed - n_failed_before, to_load.largest, to_source.largest);
         }

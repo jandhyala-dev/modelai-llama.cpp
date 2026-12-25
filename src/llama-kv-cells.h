@@ -641,7 +641,7 @@ public:
         seq_pos_rm(i);
 
         pos[i]   /= d;
-        shift[i] += p_old - pos[i];
+        shift[i] += pos[i] - p_old; // the distance that the cell moves, as in pos_add()
 
         seq_pos_add(i);
 

@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -1367,7 +1368,29 @@ bool llama_context::memory_update(bool optimize) {
             moe_cache->borrow_invalidate();
         }
 
-        if (!mctx->apply()) {
+        // fork (modelai): A K-shift rotates the K of the cells in place, one layer after the other. If the abort callback
+        // stopped it between two layers, the next try would rotate the layers that were done once more. So an update does
+        // not ask the callback: the decode that follows it does
+        const auto abort_callback_old      = abort_callback;
+        const auto abort_callback_data_old = abort_callback_data;
+        if (abort_callback_old) {
+            set_abort_callback(nullptr, nullptr);
+        }
+
+        bool applied = false;
+        try {
+            applied = mctx->apply();
+        } catch (...) {
+            if (abort_callback_old) {
+                set_abort_callback(abort_callback_old, abort_callback_data_old);
+            }
+            throw;
+        }
+        if (abort_callback_old) {
+            set_abort_callback(abort_callback_old, abort_callback_data_old);
+        }
+
+        if (!applied) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
         }
     }
@@ -4482,6 +4505,11 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 }
 
 bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    // fork (modelai): a state that cannot be written, because an update of the memory fails, leaves the file as it is
+    if (state_get_size() == 0) {
+        return false;
+    }
+
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_SESSION_MAGIC);
@@ -4553,6 +4581,11 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 }
 
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    // fork (modelai): see state_save_file()
+    if (state_seq_get_size(seq_id, 0) == 0) {
+        return 0;
+    }
+
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_STATE_SEQ_MAGIC);
@@ -4586,10 +4619,41 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 
     if (memory != nullptr) {
         LLAMA_LOG_DEBUG("%s: - writing memory module\n", __func__);
+        state_settle();
         memory->state_write(io);
     }
 
     return io.n_bytes();
+}
+
+// The memory updates that would wait for the next decode (a K-shift, copies between streams) change the data that a state
+// holds, and they would overwrite the data that a load brings. So they run before both, with the same steps as in decode()
+void llama_context::state_settle() {
+    synchronize_readers();
+    sched_reserve();
+    memory_update(false);
+    synchronize();
+}
+
+// A memory can have several parts, which load one after the other. If one fails, the sequence is removed from all of them,
+// also if the state has only some of the parts (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY): the others would not fit the part that
+// is gone
+void llama_context::state_read_memory(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    state_settle();
+
+    try {
+        memory->state_read(io, seq_id, flags);
+    } catch (...) {
+        // a KV cache alone does that itself, and changes nothing if the state is not for it
+        if (dynamic_cast<llama_kv_cache *>(memory.get()) == nullptr) {
+            if (seq_id == -1) {
+                memory->clear(true);
+            } else {
+                memory->seq_rm(seq_id, -1, -1);
+            }
+        }
+        throw;
+    }
 }
 
 size_t llama_context::state_read_data(llama_io_read_i & io) {
@@ -4612,7 +4676,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
-        memory->state_read(io);
+        state_read_memory(io, -1, LLAMA_STATE_SEQ_FLAGS_NONE);
     }
 
     return io.n_bytes();
@@ -4620,6 +4684,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        state_settle();
         memory->state_write(io, seq_id, flags);
     }
 
@@ -4628,7 +4693,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
-        memory->state_read(io, seq_id, flags);
+        state_read_memory(io, seq_id, flags);
     }
 
     return io.n_bytes();
