@@ -313,6 +313,24 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_REQUIRED generate-models
     )
 
+    # every token of a decode call with several ubatches attends to its whole sliding window
+    llama_build(test-kv-cache-ubatches.cpp)
+    llama_test(
+        test-kv-cache-ubatches
+        LABEL main
+        ARGS "${MODEL_DIR}/gemma3-dense.gguf" "${MODEL_DIR}/exaone4-dense.gguf" "${MODEL_DIR}/llama-dense.gguf"
+    )
+    # the GELU table of the CPU makes the rounding of Gemma 4 larger, see the test
+    llama_test(
+        test-kv-cache-ubatches
+        NAME test-kv-cache-ubatches-gemma4
+        LABEL main
+        ARGS -d 3e-3 "${MODEL_DIR}/gemma4-dense.gguf"
+    )
+    set_tests_properties(test-kv-cache-ubatches test-kv-cache-ubatches-gemma4 PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
+
     # compaction of a target whose KV cells a draft context reads
     llama_build(test-kv-compact-draft.cpp)
     target_include_directories(test-kv-compact-draft PRIVATE ${PROJECT_SOURCE_DIR})

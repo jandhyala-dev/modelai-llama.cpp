@@ -1889,6 +1889,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         std::vector<uint32_t> v_heads_old; // old positions of the heads, before placing the ubatch
 
         std::vector<llama_kv_cells> v_cells; // copy of the old cells, before placing the ubatch
+
+        // fork (modelai): the cells outside of the slot that apply_ubatch() purges, for each stream of the slot
+        std::vector<std::vector<uint32_t>> idxs_purged;
+        std::vector<llama_kv_cells>        v_cells_purged;
     };
 
     // remember the old state of the cells so we can restore it in the end
@@ -1909,12 +1913,16 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
         // store the old state of the cells in the recovery stack
         {
-            state_t state = { sinfo_new, v_heads, {} };
+            state_t state = { sinfo_new, v_heads, {}, {}, {} };
 
             for (uint32_t s = 0; s < sinfo_new.n_stream(); ++s) {
                 auto & cells = v_cells[sinfo_new.strm[s]];
 
                 state.v_cells.push_back(cells.cp(sinfo_new.idxs[s]));
+
+                // fork (modelai): see get_purged_cells()
+                state.idxs_purged.push_back(get_purged_cells(sinfo_new.strm[s], sinfo_new.idxs[s]));
+                state.v_cells_purged.push_back(cells.cp(state.idxs_purged.back()));
             }
 
             states.push_back(std::move(state));
@@ -1935,12 +1943,65 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             auto & head  = v_heads[sinfo.strm[s]];
 
             cells.set(sinfo.idxs[s], it->v_cells[s]);
-            head = it->v_heads_old[s];
+            cells.set(it->idxs_purged[s], it->v_cells_purged[s]);
+            // fork (modelai): v_heads_old has a head for every stream of the cache, not only for those of the slot
+            head = it->v_heads_old[sinfo.strm[s]];
         }
     }
 
     if (!success) {
         return {};
+    }
+
+    return res;
+}
+
+// fork (modelai): apply_ubatch() does not only overwrite the cells of its slot. If one of them still held a token, which a
+// sliding window allows once the token is out of the window, it also takes all earlier positions from the sequences of that
+// token. prepare() places every ubatch of a decode to see whether they fit, and then has to put back these cells too: the
+// window of a later ubatch ends later, so its purge takes cells that the tokens of an earlier ubatch still attend to
+std::vector<uint32_t> llama_kv_cache::get_purged_cells(uint32_t strm, const std::vector<uint32_t> & idxs) const {
+    const auto & cells = v_cells[strm];
+
+    llama_pos seq_pos_max_rm[LLAMA_MAX_SEQ];
+    std::fill_n(seq_pos_max_rm, LLAMA_MAX_SEQ, -1);
+
+    bool any = false;
+    for (const uint32_t idx : idxs) {
+        if (cells.is_empty(idx)) {
+            continue;
+        }
+        const auto &    seq_set = cells.seq_get_all(idx);
+        const llama_pos pos     = cells.pos_get(idx);
+        for (uint32_t seq_id = 0; seq_id < LLAMA_MAX_SEQ; ++seq_id) {
+            if (seq_set.test(seq_id)) {
+                seq_pos_max_rm[seq_id] = std::max(seq_pos_max_rm[seq_id], pos);
+                any = true;
+            }
+        }
+    }
+
+    std::vector<uint32_t> res;
+    if (!any) {
+        return res; // always, but for a cache with a sliding window
+    }
+
+    std::vector<bool> in_slot(cells.size(), false);
+    for (const uint32_t idx : idxs) {
+        in_slot[idx] = true;
+    }
+    for (uint32_t i = 0; i < cells.size(); ++i) {
+        if (in_slot[i] || cells.is_empty(i)) {
+            continue;
+        }
+        const auto &    seq_set = cells.seq_get_all(i);
+        const llama_pos pos     = cells.pos_get(i);
+        for (uint32_t seq_id = 0; seq_id < LLAMA_MAX_SEQ; ++seq_id) {
+            if (seq_set.test(seq_id) && pos <= seq_pos_max_rm[seq_id]) {
+                res.push_back(i);
+                break;
+            }
+        }
     }
 
     return res;

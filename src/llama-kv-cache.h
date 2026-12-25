@@ -397,6 +397,9 @@ public:
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
 
+    // fork (modelai): the cells outside of a slot that apply_ubatch() takes from their sequences
+    std::vector<uint32_t> get_purged_cells(uint32_t strm, const std::vector<uint32_t> & idxs) const;
+
     bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
 
     // find a slot of kv cells that can hold the ubatch
