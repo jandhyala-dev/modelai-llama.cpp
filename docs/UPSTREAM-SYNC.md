@@ -140,6 +140,7 @@ Before shipping compaction, we audited every upstream KV cache change that could
 |-------|----------|-------------|
 | [#19679](https://github.com/ggml-org/llama.cpp/issues/19679), [#19304](https://github.com/ggml-org/llama.cpp/issues/19304) | Critical | Grammar stack crash on Apple Metal (flash attention + jinja, or 86K context + 50 tool calls). As of 2026-12-02: #19304 fixed upstream, #19679 closed for inactivity (not re-tested) |
 | [#11970](https://github.com/ggml-org/llama.cpp/issues/11970) | Medium | KV cache truncation on chat completions — silent context loss (still open 2026-12-02) |
+| `tests/test-backend-sampler.cpp:905` (not reported) | Low, test only | With `LLAMACPP_TEST_MODELFILE` set, the test adds a bias of +10 to one token, samples with seed 88 and expects that token. With stories15M-q4_0 the token has a probability of 0.32 and the sampler returns 4755 instead of 2787, on `660f7c105` and on the 2026-12-25 candidate alike (found by the reviewer). Upstream lowered the bias from +100 because of a Vulkan failure (the TODO above the line). Without the variable the test exits 0 without running, as do `test-autorelease` and `test-model-load-cancel`, which pass with it |
 
 ## Build Provenance and Web UI Version
 
