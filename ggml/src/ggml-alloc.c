@@ -1015,6 +1015,12 @@ static bool ggml_gallocr_reserve_n_impl(
             }
             ggml_vbuffer_free(galloc->buffers[i]);
             galloc->buffers[i] = NULL;
+            // fork (modelai): the later buffer ids of this buffer type share the freed buffer
+            for (int j = i + 1; j < galloc->n_buffers; j++) {
+                if (galloc->buf_tallocs[j] == galloc->buf_tallocs[i]) {
+                    galloc->buffers[j] = NULL;
+                }
+            }
             // the tensors allocated in the old buffer are no longer valid
             galloc->pool->gen++;
             if (!no_alloc) {

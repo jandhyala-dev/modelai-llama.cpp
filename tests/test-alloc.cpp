@@ -1454,6 +1454,107 @@ static void test_sched_share_buffers_grow_fail() {
     test_alloc_limit = SIZE_MAX;
 }
 
+// fork (modelai): buffer ids of the same buffer type share one buffer, a reservation that fails after
+// it freed that buffer must not leave it with any of them
+static void test_reserve_fail_same_buffer_type() {
+    dummy_backend backend_a = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend_b = dummy_backend_init(SIZE_MAX);
+    backend_a.buffer_type.iface.alloc_buffer = dummy_backend_buffer_type_alloc_buffer_limited;
+
+    test_alloc_limit = 128;
+
+    // the leaf is in buffer 0 and the node in buffer 1
+    const int leaf_buffer_ids[1] = { 0 };
+    const int node_buffer_ids[1] = { 1 };
+
+    auto make_dup_graph = [](ggml_context * ctx, ggml_cgraph * graph, size_t size_bytes) {
+        ggml_tensor * out = ggml_dup(ctx, make_input_with_size(ctx, size_bytes));
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+        return out;
+    };
+
+    auto [ctx_s, graph_s, ctx_s_ptr] = make_context();
+    ggml_tensor * out_s = make_dup_graph(ctx_s, graph_s, 32);
+    auto [ctx_l, graph_l, ctx_l_ptr] = make_context();
+    make_dup_graph(ctx_l, graph_l, 256);
+
+    // the buffer type that fails to grow has two ids
+    {
+        ggml_backend_buffer_type_t bufts[2] = { &backend_a.buffer_type, &backend_a.buffer_type };
+        ggml_gallocr_ptr galloc(ggml_gallocr_new_n(bufts, 2));
+
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph_s, node_buffer_ids, leaf_buffer_ids));
+        GGML_ASSERT(backend_a.context->buffers.size() == 1);
+        GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == 64);
+        GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 1) == 0);
+
+        GGML_ASSERT(!ggml_gallocr_reserve_n(galloc.get(), graph_l, node_buffer_ids, leaf_buffer_ids));
+        GGML_ASSERT(backend_a.context->buffers.empty());
+        GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == 0);
+        GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 1) == 0);
+        GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), graph_l));
+
+        // a graph that fits is allocated again
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph_s, node_buffer_ids, leaf_buffer_ids));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph_s));
+        GGML_ASSERT(out_s->buffer != NULL && out_s->buffer == out_s->src[0]->buffer);
+        GGML_ASSERT(backend_a.context->buffers.size() == 1);
+
+        // the allocator is freed after a failure
+        GGML_ASSERT(!ggml_gallocr_reserve_n(galloc.get(), graph_l, node_buffer_ids, leaf_buffer_ids));
+        galloc.reset();
+        GGML_ASSERT(backend_a.context->buffers.empty());
+    }
+
+    // a buffer type with two ids grows, then the other buffer type fails to grow
+    {
+        ggml_backend_buffer_type_t bufts[3] = { &backend_b.buffer_type, &backend_a.buffer_type, &backend_b.buffer_type };
+        ggml_gallocr_ptr galloc(ggml_gallocr_new_n(bufts, 3));
+
+        auto [ctx, graph, ctx_ptr] = make_context();
+        make_dup_graph(ctx, graph, 32);
+
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, node_buffer_ids, leaf_buffer_ids));
+        GGML_ASSERT(backend_a.context->buffers.size() == 1 && backend_b.context->buffers.size() == 1);
+
+        GGML_ASSERT(!ggml_gallocr_reserve_n(galloc.get(), graph_l, node_buffer_ids, leaf_buffer_ids));
+        GGML_ASSERT(backend_a.context->buffers.empty() && backend_b.context->buffers.size() == 1);
+        GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == 256);
+        GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 1) == 0);
+        GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 2) == 0);
+
+        galloc.reset();
+        GGML_ASSERT(backend_a.context->buffers.empty() && backend_b.context->buffers.empty());
+    }
+
+    // two backends of a scheduler with the same buffer type, like BLAS and CPU
+    {
+        backend_b.context->device.iface.supports_buft = [](ggml_backend_dev_t, ggml_backend_buffer_type_t) { return true; };
+        ggml_backend_t             backends[2] = { &backend_a.context->backend, &backend_b.context->backend };
+        ggml_backend_buffer_type_t bufts[2]    = { &backend_a.buffer_type,      &backend_a.buffer_type      };
+        ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 16, false, false));
+
+        auto [ctx_1, graph_1, ctx_1_ptr] = make_context();
+        make_scale_graph(ctx_1, graph_1, 64);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph_1));
+        GGML_ASSERT(backend_a.context->buffers.size() == 1);
+
+        auto [ctx_2, graph_2, ctx_2_ptr] = make_context();
+        make_scale_graph(ctx_2, graph_2, 256);
+        ggml_backend_sched_reset(sched.get());
+        GGML_ASSERT(!ggml_backend_sched_alloc_graph(sched.get(), graph_2));
+        GGML_ASSERT(backend_a.context->buffers.empty());
+        GGML_ASSERT(ggml_backend_sched_get_buffer_size(sched.get(), backends[0]) == 0);
+        GGML_ASSERT(ggml_backend_sched_get_buffer_size(sched.get(), backends[1]) == 0);
+
+        sched.reset();
+        GGML_ASSERT(backend_a.context->buffers.empty());
+    }
+
+    test_alloc_limit = SIZE_MAX;
+}
+
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
@@ -1476,6 +1577,7 @@ int main() {
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
+    run("test_reserve_fail_same_buffer_type", test_reserve_fail_same_buffer_type);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
