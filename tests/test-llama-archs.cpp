@@ -10,6 +10,7 @@
 #include "../src/llama-ext.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
@@ -575,6 +576,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         }
     } else if (arch == LLM_ARCH_MINIMAX_M3) {
         // partial rotary: n_rot must not exceed the indexer key length (64)
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,       uint32_t(64));
+    } else if (arch == LLM_ARCH_PLM) {
+        // fork (modelai): MLA without the absorption, the head sizes of PLM-1.8B: the key is a nope part (128)
+        // and a rope part (64), without them the nope part is empty
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       uint32_t(192));
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,     uint32_t(128));
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,       uint32_t(64));
     }
     if (arch == LLM_ARCH_SENSENOVA_U1) {
@@ -1462,9 +1469,6 @@ static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_KOKORO || arch == LLM_ARCH_TINY_VOCA) {
         return false; // TODO encoder without memory, a sequence must fit in one ubatch
     }
-    if (arch == LLM_ARCH_PLM) {
-        return false; // TODO tensor shapes
-    }
     if (arch == LLM_ARCH_CLEF || arch == LLM_ARCH_CLEF_OMNI || arch == LLM_ARCH_CLEF2 || arch == LLM_ARCH_VLLM_DECISION2) {
         return false; // TODO decision head tensors
     }
@@ -2287,6 +2291,101 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
     return n_failed == 0 ? 0 : 1;
 }
 
+// fork (modelai): chameleon sets the logits of the image tokens to -FLT_MAX with ggml_set_1d, and a ubatch without
+// outputs has no logits. test_backends skips chameleon (see arch_supported), and every token there has outputs,
+// so decode a prompt without outputs and then a token with outputs, on the CPU.
+// The -FLT_MAX logits overflow nmse(), so only the logits of the other tokens are compared with the ones
+// of a batch where every token has outputs.
+static int test_chameleon_no_outputs(const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    // the image tokens of src/models/chameleon.cpp
+    const uint32_t img_token_start_idx = 4;
+    const uint32_t img_token_end_idx   = 8196;
+
+    const std::vector<llama_token> tokens = get_tokens(16, 128, seed);
+    const uint32_t n_tokens = tokens.size();
+
+    size_t n_img_set = 0;
+    std::vector<float> text_ref;
+    std::vector<float> text;
+    {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_CHAMELEON, false);
+        auto mc = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {});
+        llama_model   * model = mc.first.get();
+        llama_context * lctx  = mc.second.get();
+
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        GGML_ASSERT(n_vocab >= img_token_end_idx);
+
+        const std::vector<float> logits_all = get_logits(model, lctx, tokens);
+
+        llama_memory_clear(llama_get_memory(lctx), true);
+
+        common_batch batch(lctx);
+        for (uint32_t pos = 0; pos + 1 < n_tokens; pos++) {
+            batch.add(tokens[pos], pos, 0, false);
+        }
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        batch.clear();
+        batch.add(tokens[n_tokens - 1], n_tokens - 1, 0, true);
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        const float * logits = llama_get_logits_ith(lctx, 0);
+        GGML_ASSERT(logits != nullptr);
+
+        for (uint32_t j = 0; j < n_vocab; j++) {
+            if (j >= img_token_start_idx && j < img_token_end_idx) {
+                n_img_set += logits[j] == -FLT_MAX;
+            } else {
+                text_ref.push_back(logits_all[(size_t) (n_tokens - 1)*n_vocab + j]);
+                text.push_back(logits[j]);
+            }
+        }
+    }
+    const size_t n_img    = img_token_end_idx - img_token_start_idx;
+    const double nmse_val = nmse(text_ref, text);
+    LOG("chameleon no outputs: %zu of %zu image logits are -FLT_MAX, nmse(%zu other logits) = %.2e\n",
+        n_img_set, n_img, text.size(), nmse_val);
+
+    size_t n_failed = 0;
+    if (n_img_set != n_img) {
+        LOG("FAIL: the logits of the image tokens are not all -FLT_MAX\n");
+        n_failed++;
+    }
+    if (!(nmse_val <= 1e-4)) {
+        LOG("FAIL: the logits after a prompt without outputs differ from the ones of a batch with outputs\n");
+        n_failed++;
+    }
+    LOG(n_failed == 0 ? "Summary: chameleon no outputs test passed\n" : "Summary: chameleon no outputs test failed\n");
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2427,6 +2526,13 @@ int main(int argc, char ** argv) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        // fork (modelai)
+        if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_CHAMELEON) && target_backend == nullptr) {
+            const int ret_chameleon = test_chameleon_no_outputs(seed, stdev, verbosity);
+            if (ret_chameleon != 0) {
+                return ret_chameleon;
+            }
+        }
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
             return test_llama4_rope_pattern(seed, stdev, verbosity);
         }

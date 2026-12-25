@@ -239,6 +239,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build(test-llama-archs.cpp)
+# fork (modelai): PLM on every device, with flash attention in the default mode
+llama_test(test-llama-archs NAME test-llama-archs-plm LABEL "main behavior backend" ARGS -a plm -s 1)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
@@ -258,6 +260,9 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     set_tests_properties(test-fp8-requantize PROPERTIES FIXTURES_REQUIRED fp8-models)
     set_tests_properties(test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-kv-models)
 endif()
+
+# fork (modelai): chameleon decodes a prompt without outputs, see test_chameleon_no_outputs
+llama_test(test-llama-archs NAME test-llama-archs-chameleon LABEL "main behavior backend" ARGS -a chameleon -s 1)
 
 set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
 file(MAKE_DIRECTORY "${MODEL_DIR}")

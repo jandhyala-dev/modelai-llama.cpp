@@ -125,12 +125,9 @@ llama_model_plm::graph::graph(const llm_graph_params & params) : llm_graph_conte
                     ggml_row_size(kv->type, (n_embd_head_qk_nope)));
             cb(v_states, "v_states", il);
 
+            // fork (modelai): no 2d view of v_states, build_attn takes {n_embd_head_v, n_head, n_tokens}
+            // and the KV cache aborts on another shape with flash attention
             v_states = ggml_cont(ctx0, v_states);
-            cb(v_states, "v_states", il);
-
-            v_states = ggml_view_2d(ctx0, v_states, hparams.n_embd_head_v() * n_head, n_tokens,
-                    ggml_row_size(kv->type, hparams.n_embd_head_v() * n_head),
-                    0);
             cb(v_states, "v_states", il);
 
             q = build_rope(q, inp_pos, il);

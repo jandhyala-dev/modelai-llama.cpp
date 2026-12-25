@@ -186,7 +186,10 @@ llama_model_chameleon::graph::graph(const llm_graph_params & params) : llm_graph
     img_logits = ggml_clamp(ctx0, img_logits, -FLT_MAX, -FLT_MAX);
     cb(img_logits, "img_logits", -1);
 
-    cur = ggml_set_1d(ctx0, cur, img_logits, ggml_element_size(cur) * img_token_start_idx);
+    // fork (modelai): a ubatch without outputs has no logits, ggml_set_1d aborts on the empty tensor
+    if (n_outputs > 0) {
+        cur = ggml_set_1d(ctx0, cur, img_logits, ggml_element_size(cur) * img_token_start_idx);
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
