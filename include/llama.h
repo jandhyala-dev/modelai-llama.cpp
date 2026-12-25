@@ -845,9 +845,10 @@ extern "C" {
                  llama_pos p0,
                  llama_pos p1);
 
-    // Copy all tokens that belong to the specified sequence to another sequence
-    // p0 < 0 : [0,  p1]
-    // p1 < 0 : [p0, inf)
+    // Copy tokens in [p0, p1) from the source sequence to the destination.
+    // p0 < 0 starts at zero. p1 < 0 copies through the end.
+    // An empty range leaves the destination unchanged, including on backends
+    // that otherwise require a full sequence copy.
     LLAMA_API void llama_memory_seq_cp(
             llama_memory_t mem,
               llama_seq_id seq_id_src,
