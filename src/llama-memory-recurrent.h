@@ -76,6 +76,8 @@ public:
     uint32_t n_rs_seq = 0;
 
     // per-seq rollback index
+    // fork (modelai): it belongs to the state that the sequence has. The sequences of a cell have the same one, and a sequence
+    // that loses its state has none (upstream left it behind, for whatever state the sequence got next)
     std::vector<uint32_t> rs_idx;
 
     // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch

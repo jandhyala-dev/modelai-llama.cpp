@@ -266,6 +266,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             // invalidate tails which will be cleared
             if (p0 <= cell.pos && cell.pos < p1) {
                 tail_id = -1;
+                set_rs_idx(seq_id, 0); // fork (modelai)
             }
         }
     } else {
@@ -351,6 +352,9 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
             cell_src.seq_id.insert(seq_id_dst);
             tail_dst.tail = tail_src.tail;
         }
+
+        // fork (modelai): a rollback of the source that waits for the next decode is a part of its state
+        set_rs_idx(seq_id_dst, rs_idx[seq_id_src]);
     }
 }
 
@@ -360,6 +364,7 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
     for (uint32_t i = 0; i < size; ++i) {
         if ((llama_seq_id) i != seq_id) {
             cells[i].tail = -1;
+            set_rs_idx(i, 0); // fork (modelai)
         }
 
         if (!cells[i].has_seq_id(seq_id)) {
@@ -1548,12 +1553,20 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
     }
 
     uint32_t idx = 0;
-    if (!mem->cells[cell_idx].seq_id.empty()) {
-        const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
+    const auto & seq_ids = mem->cells[cell_idx].seq_id;
+    if (!seq_ids.empty()) {
+        // fork (modelai): a token of several sequences goes on from the state of its first one (find_slot())
+        const bool is_ubatch = !is_full && (uint32_t) i < get_ubatch().n_seqs;
+        const llama_seq_id seq = is_ubatch ? get_ubatch().seq_id[i*get_ubatch().n_seq_tokens][0] : *seq_ids.begin();
         if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
             idx = mem->rs_idx[seq];
-            // reset rollback idx
-            mem->rs_idx[seq] = 0;
+        }
+        // reset rollback idx
+        // fork (modelai): for every sequence of the cell, they all go on from here
+        for (const llama_seq_id id : seq_ids) {
+            if (id >= 0 && (size_t) id < mem->rs_idx.size()) {
+                mem->rs_idx[id] = 0;
+            }
         }
     }
     return (int32_t)(idx * mem->size) + src0;
