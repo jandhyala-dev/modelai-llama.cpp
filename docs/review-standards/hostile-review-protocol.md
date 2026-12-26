@@ -296,6 +296,7 @@ Treat all of those as claims that must be verified.
   d. show that the object or session is still usable after the failure, or is explicitly invalidated
 - An assertion or abort reachable from supported input is a crash (Critical).
 - Allocation failure is a failure path.
+- So is every write to a file, up to the last byte, the flush, the close and the rename. For a file that replaces another one, show the bytes of the old one after each of these failures, and that the caller is told. A check before the open proves none of it.
 
 #### 3j. STALE-STATE AND INVALIDATION TRACE (MANDATORY WHEN THE CHANGE MUTATES STATE)
 - For every mutation in the change, list every cache, derived value, memoized result, index, and counter that depends on the mutated state, including ones owned by other components (request handlers, slots, session caches, metrics).
@@ -842,6 +843,9 @@ Each hazard class below has caused a real bug in this fork (details in `docs/BUG
 | Data saved while work on it waits | A state saved between `seq_add()` or a copy to another stream and the next decode had the new positions with the old K | Run the pending updates before every host read of the cache, also for a save, a size query and a load. Test each directly after `seq_add` and `seq_cp` |
 | A reference whose cells are in another place | An acceptance oracle removed cells before it decoded a second sequence, so the last token found its own cell at another place among the cells it attends to. With quantized weights on the CPU that alone changed the logits by 0.15, without any compaction: the activations are quantized too, and a last bit that tips one of them is a few percent of a logit. For stories15M-q4_0 457 of 1500 placements of the same tokens differ, by up to 3.2e-2 of the largest logit, and the rest are equal to the bit | Before a comparison of two caches with a tight tolerance: a control without the feature under test that only moves the cells (`placement_noise()` in `test-kv-compact-seq-ops`), on the same model and backend. A failure counts as rounding only with such a control, and a model that fails the control is not compared. Use F32 weights or a GPU for the comparison |
 | An empty range that a backend takes for everything | `llama_memory_seq_cp()` with `p0 == p1` replaced a whole stream and a whole recurrent state, and a part of a sequence without recurrent state took the state of its destination | For every range argument: the empty range, the range that ends before it starts and the range without tokens, on every memory (KV, iSWA, recurrent, hybrid), with one stream and with one stream per sequence. Check the positions of the destination, not only its next logits: all contexts of a comparison can be wrong in the same way |
+| "Nothing" tested only with empty things | The fix for empty ranges and its tests used an empty range or an empty source. A source of 12 tokens and the range [64, 96) has nothing to copy either, and gave a hybrid model the state of another conversation | For every operation on a range: the range is not empty and the source is not empty, but none of its elements is in the range. Before, right behind, and far behind the elements, bounded and open. Compare the bytes of the whole context before and after, not only positions |
+| A check before a write that is taken for the write | A save looked whether the state had a size and then opened the old file, which empties it. "A failed save leaves the file" was claimed from a test that failed before the open. A full disk destroyed the last good file, and a failure of the last bytes, which are written on close, was reported as a success | 3i for every file that is written: fail at the open, after 1 byte, in the middle, at the last byte (`setrlimit(RLIMIT_FSIZE)`), in every part that is appended, and at the rename. After each: the old bytes, the answer, what is left behind, and a load in a new process |
+| A note kept by name that belongs to a state | The rollback of a recurrent state was noted per sequence (`rs_idx`). Copying the state did not copy the note, and losing the state did not clear it | 5c for every array that is indexed by a sequence, a slot or a cell next to the thing it describes: each operation that moves, copies, shares, replaces or drops the thing must do the same to the note |
 | A step that only the complete message gets | The coercion of stringified tool arguments ran on the complete message only, so the last partial parse was not the start of the final one and a streamed tool call ended with `Invalid diff` | 3g: for every change to a parsed message, what a longer input gives must start with what a shorter one gave. Test a cut after every token, and keep the check of incremental diffs on for every case in `test-chat` |
 | An operation that borrows a kernel without its dispatch | `ggml_set` and `ggml_acc` on Metal ran the copy kernel with one threadgroup per row, where the kernel needs one per 1024 values: longer rows were copied in part | For a backend operation that reuses a kernel: compare its dispatch and arguments with the operation that owns the kernel, and test sizes above each limit of the device (threads per threadgroup), exactly |
 | A test that passes because it did not run | `test-backend-sampler` exits 0 in a tenth of a second when `LLAMACPP_TEST_MODELFILE` is not set. The model gate counted it as passed for months, and with a model it fails on upstream's own assertion | 7: in every gate, read the output of tests that finish at once for a skip message, and count skipped tests apart from passed ones. Run the gate again with what the skipped tests need (B7) |
@@ -925,6 +929,7 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
 
 ### B9. Performance gate
 - On the same machine and model, before and after: prompt processing and generation throughput (`llama-bench`) and compacted decode throughput. A regression beyond run-to-run spread is a finding unless explained.
+- When the spread is larger than the difference in question (a busy machine), time cannot decide it. Count CPU instructions per decoded token on both builds (`proc_pid_rusage()` on macOS, `perf stat -e instructions` on Linux): they do not depend on the load. On 2026-12-26 two batches of timings showed compacted decode at 0.91 of the old build, where the middle half of the runs was between 0.74 and 1.06 of the old median. The instructions were 1.001 of it.
 
 ### B10. Provenance after push
 - Push `upstream-master` before the final build: the build stamps `/props` with the upstream base taken from `origin/upstream-master`, so a binary built before that push reports the old base.
@@ -937,7 +942,7 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
   3. every fork-owned file whose build or tests changed: TRACED
   4. all other upstream-only code: BUILD/TEST ONLY
 
-### Known test failures (as of the 2026-12-25 sync)
+### Known test failures (as of the 2026-12-26 sync)
 
 Update this table in the same commit that changes it, with proof of origin (for example, a worktree build of pure upstream or of the pre-merge fork).
 
@@ -950,6 +955,11 @@ No other. The four compaction failures listed after the 2026-12 sync were fixed 
 ---
 
 ## CHANGE LOG
+
+**2026-12-26**, after the independent review of `996427333` (findings R1 and R2, which the self-review of 2026-12-25 had missed):
+- Appendix A: hazard rows for "nothing" tested only with empty things, a check before a write that is taken for the write, and a note kept by name that belongs to a state.
+- 3i: failures of a file that is written.
+- B9: count instructions when the timings are too noisy to decide.
 
 **2026-12-25**, after the independent review of `660f7c105` and the fixes that followed:
 - Appendix A: hazard rows for one range that operations cut up, a trial run that does not undo all it did, a number named for one thing and computed as another, an update in place that can stop half-way, data saved while work on it waits, a reference whose cells are in another place, an empty range that a backend takes for everything, a step that only the complete message gets, an operation that borrows a kernel without its dispatch, and a test that passes because it did not run.
