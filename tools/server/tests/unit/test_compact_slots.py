@@ -313,4 +313,3 @@ def test_hybrid_slot_counts_positions(tmp_path):
     res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "hybrid.bin"})
     assert res.status_code == 200 and res.body["n_restored"] == n
     assert kv() == after
-

@@ -237,6 +237,16 @@ Audited fork against arXiv:2602.16284 reference implementation. Identified 16 ga
 
 ---
 
+## Safe Saves and Copies on Hybrid Models (2026-12-26)
+
+After the independent review of `996427333` (FAIL, findings R1 and R2). Details and commits are in `docs/BUGS-AND-FIXES.md`.
+
+- A state file or a slot file is replaced only when its new version is complete and on the disk. A save that fails says so and leaves the last good file. The directory must be writable and have room for both versions
+- `llama_memory_seq_cp()` with a range that has no token of the source changes nothing, on every memory. A recurrent state is copied only with the last token of its sequence. All parts of a hybrid memory take a copy or none does
+- A copy of a sequence whose last tokens were taken back (speculative decoding on a recurrent state) goes on like its source, and can be saved
+- New tests: `test-seq-cp`, `test-state-file`, `test_slot_save_failed.py`
+- The contract version stays 0.2.0: no field changed. A failed save answers 500 where it could answer 200
+
 ## Sequence Operations, Server Contract 0.2.0 and Upstream Fixes (2026-12-25)
 
 After the independent review of `660f7c105` (FAIL, findings F1 to F4 and C1 to C6). Details and commits are in `docs/BUGS-AND-FIXES.md`.
