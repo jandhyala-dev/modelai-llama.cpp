@@ -5535,6 +5535,20 @@ void llama_memory_seq_cp(
         return;
     }
 
+    // fork (modelai): and so must a range that begins behind the last token of the source, or a part of a source without tokens.
+    // A range that ends behind the last token goes through the end, which is what the memories that only copy whole sequences ask for
+    if (p0 > 0 || p1 >= 0) {
+        const llama_pos pos_max = mem->seq_pos_max(seq_id_src);
+
+        if (std::max<llama_pos>(0, p0) > pos_max) {
+            return;
+        }
+
+        if (p1 > pos_max) {
+            p1 = -1;
+        }
+    }
+
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 

@@ -207,6 +207,19 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
 }
 
 void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    // fork (modelai): all parts take the copy or none does
+    if (!seq_cp_takes(seq_id_src, p0, p1)) {
+        return;
+    }
+
+    // fork (modelai): without a recurrent layer the pools are what only a whole sequence has
+    const llama_pos pos_max = seq_pos_max(seq_id_src);
+    if (p1 >= 0 && p1 <= pos_max) {
+        LLAMA_LOG_ERROR("%s: positions [%d, %d) of sequence %d are not copied: it is only copied as a whole, up to position %d\n",
+                __func__, std::max<llama_pos>(p0, 0), p1, seq_id_src, pos_max);
+        return;
+    }
+
     // only whole sequences are copied: the recurrent state ignores the range, and a shared cell holds a single pool grouping
     GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
 

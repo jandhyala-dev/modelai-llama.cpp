@@ -58,6 +58,11 @@ public:
 
     bool prepare(const std::vector<llama_ubatch> & ubatches);
 
+    // fork (modelai): whether seq_cp() takes the state of the source for this range. A memory that has other parts too asks this
+    // before it copies any of them, so that all parts take the copy or none does
+    // replaces: a copy of everything replaces the target in the other parts, also if the source is empty
+    bool seq_cp_takes(llama_seq_id seq_id_src, llama_pos p0, llama_pos p1, bool replaces) const;
+
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
 

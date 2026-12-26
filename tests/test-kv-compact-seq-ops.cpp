@@ -549,10 +549,14 @@ int main(int argc, char ** argv) {
             { "copy of an empty range that starts before 0",         [](trio & t) { step_cp_nothing(t, 1, 0,  -1,   0, false); }, true, true },
             { "copy of an empty range behind the kept tokens",       [](trio & t) { step_cp_nothing(t, 1, 0,  32,  32, false); }, true, true },
             { "copy of a range that ends before its start",          [](trio & t) { step_cp_nothing(t, 1, 0,  40,  32, false); }, true, true },
-            { "copy from an empty sequence",                         [](trio & t) { step_cp_nothing(t, 1, 0, 150, 180, false); }, true },
-            // a recurrent state and a stream are copied as a whole, also if that is nothing. The cells of one stream stay
-            { "full copy from an empty sequence",                    [](trio & t) {
-                step_cp_nothing(t, 1, 0, -1, -1, !t.unified || !t.can_rm); }, true, true },
+            { "copy from an empty sequence",                         [](trio & t) { step_cp_nothing(t, 1, 0, 150, 180, false); }, true, true },
+            { "copy from behind the end of a short sequence",        [](trio & t) {
+                step_decode(t, 1, 1, 12); step_cp_nothing(t, 1, 0, 64, 96, false); step_cp_nothing(t, 1, 0, 64, -1, false); }, true, true },
+            { "copy from right behind the end of a short sequence",  [](trio & t) {
+                step_decode(t, 1, 1, 12); step_cp_nothing(t, 1, 0, 12, -1, false); }, true, true },
+            // a stream is copied as a whole, also if that is nothing. The cells of one stream stay, and so does the recurrent state next
+            // to them (test-seq-cp has every kind of memory)
+            { "full copy from an empty sequence",                    [](trio & t) { step_cp_nothing(t, 1, 0, -1, -1, !t.unified); }, true, true },
             { "the tail replaced by the one of another sequence",    [](trio & t) {
                 step_decode(t, 1, 1, 192); step_rm(t, 0, 160, -1); step_cp(t, 1, 0, 160, 192); } },
             { "the same copy twice",                                 [](trio & t) { step_cp(t, 0, 1, -1, -1); step_cp(t, 0, 1, -1, -1); }, true },

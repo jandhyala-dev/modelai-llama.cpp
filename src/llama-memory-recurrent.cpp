@@ -308,6 +308,39 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
     return true;
 }
 
+// fork (modelai): A recurrent state stands for every token of its sequence up to the last one, so it can only be copied as a whole,
+// and a range takes it if it has that last token. A range that begins behind it has no token. For a range that ends before it
+// there are tokens, but their state is gone. Upstream copied the state for any range: the target went on with a context that it
+// had not asked for, next to the cells that the attention layers of a hybrid model had copied, or had not
+bool llama_memory_recurrent::seq_cp_takes(llama_seq_id seq_id_src, llama_pos p0, llama_pos p1, bool replaces) const {
+    if (p0 < 0) {
+        p0 = 0;
+    }
+
+    if (p1 < 0) {
+        p1 = std::numeric_limits<llama_pos>::max();
+    }
+
+    const int32_t tail_id = seq_id_src >= 0 && (uint32_t) seq_id_src < size ? cells[seq_id_src].tail : -1;
+    if (tail_id < 0) {
+        return replaces && p0 == 0 && p1 == std::numeric_limits<llama_pos>::max();
+    }
+
+    const llama_pos pos = cells[tail_id].pos;
+    if (p0 >= p1 || p0 > pos) {
+        return false;
+    }
+
+    // without a layer (e.g. an MTP draft context) there is no state, only its position: the other parts take any range
+    if (p1 <= pos && !is_empty()) {
+        LLAMA_LOG_ERROR("%s: positions [%d, %d) of sequence %d are not copied: its recurrent state is the one after position %d\n",
+                __func__, p0, p1, seq_id_src, pos);
+        return false;
+    }
+
+    return true;
+}
+
 void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     if (seq_id_src == seq_id_dst) {
         return;
@@ -325,12 +358,9 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
         auto & tail_src = cells[seq_id_src];
         auto & tail_dst = cells[seq_id_dst];
 
-        // fork (modelai): a state is copied as a whole, whatever the range. But a part of a source that has no state is a
-        // copy of nothing: it took the state from the target, next to the cells that the attention layers of a hybrid model
-        // keep for such a copy. A copy of all of an empty source still empties the target, as a copy between two streams of
-        // a KV cache does (an empty range does not get here, see llama_memory_seq_cp())
-        const bool is_all = p0 == 0 && p1 == std::numeric_limits<llama_pos>::max();
-        if (tail_src.tail < 0 && !is_all) {
+        // fork (modelai): a copy of everything replaces the target, also with an empty source, as between two streams of a KV
+        // cache. llama_memory_hybrid::seq_cp() does not call this if its attention cells stay
+        if (!seq_cp_takes(seq_id_src, p0, p1, true)) {
             return;
         }
 

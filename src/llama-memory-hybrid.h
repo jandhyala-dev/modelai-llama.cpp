@@ -89,6 +89,9 @@ public:
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
 
+    // fork (modelai): whether seq_cp() copies this range. All parts of the memory take the copy or none does
+    bool seq_cp_takes(llama_seq_id seq_id_src, llama_pos p0, llama_pos p1) const;
+
 private:
     const llama_hparams & hparams;
 

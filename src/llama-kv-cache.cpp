@@ -761,17 +761,23 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 
     // cross-stream sequence copies require to copy the actual buffer data
 
-    bool is_full = true;
+    // fork (modelai): the stream is copied as a whole, so what counts is which tokens of the source are in the range. Upstream
+    // compared the range with the size of the stream: [n_ctx - 1, inf) copied every token, and a range without a token of the
+    // source, or with all of them, stopped the process
+    const bool is_all = p0 <= 0 && p1 < 0;
 
-    if (p0 > 0 && p0 + 1 < (int) get_size()) {
-        is_full = false;
+    if (!is_all) {
+        const llama_pos pos_min = seq_pos_min(seq_id_src);
+        const llama_pos pos_max = seq_pos_max(seq_id_src);
+
+        if (std::max<llama_pos>(p0, 0) > pos_max || (p1 >= 0 && p1 <= pos_min)) {
+            return;
+        }
+
+        const bool is_full = p0 <= pos_min && (p1 < 0 || p1 > pos_max);
+
+        GGML_ASSERT(is_full && "seq_cp() is only supported for full KV buffers");
     }
-
-    if (p1 > 0 && p1 + 1 < (int) get_size()) {
-        is_full = false;
-    }
-
-    GGML_ASSERT(is_full && "seq_cp() is only supported for full KV buffers");
 
     // fork (modelai): the target stream becomes a copy, also the cells that compacted tokens replace
     compacted_prefix.seq_assign(seq_id_src, seq_id_dst);

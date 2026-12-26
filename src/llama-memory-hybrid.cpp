@@ -161,7 +161,17 @@ bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
     return mem_attn->seq_rm(seq_id, p0, p1);
 }
 
+bool llama_memory_hybrid::seq_cp_takes(llama_seq_id seq_id_src, llama_pos p0, llama_pos p1) const {
+    // the cells of one stream are added to those of the target, a whole stream replaces the target
+    return mem_recr->seq_cp_takes(seq_id_src, p0, p1, mem_attn->get_n_stream() > 1);
+}
+
 void llama_memory_hybrid::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    // fork (modelai)
+    if (!seq_cp_takes(seq_id_src, p0, p1)) {
+        return;
+    }
+
     mem_attn->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     mem_recr->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }

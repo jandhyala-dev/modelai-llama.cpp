@@ -848,7 +848,16 @@ extern "C" {
     // Copy tokens in [p0, p1) from the source sequence to the destination.
     // p0 < 0 starts at zero. p1 < 0 copies through the end.
     // An empty range leaves the destination unchanged, including on backends
-    // that otherwise require a full sequence copy.
+    // that otherwise require a full sequence copy. So does a range that has no
+    // token of the source, for example one that begins behind its last token.
+    // Tokens are added to those of the destination: remove what the copy is to
+    // replace first. Two kinds of memory copy a sequence as a whole:
+    //  - one stream per sequence (kv_unified = false): the range must have all
+    //    tokens of the source, and the copy replaces the destination
+    //  - recurrent states (Mamba, and the recurrent layers of hybrid models): the
+    //    state is copied, and replaces the one of the destination, if the range
+    //    has the last token of the source. A range that ends before it cannot be
+    //    copied: an error is logged, and no part of the destination changes
     LLAMA_API void llama_memory_seq_cp(
             llama_memory_t mem,
               llama_seq_id seq_id_src,

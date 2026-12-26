@@ -1633,6 +1633,14 @@ bool llama_kv_cache_dsv4::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
 }
 
 void llama_kv_cache_dsv4::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    // fork (modelai): the compressed states are those after the last token, see llama_memory_recurrent::seq_cp_takes()
+    const llama_pos pos_max = seq_pos_max(seq_id_src);
+    if (p1 >= 0 && p1 <= pos_max) {
+        LLAMA_LOG_ERROR("%s: positions [%d, %d) of sequence %d are not copied: its compressed state is the one after position %d\n",
+                __func__, std::max<llama_pos>(p0, 0), p1, seq_id_src, pos_max);
+        return;
+    }
+
     GGML_ASSERT(p0 <= 0 && p1 < 0 && "DSV4 only supports full sequence copies");
 
     kv_raw->seq_cp(seq_id_src, seq_id_dst, p0, p1);

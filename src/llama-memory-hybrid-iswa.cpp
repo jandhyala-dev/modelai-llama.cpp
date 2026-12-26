@@ -160,6 +160,11 @@ bool llama_memory_hybrid_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_p
 }
 
 void llama_memory_hybrid_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    // fork (modelai): all parts take the copy or none does, see llama_memory_hybrid::seq_cp_takes()
+    if (!mem_recr->seq_cp_takes(seq_id_src, p0, p1, mem_attn->get_base()->get_n_stream() > 1)) {
+        return;
+    }
+
     mem_attn->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     mem_recr->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
