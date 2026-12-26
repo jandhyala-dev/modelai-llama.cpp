@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-file-replace.h"
 #include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
@@ -4505,23 +4506,32 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 }
 
 bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
-    // fork (modelai): a state that cannot be written, because an update of the memory fails, leaves the file as it is
+    // fork (modelai): a state that cannot be written, because an update of the memory fails, has no size
     if (state_get_size() == 0) {
         return false;
     }
 
-    llama_file file(filepath, "wb");
+    // fork (modelai): the file is replaced when the new version is complete. A save that fails leaves it as it was
+    llama_file_replace out(filepath);
+    size_t n_bytes = 0;
+    {
+        llama_file file(out.path().c_str(), "wb");
 
-    file.write_u32(LLAMA_SESSION_MAGIC);
-    file.write_u32(LLAMA_SESSION_VERSION);
+        file.write_u32(LLAMA_SESSION_MAGIC);
+        file.write_u32(LLAMA_SESSION_VERSION);
 
-    // save the prompt
-    file.write_u32((uint32_t) n_token_count);
-    file.write_raw(tokens, sizeof(llama_token) * n_token_count);
+        // save the prompt
+        file.write_u32((uint32_t) n_token_count);
+        file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 
-    // save the context state using stream saving
-    llama_io_write_file io(&file);
-    state_write_data(io);
+        // save the context state using stream saving
+        llama_io_write_file io(&file);
+        state_write_data(io);
+
+        n_bytes = file.tell();
+        file.finish_write();
+    }
+    out.commit(n_bytes);
 
     return true;
 }
@@ -4586,21 +4596,27 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
         return 0;
     }
 
-    llama_file file(filepath, "wb");
+    llama_file_replace out(filepath);
+    size_t res = 0;
+    {
+        llama_file file(out.path().c_str(), "wb");
 
-    file.write_u32(LLAMA_STATE_SEQ_MAGIC);
-    file.write_u32(LLAMA_STATE_SEQ_VERSION);
+        file.write_u32(LLAMA_STATE_SEQ_MAGIC);
+        file.write_u32(LLAMA_STATE_SEQ_VERSION);
 
-    // save the prompt
-    file.write_u32((uint32_t) n_token_count);
-    file.write_raw(tokens, sizeof(llama_token) * n_token_count);
+        // save the prompt
+        file.write_u32((uint32_t) n_token_count);
+        file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 
-    // save the context state using stream saving
-    llama_io_write_file io(&file);
-    state_seq_write_data(io, seq_id, 0);
+        // save the context state using stream saving
+        llama_io_write_file io(&file);
+        state_seq_write_data(io, seq_id, 0);
 
-    const size_t res = file.tell();
-    GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
+        res = file.tell();
+        GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
+        file.finish_write();
+    }
+    out.commit(res);
 
     return res;
 }

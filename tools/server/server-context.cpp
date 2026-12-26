@@ -24,6 +24,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "src/llama-context.h"
+#include "src/llama-file-replace.h"
 #include "src/llama-model.h"
 #include "src/llama-kv-cache.h"
 #include "src/llama-kv-compact-utils.h"
@@ -3534,6 +3535,15 @@ private:
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
     }
 
+    // fork (modelai): tells one version of a file from another
+    static std::pair<uintmax_t, std::filesystem::file_time_type> get_file_version(const std::string & filepath) {
+        std::error_code ec;
+        const auto path = std::filesystem::u8path(filepath);
+        const auto size = std::filesystem::file_size(path, ec);
+        const auto time = std::filesystem::last_write_time(path, ec);
+        return { size, time };
+    }
+
     // checkpoints are appended to the slot save file, after the llama state payload
     // they cannot be recreated from the final state alone (a recurrent state cannot be rewound)
     static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b4353; // "SCKP"
@@ -3598,7 +3608,7 @@ private:
             ckpt_write_buf(ofs, cur.data_dft,  n_written);
             ckpt_write_buf(ofs, cur.data_spec, n_written);
         }
-        ofs.flush();
+        ofs.close(); // fork (modelai): not only flush(), some file systems report an error only now
         if (!ofs) {
             SLT_WRN(slot, "failed to append context checkpoints to '%s' - the appendix is incomplete\n", filepath.c_str());
             return false;
@@ -3697,7 +3707,7 @@ private:
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write_buf(ofs, data_dft,  n_written);
         ckpt_write_buf(ofs, data_spec, n_written);
-        ofs.flush();
+        ofs.close(); // fork (modelai): see save_slot_checkpoints()
         if (!ofs) {
             SLT_WRN(slot, "failed to append the draft state to '%s' - the draft state is incomplete\n", filepath.c_str());
             return false;
@@ -4014,25 +4024,40 @@ private:
                     }
 
                     GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
-                    const size_t nwrite = llama_state_seq_save_file(
-                        ctx_tgt, filepath.c_str(), slot->id,
-                        reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
-                    if (nwrite == 0) {
-                        send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
-                        break;
-                    }
 
+                    size_t nwrite      = 0;
                     size_t nwrite_ckpt = 0;
-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
-                        send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
-                        break;
-                    }
+                    size_t nwrite_dft  = 0;
 
-                    size_t nwrite_dft = 0;
-                    if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
-                        send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
+                    // fork (modelai): the parts are written one after the other to a new version of the file, which replaces the
+                    // file when it has all of them. A save that fails at any point leaves the last good one
+                    try {
+                        llama_file_replace out(filepath);
+
+                        nwrite = llama_state_seq_save_file(
+                            ctx_tgt, out.path().c_str(), slot->id,
+                            reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+                        if (nwrite == 0) {
+                            send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
+                            break;
+                        }
+
+                        if (!save_slot_checkpoints(out.path(), *slot, nwrite_ckpt)) {
+                            send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
+                            break;
+                        }
+
+                        if (!save_slot_draft(out.path(), *slot, nwrite_dft)) {
+                            send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
+                            break;
+                        }
+
+                        out.commit(nwrite + nwrite_ckpt + nwrite_dft);
+                    } catch (const std::exception & err) {
+                        send_error(task, std::string("Unable to save slot: ") + err.what(), ERROR_TYPE_SERVER);
                         break;
                     }
+                    SLT_INF(*slot, "saved the slot (%.3f MiB) to '%s'\n", (nwrite + nwrite_ckpt + nwrite_dft) / (1024.0 * 1024.0), filepath.c_str());
 
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
@@ -4066,6 +4091,10 @@ private:
 
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
+
+                    // fork (modelai): the parts are read one after the other, by the name of the file. If another process replaces
+                    // the file in between, the checkpoints of one conversation could follow the state of another
+                    const auto version = get_file_version(filepath);
 
                     size_t nread = 0;
                     try {
@@ -4102,6 +4131,12 @@ private:
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+
+                    if (get_file_version(filepath) != version) {
+                        slot->prompt_clear();
+                        send_error(task, "Unable to restore slot: the file was replaced while it was read, try again", ERROR_TYPE_SERVER);
+                        break;
+                    }
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;

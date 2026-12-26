@@ -642,6 +642,19 @@ struct llama_file::impl {
         return alignment;
     }
 
+    void finish_write() {
+        if (fp == nullptr || !owns_fp) {
+            return;
+        }
+        // the buffer of the stream is written here, and some file systems report earlier errors only now
+        errno = 0;
+        const int ret = std::fclose(fp);
+        fp = nullptr;
+        if (ret != 0) {
+            throw std::runtime_error(format("write error: %s", strerror(errno)));
+        }
+    }
+
     size_t alignment = 1;
 
     FILE * fp{};
@@ -687,6 +700,8 @@ uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 
 void llama_file::write_raw(const void * ptr, size_t len) const { pimpl->write_raw(ptr, len); }
 void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
+
+void llama_file::finish_write() { pimpl->finish_write(); }
 
 // llama_mmap
 

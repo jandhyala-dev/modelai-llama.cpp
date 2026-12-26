@@ -2942,8 +2942,12 @@ bool common_prompt_batch_decode(
         }
         n_past += n_tokens_before_last;
 
-        llama_state_save_file(ctx, state_path.data(), all_tokens.data(), all_tokens.size());
-        COM_INF("saved session before last token to %s, n_new = %zu\n", state_path.data(), all_tokens.size());
+        // fork (modelai): the prompt goes on without the file, but the failure is not reported as a success
+        if (llama_state_save_file(ctx, state_path.data(), all_tokens.data(), all_tokens.size())) {
+            COM_INF("saved session before last token to %s, n_new = %zu\n", state_path.data(), all_tokens.size());
+        } else {
+            COM_ERR("failed to save the session to %s\n", state_path.data());
+        }
 
         common_batch batch_last(ctx);
         batch_last.add(all_tokens.back(), n_past, 0, true);

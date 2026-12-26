@@ -336,6 +336,18 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_REQUIRED generate-models
     )
 
+    # a save that fails leaves the last good file
+    llama_build(test-state-file.cpp)
+    target_include_directories(test-state-file PRIVATE ${PROJECT_SOURCE_DIR})
+    llama_test(
+        test-state-file
+        LABEL main
+        ARGS "${MODEL_DIR}/llama-dense.gguf"
+    )
+    set_tests_properties(test-state-file PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
+
     # llama_memory_seq_cp() on every kind of memory, also next to a recurrent state that was rolled back
     llama_build(test-seq-cp.cpp)
     target_include_directories(test-seq-cp PRIVATE ${PROJECT_SOURCE_DIR})

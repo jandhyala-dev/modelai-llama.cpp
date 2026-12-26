@@ -73,6 +73,10 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
+# fork (modelai): the state files are replaced when their new version is complete
+target_sources(llama PRIVATE llama-file-replace.cpp)
+set_source_files_properties(llama-file-replace.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
 # KV cache compaction (arXiv:2602.16284 Attention Matching)
 if (LLAMA_KV_COMPACTION)
     set(LLAMA_KV_COMPACTION_SOURCES

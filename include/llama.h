@@ -970,6 +970,9 @@ extern "C" {
                           size_t   n_token_capacity,
                           size_t * n_token_count_out);
 
+    // fork (modelai): also for llama_state_seq_save_file(): the new version is written next to the file (llama-state-*.tmp) and
+    // replaces it when it is complete and on the disk. A save that fails returns false (0) and leaves the file as it was. The
+    // directory must be writable and have room for both versions
     LLAMA_API bool llama_state_save_file(
             struct llama_context * ctx,
                       const char * path_session,

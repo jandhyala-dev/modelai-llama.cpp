@@ -37,6 +37,9 @@ struct llama_file {
     void write_raw(const void * ptr, size_t len) const;
     void write_u32(uint32_t val) const;
 
+    // fork (modelai): Ends the writing. Throws if the last bytes could not be written, which the destructor cannot tell
+    void finish_write();
+
     size_t read_alignment() const;
     const char * path() const;
     bool has_direct_io() const;

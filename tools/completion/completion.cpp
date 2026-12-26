@@ -941,8 +941,12 @@ int llama_completion(int argc, char ** argv) {
     if (!path_session.empty() && params.prompt_cache_all && !params.prompt_cache_ro) {
         LOG("\n%s: saving final output to session file '%s'\n", __func__, path_session.c_str());
         session_tokens.insert(session_tokens.end(), embd.begin(), embd.end());
-        llama_state_save_file(ctx, path_session.c_str(), session_tokens.data(), session_tokens.size());
-        LOG_INF("saved final session to %s, n_tokens = %zu\n", path_session.data(), session_tokens.size());
+        // fork (modelai): the text is complete without the file, but the failure is not reported as a success
+        if (llama_state_save_file(ctx, path_session.c_str(), session_tokens.data(), session_tokens.size())) {
+            LOG_INF("saved final session to %s, n_tokens = %zu\n", path_session.data(), session_tokens.size());
+        } else {
+            LOG_ERR("%s: failed to save the final session to '%s'\n", __func__, path_session.c_str());
+        }
 
     }
 
