@@ -1522,6 +1522,7 @@ static const char * SPAWN_ENV_PREFIXES[] = {
     "SYCL_",
     "ONEAPI_",
     "ZE_",
+    "LLAMA_COMPACT_", // fork (modelai): the settings of /compact
 };
 
 // the environment a spawn request may set: the variables of the arg table and the backend ones, except the ones the router owns

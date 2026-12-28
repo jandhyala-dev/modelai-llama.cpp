@@ -137,3 +137,44 @@ def test_llama_serve_without_model_runs_the_service(router):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=10)
+
+
+# fork (modelai)
+def test_llama_serve_compaction(router, monkeypatch, tmp_path):
+    """The service runs without --endpoint-compact and without the variables of /compact. A command has both: they are for the
+    server of its model, and the router forwards the request"""
+    for key in ("LLAMA_ARG_ENDPOINT_COMPACT", "LLAMA_COMPACT_ALLOWED_METHODS"):
+        monkeypatch.delenv(key, raising=False)
+    _service("start")
+    monkeypatch.setenv("LLAMA_COMPACT_ALLOWED_METHODS", "select,solver")
+
+    log = tmp_path / "serve.log"
+
+    def compact(*options):
+        with log.open("w") as output:
+            proc = subprocess.Popen([LLAMA, "serve", "-hf", MODEL, "-c", "256", "-np", "1", "--offline", *options],
+                                    stdout=output, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 60
+            while "press Ctrl+C" not in log.read_text(errors="replace"):
+                assert proc.poll() is None and time.monotonic() < deadline, log.read_text(errors="replace")
+                time.sleep(0.2)
+            res = router.make_request("POST", "/completion", data={
+                "model": MODEL, "prompt": "Once upon a time there was a little girl who lived in a small house", "n_predict": 8,
+            }, timeout=30)
+            assert res.status_code == 200
+            return router.make_request("POST", "/compact", data={"model": MODEL, "ratio": 2, "method": "solver"}, timeout=30)
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+            deadline = time.monotonic() + 60
+            while MODEL in _service("status").stdout:
+                assert time.monotonic() < deadline
+                time.sleep(0.2)
+
+    res = compact("--endpoint-compact")
+    assert res.status_code == 200, res.body
+    assert res.body["method"] == "solver" and res.body["applied"]
+
+    # the server of the model has the last word
+    assert compact().status_code == 404

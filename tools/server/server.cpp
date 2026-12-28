@@ -197,7 +197,8 @@ static bool server_prepare_params(common_params & params, server_role_type role_
 }
 
 // the API of every server; a router points the handlers in routes at its proxies before calling this
-static void server_register_routes(server_http_context & ctx_http, server_routes & routes) {
+// fork (modelai): endpoint_compact: with /compact. A router has it always, the server of the model decides
+static void server_register_routes(server_http_context & ctx_http, server_routes & routes, bool endpoint_compact) {
     ctx_http.get ("/health",                   ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/v1/health",                ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
@@ -242,7 +243,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.get ("/lora-adapters",            ex_wrapper(routes.get_lora_adapters));
     ctx_http.post("/lora-adapters",            ex_wrapper(routes.post_lora_adapters));
     // KV cache compaction — F-C-20: gated behind --endpoint-compact (default: disabled)
-    if (routes.endpoint_compact_enabled()) {
+    if (endpoint_compact) {
         ctx_http.post("/compact",                  ex_wrapper(routes.post_compact));
     }
     // Save & load slots
@@ -653,7 +654,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         ctx.get ("/models/sse",           ex_wrapper(models_routes->get_router_models_sse));
         ctx.del ("/models",               ex_wrapper(models_routes->del_router_models));
 
-        server_register_routes(ctx, routes);
+        server_register_routes(ctx, routes, /* endpoint_compact */ true);
         server_register_stream_routes(ctx,
             models_routes->router_stream_get,
             models_routes->router_streams_lookup,
@@ -797,7 +798,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         return 1;
     }
 
-    server_register_routes(ctx_http, routes);
+    server_register_routes(ctx_http, routes, params.endpoint_compact);
     server_register_stream_routes(ctx_http,
         server_stream_make_get_handler(),
         server_stream_make_lookup_handler(),

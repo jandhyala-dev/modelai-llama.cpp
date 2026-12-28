@@ -152,8 +152,6 @@ struct server_routes {
     // to be used in router mode
     json get_model_info() const;
 
-    // fork (modelai): /compact is registered only when enabled (F-C-20)
-    bool endpoint_compact_enabled() const { return params.endpoint_compact; }
 private:
     std::unique_ptr<server_res_generator> handle_completions_impl(
             const server_http_req & req,

@@ -1415,9 +1415,9 @@ The body can be empty.
 
 The KV cache keeps its size, and the kept tokens need memory next to it: as much as a cell of the cache each, once in the memory of the device and once in that of the host, and larger compute buffers. All of it is allocated before a cell is freed.
 
-A compaction does not free positions: the whole conversation still counts against the context size of the slot. It also stops the slot from sharing its prompt while it is busy.
+A compaction does not free positions: the whole conversation still counts against the context size of the slot. It also stops the slot from sharing its prompt while it is busy. Compacted slots that generate at the same time take turns, because a batch can hold the kept tokens of one slot only: two of them run at half the speed.
 
-The server needs the option `--endpoint-compact`. `GET /props` shows whether the route is there (`endpoint_compact`), and whether this model and its KV cache can be compacted (`modelai.capabilities.compacted_prefix.available`).
+The server needs the option `--endpoint-compact`. A router forwards the request to the server of the model, which needs the option (`llama serve -m model.gguf --endpoint-compact`). `GET /props` shows whether the route is there (`endpoint_compact`), and whether this model and its KV cache can be compacted (`modelai.capabilities.compacted_prefix.available`).
 
 ```sh
 curl -X POST "http://localhost:8080/compact" \
