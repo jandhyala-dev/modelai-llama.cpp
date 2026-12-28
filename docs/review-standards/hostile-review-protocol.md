@@ -400,6 +400,8 @@ Treat all of those as claims that must be verified.
 ### 7c. MUTATION SPOT-CHECK
 - For the 1–3 tests the PASS relies on most, break the guarded behavior on purpose (invert the condition, drop the fix line, perturb the value) and show that the test fails. Restore the code afterwards.
 - A test that still passes against broken code proves nothing. That is a finding.
+- A break that no test catches is a finding until a trace shows that it changes nothing. The trace names the line that hides the break, and goes through every caller and every early return before that line.
+- Report each break with the tests that caught it, from the output of the run. A break with an injected fault, or one that only a tool outside the repository catches, is reported as that.
 
 ### 8. DISPROVE-IT PASS (MANDATORY BEFORE ANY PASS VERDICT)
 - Assume the code has exactly one bug. Try to find it.
@@ -849,6 +851,26 @@ Each hazard class below has caused a real bug in this fork (details in `docs/BUG
 | A step that only the complete message gets | The coercion of stringified tool arguments ran on the complete message only, so the last partial parse was not the start of the final one and a streamed tool call ended with `Invalid diff` | 3g: for every change to a parsed message, what a longer input gives must start with what a shorter one gave. Test a cut after every token, and keep the check of incremental diffs on for every case in `test-chat` |
 | An operation that borrows a kernel without its dispatch | `ggml_set` and `ggml_acc` on Metal ran the copy kernel with one threadgroup per row, where the kernel needs one per 1024 values: longer rows were copied in part | For a backend operation that reuses a kernel: compare its dispatch and arguments with the operation that owns the kernel, and test sizes above each limit of the device (threads per threadgroup), exactly |
 | A test that passes because it did not run | `test-backend-sampler` exits 0 in a tenth of a second when `LLAMACPP_TEST_MODELFILE` is not set. The model gate counted it as passed for months, and with a model it fails on upstream's own assertion | 7: in every gate, read the output of tests that finish at once for a skip message, and count skipped tests apart from passed ones. Run the gate again with what the skipped tests need (B7) |
+| An address that is taken for an identity | A client that compacted or saved "slot 0" after its turn could hit the conversation of another client, which had taken the slot in between. Two conversations of the same length have the same positions, cells and sizes, so no number in the answer shows it | 3f: for every request that acts on state the client saw earlier, let another client replace that state before the request arrives and while it waits in the queue, with a conversation of the same length. The request must name the state by something that is never used again, and the check must run again when the request gets its turn |
+| A helper that decodes in a context that is in use | The compaction methods that decode knew sequence 0 only. Their text stayed in the recurrent state, pushed the chat out of its sliding window, and used the logits, adapters and output kind that the last decode had left | 3j: list what the decode reads (output kind, adapters, sampler, the logits of the last decode) and what it changes (cells, recurrent state, window, logits). Set the first, put back the second. Test on every sequence and memory class, with a small batch, with a full cache, and right after a decode of another slot with other adapters or embeddings (`test-kv-compact-archs --decoding`) |
+| A parameter that becomes another value | `json_value()` returns the default for a wrong type and converts what does not fit: `"ratio": "4"` was 2, `4294967346` was 50, `"id_slot": 1.5` was slot 1 | 1b: for every request parameter: a string, a fraction, a bool, null, each limit and one beyond it, and 2^32 plus a valid value. The answer is an error or this value, never another one. Also a body that is no object |
+| A result that repeats the request | `/compact` returned its target as the number of kept tokens. `nonuniform` keeps fewer (35 of 60) | 3g: every number in a result is read from the state after the operation. Test a case in which the target and the result differ |
+| An observer that changes how the work runs | The callback that captured the queries answered yes for every node of the graph, so the scheduler computed and synchronized each node alone: 7 to 9 times slower | 11: an eval callback says yes only for the tensors that it reads. Measure with the callback and without it |
+| A test that talks to another server | A server left over from another run held the port. The server under test could not bind it, and the leftover one answered: failures, and passes, that say nothing about the code | 7: name the binary that answered (`/props`). Runs side by side have ports of their own, and a run leaves no server behind. `ServerProcess.start()` refuses a taken port (`test_harness.py`); probes outside the harness have to check it themselves |
+| A cleanup that takes more than the failed step had touched | A context checkpoint has only the sliding window or the recurrent state. After one that failed to load, the fork removed the whole sequence, so an older, good checkpoint loaded "successfully" into a sequence without the rest of its text | 3f, 3i: for each flag and variant of an operation, list what it replaces, and check that a failure clears exactly that. After the failure run the caller's next step (the older checkpoint, the retry) and compare its logits with an undisturbed run; an empty sequence is not proof of a clean failure |
+| A local fix that nobody compared with upstream's | Upstream had an open pull request for the same failed load. Its test failed on 63 of 161 models with the fork's fix, which had passed the fork's own tests and two reviews | B6: search upstream's tracker for every local fix, and run the tests of the pull requests that fix the same defect against the fork |
+| A mark that only some of the writers set | `shares_cells` marked slots that share a prompt, but the copy for several answers (`n_cmpl`) did not set it. The shift that asked only the mark moved the text of another answer | 3j: for every flag that describes data (shared, stale, cached), list each function that brings that condition about. Better: ask the data |
+| A state that means "queued" and is read as "done" | `SLOT_STATE_DONE_PROMPT` says that the whole prompt is in the batch. The server decodes a full batch in parts, and gave the second answer its copy after the first part | 5, 3f: for every check of a state after a decode, split the batch at each token before that point |
+| Something held by work that only waits | A slot with a new request kept the text of the earlier one until the request started. Nobody could free it: the server cleared slots without a request, and paused requests that run | 3f, 3i: for each state of a request, list what it holds and who can take it back when it is needed. Fill the resource while requests are in every state |
+| Tests with one or two requests at a time | Three defects that need several requests at once (a batch decoded in parts, old text in waiting slots, cells that two answers share) passed the whole server suite, upstream's too | 3f, 8: run many mixed requests on a cache that is too small, and check two things: nobody gets an error that is not their own fault, and every answer is the one that the same text gets alone (`test_many_requests.py`). The test fails if nothing was crowded. Run it on upstream's server too, to tell whose defect it is |
+| A change that is applied again on every pass | Each shift multiplied the cached keys by the RoPE magnitude factor, which they already had | 3c, 3k: for data that is changed in place, apply the operation three times, and there and back again, and compare with data that was never touched |
+| A test whose parameters hide the defect | Upstream's test for shifts scaled the positions linearly, where the factor of the row above is 1. It passes on the faulty code in all 123 cases | 7, 7c: for every factor, offset and count in the code under test, one case in which a wrong formula gives another result: not 0, not 1, not the default. Then break the formula and see the test fail |
+| A test that only a disabled workflow runs | Upstream starts its tests for shifts, several devices, fused operations and threads from its workflows. The fork disables them, so nothing ran these tests here | B7: compare the commands in upstream's workflows and `ci/run.sh` with the gates of the fork |
+| A documented error that no request ever got | The README promised 501 for models that cannot be compacted. Two kinds of memory got 500 from an earlier check | 1b, 8: get every documented error code with a real request, for each reason in the list |
+| A fallback that is no longer reached | After a fix let more requests go on from their live state, the tests of damaged checkpoints passed without loading a checkpoint | 7, 8: a test of a fallback shows that it got there (a counter, a line in the log). After a change that makes a path rarer, look for the tests that depended on it |
+| Two runs that share a file name | `test-llama-archs` numbered its temporary files from 0 in each process. Two of them at the same time read each other's models | 7: start every test twice at the same time |
+| A break that was called harmless | All tests passed on a server that kept the name of a slot after a load from the prompt cache. The self-review noted that the next launch renames the slot anyway. A request for several answers can fail before that launch, and then the slot has somebody else's conversation under the old name | 7c: every caller and every early return between the broken line and the line that is said to hide it. Then a test for the way that remains |
+| A filtered log that hides the failure | The output of a build was searched for "error". "No rule to make target" did not match, and the old binary was tested | 7: use the exit code of the command, not of the filter behind it, and check that the binary is newer than the change |
 
 ### Repository contracts (section 12)
 
@@ -856,6 +878,7 @@ Each hazard class below has caused a real bug in this fork (details in `docs/BUG
 - `llama-server` CLI flags and `--version` output, read by launchers that locate and start the binary
 - saved state and slot files: format and compatibility across versions
 - GGUF metadata read by fork code
+- the C API in `include/` and `ggml/include/`, for programs that link the library. They are compiled with a copy of the headers, so a struct that changed breaks them without an error message
 
 ### Build and gates
 
@@ -902,6 +925,7 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
   - work that moves to another thread (`yield_to_queue()` answers some server tasks during a decode): check what fork code in it reads
   - upstream features that start to use an operation which the fork extended but rarely ran (prompt sharing between slots calls `seq_cp` on any slot)
   - enum insertions that change `switch` coverage
+  - a field added to a public struct (`git diff $MB <upstream parent> -- include ggml/include`): the build here is fine, but a program outside the repository that was compiled with the older header crashes. 2026-12-28: `type_act` in `llama_context_params`, and the probes of an acceptance suite with its own copy of `llama.h` stopped with a segmentation fault at their first context. Name the change in docs/UPSTREAM-SYNC.md, and before blaming the code, compile the probe with the current header
 - Header-level changes to check against fork code: `git diff -U0 $MB <upstream parent> -- 'src/*.h' 'common/*.h' 'tools/server/*.h'`
 - Layer-count and recurrence uses in fork-only files, each checked for meaning (all layers, or layers excluding MTP/nextn):
   `git grep -nE '[.>]n_layer(_all)?[^a-zA-Z0-9_]|[.>]is_recurrent[(]|[.>]is_recr[(]' <merge SHA> -- 'src/*compact*' 'tests/*compact*'`
@@ -909,10 +933,11 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
 - Do not use `\b` in `git grep -E` patterns: on macOS it silently matches nothing. Test every audit pattern against a sample that must match before trusting an empty result.
 
 ### B6. Fork-local fixes
-- For each entry in `docs/UPSTREAM-SYNC.md` under "Upstream Issues Fixed Locally", check whether upstream has fixed it since:
+- For each entry in `docs/UPSTREAM-SYNC.md` under "Upstream Issues Fixed Locally" and "Upstream Defects Fixed Locally", check whether upstream has fixed it since:
   - if yes, reconcile: drop ours, or prove the two fixes compose
   - if no, prove our fix still applies to the new code structure and its regression test still exercises it (7c)
 - For each entry, find the production code that calls the fix. Undo the fix there: its test must fail. A unit test of a helper passes even when nothing calls the helper.
+- For each entry that upstream has not fixed, and before writing a new local fix, search upstream's issues and open pull requests. If a pull request fixes the same defect, build its test against the fork and run it: a failure is a finding against the fork's fix until explained. Prefer the code of the pull request, so that the next merge is clean. Search with single words (`gh api -X GET search/issues -f q='seq_keep stream repo:ggml-org/llama.cpp'`): `gh search` takes several words in one argument for a phrase and finds nothing. An empty result counts only if the same search finds something known.
 
 ### B7. Runtime-only gates (all mandatory)
 - Full build of all targets with `LLAMA_FATAL_WARNINGS=ON`
@@ -921,6 +946,7 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
 - `ctest --test-dir build -L model -E 'perf|longctx|workload' --output-on-failure`: the failing set equals the known-failure table below, signatures included
 - The tests that take their model from the environment (`common_get_model_or_exit()`: `test-backend-sampler`, `test-autorelease`, `test-model-load-cancel`) exit 0 without it. Run them with `LLAMACPP_TEST_MODELFILE=<stories15M-q4_0.gguf>` too, and compare with the known-failure table
 - Flash-attention compacted path: `USE_FLASH=1 ./build/bin/test-kv-compact-quality -m <model> -c 2048`. The non-flash tests do not cover it.
+- The tests that upstream runs only from its workflows, which the fork disables: the list with commands is in docs/UPSTREAM-SYNC.md (Tests That Only Upstream's Workflows Run). Look for new ones: `grep -hE '/bin/test-' .github/workflows/*.disabled ci/run.sh | sort -u`.
 - Vocab files are real files, not git-LFS pointers: `grep -rl '^version https://git-lfs' models/ggml-vocabs/` prints nothing. Fetch each hit from `https://huggingface.co/ggml-org/vocabs/resolve/main/<path>`.
 
 ### B8. CI workflow audit
@@ -942,19 +968,29 @@ This applies to every merge of upstream llama.cpp into this fork. Review the mer
   3. every fork-owned file whose build or tests changed: TRACED
   4. all other upstream-only code: BUILD/TEST ONLY
 
-### Known test failures (as of the 2026-12-26 sync)
+### Known test failures (as of the 2026-12-28 sync)
 
 Update this table in the same commit that changes it, with proof of origin (for example, a worktree build of pure upstream or of the pre-merge fork).
 
 | Test | Signature | Origin |
 |------|-----------|--------|
-| `test-backend-sampler`, only with `LLAMACPP_TEST_MODELFILE` set to stories15M-q4_0 | `sampled token = 4755, expected = 2787`, `tests/test-backend-sampler.cpp:905: GGML_ASSERT(backend_token == bias_token) failed` | Upstream's test expects a token with a bias of +10 to be sampled with seed 88; its probability is 0.32. The same on the published `660f7c105` (`build/` of 2026-12-24) and on the candidate, found by the reviewer. docs/UPSTREAM-SYNC.md, Open Upstream Bugs |
+| `test-backend-sampler`, only with `LLAMACPP_TEST_MODELFILE` set to stories15M-q4_0 | `sampled token = 4755, expected = 2787`, `tests/test-backend-sampler.cpp:906: GGML_ASSERT(backend_token == bias_token) failed` | Upstream's test expects a token with a bias of +10 to be sampled with seed 88; its probability is 0.32. The same on the published `660f7c105` (`build/` of 2026-12-24) and on the candidate, found by the reviewer. docs/UPSTREAM-SYNC.md, Open Upstream Bugs |
+| `test_systemone.py::test_systemone_audio_then_text_no_realloc[lfm2-d1-omni]`, on Metal only | `ggml_backend_sched_on_realloc: unexpected graph reallocation (graph size = 444, nodes = 444, leafs = 82), debug_realloc = 1`, and the server stops | Only with `GGML_SCHED_DEBUG_REALLOC=1`, which the test sets. The same on `5a9e29e87` and on an unmodified build of upstream's `6a1e889f7`. docs/UPSTREAM-SYNC.md, Open Upstream Bugs |
 
 No other. The four compaction failures listed after the 2026-12 sync were fixed in `a74ef05a5` (docs/BUGS-AND-FIXES.md): two tests asserted outdated behavior (`test-kv-compacted-prefix-pack`, `test-kv-compact-quality-gate`), and two exposed fork bugs (`test-kv-compact-quality-multi`: the next decode refused after compacting a whole prompt; `test-kv-compact-parallel-slots`: reclaim refused on a shared cache).
 
 ---
 
 ## CHANGE LOG
+
+**2026-12-28**, after the work on slot ownership and on the compaction methods that decode, and after a regression of `353a22f1c` that two reviews had missed:
+- Appendix A: hazard rows for an address that is taken for an identity, a helper that decodes in a context that is in use, a parameter that becomes another value, a result that repeats the request, an observer that changes how the work runs, a test that talks to another server, a cleanup that takes too much, and a local fix that nobody compared with upstream's.
+- Appendix A, after many requests at once had found three defects that every other test missed: a mark that only some of the writers set, a state that means "queued", something held by work that only waits, tests with one or two requests at a time, a change that is applied again on every pass, a test whose parameters hide the defect, a test that only a disabled workflow runs, a documented error that no request ever got, a fallback that is no longer reached, two runs that share a file name, a break that was called harmless, and a filtered log that hides the failure.
+- 7c: a break that no test catches is a finding until a trace over every caller shows that it changes nothing, and breaks are reported from the output of the run.
+- B6: the tests of upstream's open pull requests run against the fork's own fixes.
+- B7: the tests that upstream runs only from its workflows.
+- B5 and the repository contracts: public structs, for programs outside the repository that link the library.
+- Known test failures: the audio test of `/v1/systemone` on Metal.
 
 **2026-12-26**, after the independent review of `996427333` (findings R1 and R2, which the self-review of 2026-12-25 had missed):
 - Appendix A: hazard rows for "nothing" tested only with empty things, a check before a write that is taken for the write, and a note kept by name that belongs to a state.
