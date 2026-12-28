@@ -8,7 +8,9 @@
 //   3. the same holds for a whole context, which replaces all sequences;
 //   4. a load that fails leaves the sequence as it was, or empty: in all parts of an iSWA or a hybrid memory, which load one
 //      after the other. The same holds for a file that is cut off;
-//   5. a K-shift or a copy to another stream that waits for the next decode runs before a state is saved or loaded.
+//   5. a checkpoint, which has only the sliding window or the recurrent state of a sequence, leaves the other parts alone when it
+//      fails, so that an older checkpoint still fits them;
+//   6. a K-shift or a copy to another stream that waits for the next decode runs before a state is saved or loaded.
 //
 // usage: test-kv-compact-state-load <model>...
 
@@ -163,6 +165,18 @@ bool same(const logits & a, const logits & b, tolerance & tol) {
     }
     tol.largest = std::max(tol.largest, diff/scale);
     return diff <= tol.limit*scale;
+}
+
+// where to cut off a state: at the header and the first cells, at the end (the compacted tokens, or the last part of the
+// memory), and anywhere
+std::set<size_t> cuts_of(size_t size, size_t n) {
+    std::set<size_t> cuts;
+    for (size_t i = 0; i < n; ++i) {
+        cuts.insert(std::min(i, size - 1));
+        cuts.insert(size - 1 - std::min(i, size - 1));
+        cuts.insert((size - 1)*i/n);
+    }
+    return cuts;
 }
 
 void check_load(llama_model * model, bool unified) {
@@ -335,15 +349,6 @@ void check_failed_load(llama_model * model, bool unified) {
             }
 
             // a state that is cut off
-            const auto cuts_of = [](size_t size, size_t n) {
-                std::set<size_t> cuts;
-                for (size_t i = 0; i < n; ++i) {
-                    cuts.insert(std::min(i, size - 1)); // the header and the first cells
-                    cuts.insert(size - 1 - i);          // the end: the compacted tokens, or the last part of the memory
-                    cuts.insert((size - 1)*i/n);        // anywhere
-                }
-                return cuts;
-            };
             const auto check_cuts = [&](const char * kind, const std::set<size_t> & cuts, const std::function<bool(size_t)> & load_cut, const std::function<int()> & left) {
                 int n_bad = 0;
                 for (const size_t cut : cuts) {
@@ -376,6 +381,54 @@ void check_failed_load(llama_model * model, bool unified) {
         }
     }
     std::remove(file.c_str());
+}
+
+// a checkpoint that cannot be loaded, then an older one that can: the server goes back in this way to the last token that a
+// prompt shares with the one before it
+void check_failed_checkpoint(llama_model * model, bool unified) {
+    const llama_state_seq_flags partial = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+
+    for (const content & src : contents) {
+        if (src.n_tokens == 0 || src.copy || skip(src)) {
+            continue;
+        }
+        const int n = src.n_tokens;
+
+        llama_context_ptr ctx = make_ctx(model, unified);
+        const auto filled = [&]() {
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            fill(ctx.get(), 0, 2, contents[1]);
+            fill(ctx.get(), 1, 0, src);
+        };
+        filled();
+        const logits ref_other = decode(ctx.get(), 0, 2, contents[1].n_tokens, 1);
+        const logits ref       = decode(ctx.get(), 1, 0, n, 3);
+
+        filled();
+        const bytes older = save(ctx.get(), 1, partial);
+        GGML_ASSERT(!decode(ctx.get(), 1, 0, n, 8).empty());
+        const bytes newer = save(ctx.get(), 1, partial);
+        const bytes all   = save_all(ctx.get());
+
+        const auto go_back = [&]() {
+            return load(ctx.get(), 1, older, partial) && llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, n, -1) &&
+                   same(decode(ctx.get(), 1, 0, n, 3), ref, to_source) &&
+                   same(decode(ctx.get(), 0, 2, contents[1].n_tokens, 1), ref_other, to_source);
+        };
+        check(go_back(), std::string(src.name) + ", back to a checkpoint");
+
+        int n_bad = 0;
+        const std::set<size_t> cuts = cuts_of(newer.size(), 12);
+        for (const size_t cut : cuts) {
+            GGML_ASSERT(llama_state_set_data(ctx.get(), all.data(), all.size()) == all.size());
+            const bool loaded = llama_state_seq_set_data_ext(ctx.get(), newer.data(), cut, 1, partial) != 0;
+            if ((loaded || !go_back()) && n_bad++ == 0) {
+                std::printf("  the first bad cut is at %zu of %zu\n", cut, newer.size());
+            }
+        }
+        check(n_bad == 0, std::string(src.name) + ", a checkpoint that is cut off, then back to an older one (" + std::to_string(n_bad) + " of " +
+              std::to_string(cuts.size()) + " are wrong)");
+    }
 }
 
 // llama_memory_seq_add() and a copy to another stream change K and V with the next decode. A state that is saved before it
@@ -535,6 +588,7 @@ int main(int argc, char ** argv) {
             check_load_all(model.get(), unified);
             check_pending(model.get(), unified);
             check_failed_load(model_cpu.get(), unified);
+            check_failed_checkpoint(model_cpu.get(), unified);
             if (unified) {
                 check_failed_save(model.get());
             }

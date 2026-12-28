@@ -4817,27 +4817,6 @@ void llama_context::state_settle() {
     synchronize();
 }
 
-// A memory can have several parts, which load one after the other. If one fails, the sequence is removed from all of them,
-// also if the state has only some of the parts (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY): the others would not fit the part that
-// is gone
-void llama_context::state_read_memory(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    state_settle();
-
-    try {
-        memory->state_read(io, seq_id, flags);
-    } catch (...) {
-        // a KV cache alone does that itself, and changes nothing if the state is not for it
-        if (dynamic_cast<llama_kv_cache *>(memory.get()) == nullptr) {
-            if (seq_id == -1) {
-                memory->clear(true);
-            } else {
-                memory->seq_rm(seq_id, -1, -1);
-            }
-        }
-        throw;
-    }
-}
-
 size_t llama_context::state_read_data(llama_io_read_i & io) {
     LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
 
@@ -4858,7 +4837,8 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
-        state_read_memory(io, -1, LLAMA_STATE_SEQ_FLAGS_NONE);
+        state_settle();
+        memory->state_read(io);
     }
 
     return io.n_bytes();
@@ -4875,7 +4855,8 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
-        state_read_memory(io, seq_id, flags);
+        state_settle();
+        memory->state_read(io, seq_id, flags);
     }
 
     return io.n_bytes();

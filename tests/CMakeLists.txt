@@ -316,13 +316,17 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_REQUIRED generate-models
     )
 
-    # a state load replaces live cells and compacted tokens together: plain, iSWA, hybrid and hybrid iSWA caches
+    # a state load replaces live cells and compacted tokens together: plain, iSWA, hybrid and hybrid iSWA caches. A load that
+    # fails leaves no part of its state, in every kind of memory: also DSA, DSA iSWA, MSA, DeepSeek V4, hybrid with an indexer
+    # and recurrent
     llama_build(test-kv-compact-state-load.cpp)
     target_include_directories(test-kv-compact-state-load PRIVATE ${PROJECT_SOURCE_DIR})
     llama_test(
         test-kv-compact-state-load
         LABEL main
         ARGS "${MODEL_DIR}/llama-dense.gguf" "${MODEL_DIR}/gemma3-dense.gguf" "${MODEL_DIR}/qwen35-dense.gguf" "${MODEL_DIR}/lfm3-dense.gguf"
+             "${MODEL_DIR}/deepseek32-moe.gguf" "${MODEL_DIR}/dots3note-moe.gguf" "${MODEL_DIR}/minimax-m3-moe.gguf"
+             "${MODEL_DIR}/deepseek4-moe.gguf" "${MODEL_DIR}/qwen4exp-moe.gguf" "${MODEL_DIR}/mamba-dense.gguf"
     )
     set_tests_properties(test-kv-compact-state-load PROPERTIES
         FIXTURES_REQUIRED generate-models
