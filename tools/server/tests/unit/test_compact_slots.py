@@ -1,8 +1,10 @@
 """A compacted slot next to the server features that copy, pause or save the state of a slot."""
 import math
 import os
+import re
 import shutil
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -26,6 +28,7 @@ def create_server():
     server.server_slots = True
     server.server_metrics = True
     server.endpoint_compact = True
+    server.slot_save_path = tempfile.gettempdir()  # for the slot actions
     server.debug = True
     fd, server.log_path = tempfile.mkstemp(suffix=".log")
     os.close(fd)
@@ -34,7 +37,7 @@ def create_server():
     os.remove(server.log_path)
 
 
-# the model has 512 tokens, the first N_SAME tokens do not depend on the seed
+# the vocabulary has 512 tokens, the first N_SAME tokens do not depend on the seed
 def make_prompt(seed: int, n_own: int = N_OWN) -> list[int]:
     same = [10 + (i * 7) % 200 for i in range(N_SAME)]
     own  = [300 + (i * seed + seed) % 200 for i in range(n_own)]
@@ -77,8 +80,20 @@ def get_metric(name: str) -> float:
 
 
 def read_log() -> str:
-    with open(server.log_path, encoding="utf-8", errors="replace") as f:
-        return f.read()
+    """Everything that the server has logged up to now. It writes the log in a thread of its own, so the last lines can come
+    later. The error of a request for a slot that does not exist is logged after all of them."""
+    def read() -> str:
+        with open(server.log_path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    n_errors = read().count("Invalid slot ID")
+    assert server.make_request("POST", "/slots/99?action=erase").status_code == 400
+    for _ in range(200):
+        log = read()
+        if log.count("Invalid slot ID") > n_errors:
+            return log
+        time.sleep(0.05)
+    raise AssertionError("the server does not write its log")
 
 
 @pytest.mark.parametrize("compacted", [False, True])
@@ -313,3 +328,203 @@ def test_hybrid_slot_counts_positions(tmp_path):
     res = server.make_request("POST", "/slots/0?action=restore", data={"filename": "hybrid.bin"})
     assert res.status_code == 200 and res.body["n_restored"] == n
     assert kv() == after
+
+
+@pytest.mark.parametrize("pooling", ["none", "mean", "cls", "last"])
+def test_embeddings_next_to_a_compacted_slot(pooling: str):
+    """An embedding request never reads the compacted tokens: not those of the slot next to it, which can share a cache with it,
+    and not those of the chat that had its slot before. The chat goes on as if the embedding request was not there."""
+    global server
+    server.server_embeddings = True
+    server.pooling = pooling
+    server.n_batch = server.n_ubatch = 512
+    server.cache_ram = 0  # so a chat only finds what is in its slot
+    server.start()
+    prompt = make_prompt(3)
+    # some of them start with the prompt of the chat
+    inputs = [{"content": prompt + [7, 8, 9]}, {"content": prompt}, {"content": make_prompt(5)}]
+    if pooling != "none":
+        inputs.append({"content": prompt, "pool_groups": [[[0, 40]], [[100, 200], [250, 290]]]})
+
+    def embed(data):
+        res = server.make_request("POST", "/embedding", data={**data, "embd_normalize": -1})
+        assert res.status_code == 200, res.body
+        return res.body[0]["embedding"]
+
+    want = [embed(data) for data in inputs]
+
+    def check(i: int):
+        out = embed(inputs[i])
+        assert len(out) == len(want[i])
+        for a, b in zip(out, want[i]):
+            assert max(abs(x - y) for x, y in zip(a, b)) < 0.01 * max(abs(y) for y in b)
+
+    def compacted_chat():
+        """slot 1 is used last, so the next request without a slot takes slot 0"""
+        complete(prompt, id_slot=0, cache_prompt=False, n_predict=0)
+        compact(0)
+        complete([1], id_slot=1, cache_prompt=False, n_predict=0)
+
+    compacted_chat()
+    reference = complete(prompt + [7, 8, 9], id_slot=0, n_predict=200)["tokens"]
+    # the replaced tokens matter for this chat, otherwise the checks below prove nothing
+    assert reference != complete(prompt + [7, 8, 9], id_slot=1, n_predict=200, cache_prompt=False)["tokens"]
+
+    # the chat is running: the embedding requests take the other slot
+    n = 0
+    while n < 2 * len(inputs):
+        compacted_chat()
+        with ThreadPoolExecutor(1) as pool:
+            chat = pool.submit(complete, prompt + [7, 8, 9], id_slot=0, n_predict=200)
+            while get_metric("requests_processing") == 0 and not chat.done():
+                pass
+            while not chat.done():
+                check(n % len(inputs))
+                n += 1
+            assert chat.result()["tokens"] == reference
+        assert n_compacted(0) > 0
+
+    # the chat is idle: the embedding request takes its slot, and the chat does not find anything of this request there
+    for i in range(len(inputs)):
+        compacted_chat()
+        check(i)
+        assert n_compacted(0) == 0
+        assert complete(prompt + [7, 8, 9], id_slot=0, n_predict=0)["timings"]["cache_n"] == 0
+
+
+@pytest.mark.parametrize("model", ["small_test", "tinygemma3"])
+def test_compacted_chat_comes_back_from_the_prompt_cache(model: str):
+    """Two chats with the same long system prompt take turns in one slot, on a hybrid model and on one with a sliding window.
+    More than half of the first chat stays in the slot, so only its last user message, which the second chat does not have,
+    tells the server to save it. It comes back with its compacted tokens and goes on as if the other chat was never there."""
+    global server
+    preset = getattr(ServerPreset, model)()
+    server.model_hf_repo = preset.model_hf_repo
+    server.model_hf_file = preset.model_hf_file
+    server.n_slots = 1
+    server.n_ctx = 4096
+    server.n_batch = server.n_ubatch = 512
+    server.jinja = True
+    server.start()
+    system = "One day a little girl went to the park with her mom and saw a big red ball. " * 50
+    first  = "The first story is about a happy dog. " + "The dog liked to run and jump and play in the sun all day long. " * 40
+    second = "The other story is about a sad cat. " + "The cat did not want to go home and hid under the old green bed. " * 40
+
+    def chat(*messages: str):
+        res = server.make_request("POST", "/v1/chat/completions", data={
+            "messages": [{"role": "system", "content": system}] +
+                        [{"role": ["user", "assistant"][i % 2], "content": text} for i, text in enumerate(messages)],
+            "max_tokens": 16,
+            "ignore_eos": True,
+            "logprobs": True,
+        })
+        assert res.status_code == 200, res.body
+        choice = res.body["choices"][0]
+        logprobs = [token["logprob"] for token in choice["logprobs"]["content"]]
+        return choice["message"]["content"], logprobs, res.body["timings"]["cache_n"], n_compacted(0)
+
+    def two_turns(compacted: bool, other: bool):
+        assert server.make_request("POST", "/slots/0?action=erase").status_code == 200
+        answer, _, n_cached, _ = chat(first)
+        assert n_cached == 0
+        if compacted:
+            compact(0)
+        if other:
+            chat(second)
+            f_keep = float(re.findall(r"f_keep = ([0-9.]+)\n", read_log())[-1])
+            assert 0.5 < f_keep < 0.8, "this chat is saved by another rule, or not at all"
+        return chat(first, answer, "And then?")
+
+    def max_diff(a: list[float], b: list[float]) -> float:
+        assert len(a) == len(b) == 16
+        return max(abs(x - y) for x, y in zip(a, b))
+
+    # the last one fills the prompt cache
+    full  = two_turns(compacted=False, other=False)
+    alone = two_turns(compacted=True,  other=False)
+    again = two_turns(compacted=True,  other=True)
+    assert alone[2] > 1500 and alone[3] > 1500
+    assert (again[0], again[2], again[3]) == (alone[0], alone[2], alone[3])
+    assert max_diff(again[1], alone[1]) < 1e-3
+    # the replaced tokens matter for this chat, otherwise the check above proves nothing
+    assert max_diff(full[1], alone[1]) > 1e-2
+
+
+def test_decisions_and_compacted_slots():
+    """A decision is an answer about its whole prompt, not the next turn of a chat. It does not continue from compacted tokens,
+    not even its own ones: those that are in its slot, those that come back from the prompt cache, and those of a chat in
+    the slot next to it do not change the answer."""
+    global server
+    preset = ServerPreset.tinydecision("granite-switch")  # makes decisions and text
+    server.model_hf_repo = preset.model_hf_repo
+    server.model_hf_file = None
+    server.n_ctx = 4096
+    server.n_batch = server.n_ubatch = 1024
+    server.cache_ram = 100  # not on by default for this kind of model
+    server.start()
+
+    def decide(ticket: str) -> tuple[list[float], int]:
+        """the probabilities and the number of prompt tokens that were not computed"""
+        n_cached = get_metric("prompt_tokens_cached_total")
+        res = server.make_request("POST", "/v1/systemone", data={
+            "state": ticket * 20,
+            "questions": {"route": {"type": "choice", "instructions": "Which team should handle this?",
+                                    "criteria": {"billing": "payments and refunds", "shipping": None, "technical": None}}},
+        })
+        assert res.status_code == 200, res.body
+        return list(res.body["answers"]["route"]["probabilities"].values()), int(get_metric("prompt_tokens_cached_total") - n_cached)
+
+    def slot_of_last_task() -> int:
+        res = server.make_request("GET", "/slots")
+        assert res.status_code == 200
+        return max(res.body, key=lambda slot: slot.get("id_task", -1))["id"]
+
+    def assert_same(result, want, n_cached: int = 0):
+        assert max(abs(a - b) for a, b in zip(result[0], want[0])) < 1e-5
+        assert result[1] == n_cached
+
+    ticket = "I was charged twice for my order last week and nobody has replied. "
+    want = decide(ticket)
+    assert want[1] == 0
+    n_shared = decide(ticket)[1]
+    assert n_shared > 400, "a decision reuses its prompt if the slot is not compacted"
+
+    # its own prompt, compacted
+    id_slot = slot_of_last_task()
+    compact(id_slot)
+    assert_same(decide(ticket), want)
+    assert slot_of_last_task() == id_slot and n_compacted(id_slot) == 0
+    assert_same(decide(ticket), want, n_shared)
+
+    # the same from the prompt cache: other prompts take both slots in between
+    compact(id_slot)
+    for i in range(2):
+        complete(make_prompt(3 + 2 * i), id_slot=i, n_predict=0)
+    assert "saving prompt with length" in read_log()
+    assert_same(decide(ticket), want)
+    assert n_compacted(slot_of_last_task()) == 0
+
+    # a compacted chat runs in the slot next to it
+    prompt = make_prompt(3)
+
+    def compacted_chat():
+        complete(prompt, id_slot=0, cache_prompt=False, n_predict=0)
+        compact(0)
+
+    compacted_chat()
+    reference = complete(prompt + [7, 8, 9], id_slot=0, n_predict=300)["tokens"]
+    tickets = [ticket, "The app crashes every time I open the settings page. "]
+    alone = [want[0], decide(tickets[1])[0]]
+    n = 0
+    while n < 6:
+        compacted_chat()
+        with ThreadPoolExecutor(1) as pool:
+            chat = pool.submit(complete, prompt + [7, 8, 9], id_slot=0, n_predict=300)
+            while get_metric("requests_processing") == 0 and not chat.done():
+                pass
+            while not chat.done():
+                probs, _ = decide(tickets[n % 2])
+                assert max(abs(a - b) for a, b in zip(probs, alone[n % 2])) < 1e-4
+                n += 1
+            assert chat.result()["tokens"] == reference
+        assert n_compacted(0) > 0

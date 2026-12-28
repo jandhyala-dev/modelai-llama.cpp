@@ -2769,6 +2769,13 @@ private:
 
         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
 
+        // fork (modelai): a decision is an answer about its whole prompt, not the next turn of a chat. Only the positions of its
+        // outputs are always evaluated, so on a compacted prefix it could read a lossy copy of its own question
+        if (task.type == SERVER_TASK_TYPE_DECISION && slot.is_compacted()) {
+            SLT_INF(slot, "%s", "the slot is compacted, computing the whole prompt of the decision\n");
+            slot.prompt_clear();
+        }
+
         if (task.type == SERVER_TASK_TYPE_TTS) {
             GGML_ASSERT(has_cap_tts()); // should already checked in route handler
             if (!slot.tts.is_supported()) {
