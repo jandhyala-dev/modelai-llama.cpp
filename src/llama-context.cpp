@@ -1361,7 +1361,7 @@ void llama_context::sched_reserve() {
                 // [TAG_RESERVE_DIAG_DECAY]
                 // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
                 // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
-                gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
+                gf = graph_reserve(n_tokens_all_streams(n_tokens), 1, n_outputs_pp, mctx.get(), model.no_alloc());
                 break;
             default:
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
@@ -1406,6 +1406,14 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+}
+
+// fork (modelai): the graph that is reserved has all streams of the cache, and each of them has as many tokens. For a ubatch with a
+// single sequence they have to be a multiple of the number of streams: with fewer, the plan has no room for the last ones, and the
+// graph of Kimi Linear cannot be built
+uint32_t llama_context::n_tokens_all_streams(uint32_t n_tokens) const {
+    const uint32_t n_stream = cparams.kv_unified ? 1 : cparams.n_seq_max;
+    return (n_tokens + n_stream - 1)/n_stream*n_stream;
 }
 
 void llama_context::synchronize() {

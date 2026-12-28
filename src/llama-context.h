@@ -353,6 +353,9 @@ private:
     // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
     std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);
 
+    // fork (modelai): n_tokens rounded up, so that every stream of the cache can have as many in a reserved graph
+    uint32_t n_tokens_all_streams(uint32_t n_tokens) const;
+
     // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
     llama_context * sched_shared_parent() const;
 

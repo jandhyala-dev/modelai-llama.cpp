@@ -373,7 +373,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS "${MODEL_DIR}/llama-dense.gguf" "${MODEL_DIR}/gemma3-dense.gguf" "${MODEL_DIR}/qwen35-dense.gguf" "${MODEL_DIR}/nemotron_h-dense.gguf"
              "${MODEL_DIR}/jamba-dense.gguf" "${MODEL_DIR}/lfm3-dense.gguf" "${MODEL_DIR}/inkling2-moe.gguf" "${MODEL_DIR}/qwen4exp-dense-no-ple.gguf"
              "${MODEL_DIR}/mamba2-dense.gguf" "${MODEL_DIR}/deepseek4-moe.gguf" "${MODEL_DIR}/deepseek41-moe.gguf" "${MODEL_DIR}/deepseek32-moe.gguf"
-             "${MODEL_DIR}/dots3note-moe.gguf" "${MODEL_DIR}/minimax-m3-moe.gguf"
+             "${MODEL_DIR}/dots3note-moe.gguf" "${MODEL_DIR}/minimax-m3-moe.gguf" "${MODEL_DIR}/kimi-linear-moe.gguf" "${MODEL_DIR}/minimax-01-moe.gguf"
     )
     set_tests_properties(test-seq-cp PROPERTIES
         FIXTURES_REQUIRED generate-models
