@@ -1269,6 +1269,8 @@ struct ggml_backend_sched {
     int graph_size;
     int prev_graph_size;
 
+    bool plan_changed; // fork (modelai): since the last graph was allocated, see ggml_backend_sched_plan_use
+
     size_t nodes_capacity; // size of node_backend_ids, leaf_backend_ids and their prev_ copies
 
     int debug_realloc;
@@ -2207,6 +2209,15 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         }
     }
 
+    // fork (modelai): the last graph can still compute, and the tensors of this one can be in other places
+    if (sched->plan_changed) {
+        sched->plan_changed = false;
+        // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
+        for (int i = 0; i < sched->n_backends; i++) {
+            ggml_backend_synchronize(sched->backends[i]);
+        }
+    }
+
     // allocate graph
     if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
 #ifndef NDEBUG
@@ -2690,6 +2701,48 @@ ggml_backend_sched_t ggml_backend_sched_new_child(
     sched->galloc = ggml_gallocr_new_child(parent->galloc);
 
     return sched;
+}
+
+void ggml_backend_sched_set_keep_sizes(ggml_backend_sched_t sched, bool keep_sizes) {
+    GGML_ASSERT(sched);
+    ggml_gallocr_set_keep_sizes(sched->galloc, keep_sizes);
+}
+
+struct ggml_backend_sched_plan {
+    ggml_gallocr_plan_t galloc;
+    std::vector<int> node_backend_ids;
+    std::vector<int> leaf_backend_ids;
+};
+
+ggml_backend_sched_plan_t ggml_backend_sched_plan_save(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    return new ggml_backend_sched_plan {
+        /* .galloc           = */ ggml_gallocr_plan_save(sched->galloc),
+        /* .node_backend_ids = */ { sched->node_backend_ids, sched->node_backend_ids + sched->graph.n_nodes },
+        /* .leaf_backend_ids = */ { sched->leaf_backend_ids, sched->leaf_backend_ids + sched->graph.n_leafs },
+    };
+}
+
+void ggml_backend_sched_plan_use(ggml_backend_sched_t sched, ggml_backend_sched_plan_t plan) {
+    GGML_ASSERT(sched && plan);
+    if (ggml_gallocr_plan_in_use(sched->galloc, plan->galloc)) {
+        return;
+    }
+    ggml_backend_sched_reset(sched);
+    sched->plan_changed = true;
+
+    ggml_gallocr_plan_use(sched->galloc, plan->galloc);
+    // the split of the next graph makes them the previous ones, and compares
+    std::copy(plan->node_backend_ids.begin(), plan->node_backend_ids.end(), sched->node_backend_ids);
+    std::copy(plan->leaf_backend_ids.begin(), plan->leaf_backend_ids.end(), sched->leaf_backend_ids);
+}
+
+void ggml_backend_sched_plan_free(ggml_backend_sched_plan_t plan) {
+    if (plan == nullptr) {
+        return;
+    }
+    ggml_gallocr_plan_free(plan->galloc);
+    delete plan;
 }
 
 bool ggml_backend_sched_can_reuse(ggml_backend_sched_t sched) {

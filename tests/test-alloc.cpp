@@ -1426,6 +1426,220 @@ static ggml_backend_sched_ptr make_child_sched(ggml_backend_sched_t parent, ggml
     return ggml_backend_sched_ptr(ggml_backend_sched_new_child(parent, &backend, &buft, 1, 16, false, false));
 }
 
+static int test_n_allocs = 0;
+
+static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer_counted(ggml_backend_buffer_type_t buft, size_t size) {
+    test_n_allocs++;
+    return dummy_backend_buffer_type_alloc_buffer(buft, size);
+}
+
+// fork (modelai): with keep_sizes no chunk shrinks when another one grows, so that two kinds of graphs fit in turn
+static void test_reallocation_keep_sizes() {
+    for (const bool keep : { false, true }) {
+        dummy_backend backend = dummy_backend_init(32, /*align*/ 4);
+        backend.buffer_type.iface.alloc_buffer = dummy_backend_buffer_type_alloc_buffer_counted;
+
+        ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+        ggml_gallocr_set_keep_sizes(galloc.get(), keep);
+
+        // the second input does not fit behind the first one: each has its own chunk. Returns the number of allocations
+        const auto alloc = [&](size_t size_0, size_t size_1) {
+            const int n_before = test_n_allocs;
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x[3];
+            x[0] = make_input_with_size(ctx, size_0);
+            x[1] = make_input_with_size(ctx, size_1);
+            x[2] = ggml_add(ctx, ggml_view_1d(ctx, x[0], 1, 0), ggml_view_1d(ctx, x[1], 1, 0));
+            assign_names(ctx);
+            ggml_set_output(x[2]);
+            ggml_build_forward_expand(graph, x[2]);
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+            check_all_allocated(graph);
+            GGML_ASSERT(x[0]->buffer != x[1]->buffer);
+            GGML_ASSERT(backend.context->buffers.size() == 2);
+            return test_n_allocs - n_before;
+        };
+
+        GGML_ASSERT(alloc(28, 12) == 2);
+        GGML_ASSERT(alloc(20, 24) == 2);
+        const size_t size = backend.context->allocated_total();
+        // the first graph again, then the second one
+        GGML_ASSERT(alloc(28, 12) == (keep ? 0 : 2));
+        GGML_ASSERT(alloc(20, 24) == (keep ? 0 : 2));
+        GGML_ASSERT(backend.context->allocated_total() == size);
+    }
+}
+
+// Tensors that are large for any number of tokens, and q, which grows with it. In the plan of a small graph q fits into the gap that
+// first leaves, so that second and third go behind everything else: it needs more memory than the plan of the largest graph
+static ggml_tensor * make_graph_with_large_tensors(ggml_context * ctx, ggml_cgraph * graph, int n_tokens) {
+    const auto add = [&](ggml_tensor * t) {
+        ggml_build_forward_expand(graph, t);
+        return t;
+    };
+    ggml_tensor * x      = make_input_1d(ctx, 1);
+    ggml_tensor * y      = make_input_1d(ctx, 1);
+    ggml_tensor * first  = add(ggml_repeat_4d(ctx, y, 8, 1, 1, 1));
+    ggml_tensor * keep   = add(ggml_sum(ctx, first));
+    ggml_tensor * q      = add(ggml_repeat_4d(ctx, x, n_tokens, 1, 1, 1));
+    ggml_tensor * second = add(ggml_repeat_4d(ctx, x, 8, 1, 1, 1));
+    ggml_tensor * sum_q  = add(ggml_sum(ctx, q));
+    ggml_tensor * third  = add(ggml_repeat_4d(ctx, x, 10, 1, 1, 1));
+    ggml_tensor * out    = ggml_add(ctx, ggml_add(ctx, ggml_sum(ctx, second), ggml_sum(ctx, third)), ggml_add(ctx, keep, sum_q));
+    ggml_set_output(out);
+    return add(out);
+}
+
+// the memory of each tensor of a graph. The buffers of the dummy backends have the same base
+static std::vector<std::pair<ggml_backend_buffer_type_t, void *>> get_places(const ggml_cgraph * graph) {
+    std::vector<std::pair<ggml_backend_buffer_type_t, void *>> res;
+    for (int i = 0; i < graph->n_leafs + graph->n_nodes; ++i) {
+        const ggml_tensor * t = i < graph->n_leafs ? graph->leafs[i] : graph->nodes[i - graph->n_leafs];
+        GGML_ASSERT(t->buffer != nullptr && t->data != nullptr);
+        res.emplace_back(ggml_backend_buffer_get_type(t->buffer), t->data);
+    }
+    return res;
+}
+
+// fork (modelai): with the saved plans of the largest graph of each kind, an allocator can alternate between the kinds, and no graph
+// needs more memory than was reserved
+static void test_saved_plans() {
+    constexpr int n_max = 10;
+
+    for (const bool save : { false, true }) {
+        dummy_backend backend = dummy_backend_init(SIZE_MAX, /*align*/ 4);
+        backend.buffer_type.iface.alloc_buffer = dummy_backend_buffer_type_alloc_buffer_counted;
+
+        ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+
+        const auto build = [](int kind, int n_tokens) {
+            test_context_with_graph res = make_context();
+            if (kind == 0) {
+                make_scale_graph(res.ctx, res.graph, n_tokens*sizeof(float));
+            } else {
+                make_graph_with_large_tensors(res.ctx, res.graph, n_tokens);
+            }
+            return res;
+        };
+
+        ggml_gallocr_plan_t plans[2] = { nullptr, nullptr };
+        decltype(get_places(nullptr)) places[2];
+        for (const int kind : { 0, 1 }) {
+            const auto g = build(kind, n_max);
+            GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), g.graph));
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g.graph));
+            places[kind] = get_places(g.graph);
+            if (save) {
+                plans[kind] = ggml_gallocr_plan_save(galloc.get());
+                GGML_ASSERT(ggml_gallocr_plan_in_use(galloc.get(), plans[kind]));
+                GGML_ASSERT(kind == 0 || !ggml_gallocr_plan_in_use(galloc.get(), plans[0]));
+            }
+        }
+        const size_t size     = backend.context->allocated_total();
+        const int    n_before = test_n_allocs;
+
+        for (int n = 1; n <= n_max; ++n) {
+            for (const int kind : { 0, 1, 1, 0, 0, 1 }) {
+                const auto g = build(kind, n);
+                if (save) {
+                    ggml_gallocr_plan_use(galloc.get(), plans[kind]);
+                }
+                GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g.graph));
+                if (save) {
+                    GGML_ASSERT(ggml_gallocr_plan_in_use(galloc.get(), plans[kind])); // the graph has no other plan
+                    GGML_ASSERT(get_places(g.graph) == places[kind]);
+                }
+                check_all_allocated(g.graph);
+                check_no_overlap(g.graph);
+            }
+        }
+        GGML_ASSERT((test_n_allocs == n_before) == save);
+        GGML_ASSERT((backend.context->allocated_total() == size) == save);
+
+        for (auto * plan : plans) {
+            ggml_gallocr_plan_free(plan);
+        }
+    }
+}
+
+static int test_n_syncs = 0;
+
+// fork (modelai): the plan of a scheduler also has the backends of the nodes, and a graph with another plan waits for the last graph
+static void test_sched_saved_plans() {
+    dummy_backend backend_0 = dummy_backend_init(SIZE_MAX, /*align*/ 4);
+    dummy_backend backend_1 = dummy_backend_init(SIZE_MAX, /*align*/ 4);
+    ggml_backend_t             backends[2] = { &backend_0.context->backend, &backend_1.context->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &backend_0.buffer_type,      &backend_1.buffer_type      };
+    for (ggml_backend_t backend : backends) {
+        backend->iface.synchronize = [](ggml_backend_t) { test_n_syncs++; };
+    }
+
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 16, false, false));
+
+    int n_planned = 0;
+    ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * n) { ++*(int *) n; }, &n_planned);
+
+    // kinds 0 and 1 have the same tensors, on different backends
+    const auto build = [&](int kind, int n_tokens) {
+        test_context_with_graph res = make_context();
+        ggml_tensor * out = kind == 2 ? make_graph_with_large_tensors(res.ctx, res.graph, n_tokens) : make_scale_graph(res.ctx, res.graph, n_tokens*sizeof(float));
+        ggml_backend_sched_reset(sched.get());
+        for (ggml_tensor * t = ggml_get_first_tensor(res.ctx); t != nullptr; t = ggml_get_next_tensor(res.ctx, t)) {
+            if (t == out || t->op == GGML_OP_NONE) {
+                ggml_backend_sched_set_tensor_backend(sched.get(), t, backends[kind == 0 ? 0 : 1]);
+            }
+        }
+        return res;
+    };
+
+    constexpr int n_max = 10;
+    ggml_backend_sched_plan_t plans[3];
+    decltype(get_places(nullptr)) places[3];
+    for (const int kind : { 0, 1, 2 }) {
+        const auto g = build(kind, n_max);
+        GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), g.graph));
+        plans[kind] = ggml_backend_sched_plan_save(sched.get());
+
+        const auto g2 = build(kind, n_max);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), g2.graph));
+        places[kind] = get_places(g2.graph);
+    }
+    GGML_ASSERT(places[0] != places[1]);
+    const size_t size = backend_0.context->allocated_total() + backend_1.context->allocated_total();
+
+    int kind_last = 2;
+    for (int n = 1; n <= n_max; ++n) {
+        for (const int kind : { 0, 1, 1, 2, 0, 0, 2, 2, 1 }) {
+            ggml_backend_sched_plan_use(sched.get(), plans[kind]);
+            const auto g = build(kind, n);
+
+            test_n_syncs = 0;
+            GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), g.graph));
+            GGML_ASSERT(test_n_syncs == (kind == kind_last ? 0 : 2));
+            check_all_allocated(g.graph);
+            check_no_overlap(g.graph);
+            GGML_ASSERT(get_places(g.graph) == places[kind]);
+            kind_last = kind;
+        }
+    }
+    GGML_ASSERT(n_planned == 0);
+    GGML_ASSERT(backend_0.context->allocated_total() + backend_1.context->allocated_total() == size);
+
+    // without its plan, a graph gets a new one
+    const auto g = build(2, 1);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), g.graph));
+    GGML_ASSERT(n_planned == 1);
+    // which is no longer the one that was saved
+    ggml_backend_sched_plan_use(sched.get(), plans[2]);
+    const auto g2 = build(2, n_max);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), g2.graph));
+    GGML_ASSERT(n_planned == 1);
+
+    for (auto * plan : plans) {
+        ggml_backend_sched_plan_free(plan);
+    }
+}
+
 static void test_sched_share_buffers() {
     dummy_backend backend = dummy_backend_init(SIZE_MAX);
     ggml_backend_t             backend_ptr = &backend.context->backend;
@@ -1556,6 +1770,60 @@ static void test_sched_share_buffers_grow_fail() {
     test_alloc_limit = SIZE_MAX;
 }
 
+// fork (modelai): a growth that fails leaves no buffer, and the next one is as large as the graph that needs it. A plan from before
+// that can place tensors behind its end
+static void test_smaller_buffer_after_grow_fail() {
+    const auto alloc = [](ggml_backend_sched_t sched, size_t size) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * out = make_scale_graph(ctx, graph, size);
+        ggml_backend_sched_reset(sched);
+        if (!ggml_backend_sched_alloc_graph(sched, graph)) {
+            return false;
+        }
+        check_all_allocated(graph);
+        check_no_overlap(graph);
+        GGML_ASSERT((uint8_t *) out->data + ggml_nbytes(out) <= alloc_base + ggml_backend_buffer_get_size(out->buffer));
+        return true;
+    };
+
+    // the plan is a saved one, the current one of another scheduler with the same buffers, or both
+    for (const bool save : { true, false }) {
+        for (const bool child : { true, false }) {
+            if (!save && !child) {
+                continue;
+            }
+            dummy_backend backend = dummy_backend_init(SIZE_MAX);
+            backend.buffer_type.iface.alloc_buffer = dummy_backend_buffer_type_alloc_buffer_limited;
+            ggml_backend_t             backend_ptr = &backend.context->backend;
+            ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+            test_alloc_limit = 128;
+
+            ggml_backend_sched_ptr sched   = make_sched(backend_ptr, buft);
+            ggml_backend_sched_ptr sched_2 = child ? make_child_sched(sched.get(), backend_ptr, buft) : nullptr;
+            ggml_backend_sched_t   other   = child ? sched_2.get() : sched.get();
+
+            GGML_ASSERT(alloc(sched.get(), 64));
+            ggml_backend_sched_plan_t plan = save ? ggml_backend_sched_plan_save(sched.get()) : nullptr;
+
+            GGML_ASSERT(!alloc(other, 256));
+            GGML_ASSERT(backend.context->buffers.empty());
+            GGML_ASSERT(alloc(other, 16));
+            GGML_ASSERT(backend.context->allocated_total() < 64);
+
+            for (const size_t size : { 64, 16, 64 }) {
+                if (save) {
+                    ggml_backend_sched_plan_use(sched.get(), plan);
+                }
+                GGML_ASSERT(alloc(sched.get(), size));
+            }
+            ggml_backend_sched_plan_free(plan);
+        }
+    }
+
+    test_alloc_limit = SIZE_MAX;
+}
+
 // fork (modelai): buffer ids of the same buffer type share one buffer, a reservation that fails after
 // it freed that buffer must not leave it with any of them
 static void test_reserve_fail_same_buffer_type() {
@@ -1676,12 +1944,16 @@ int main() {
     run("test_reallocation_orphan_leaf", test_reallocation_orphan_leaf);
     run("test_reallocation_orphan_leaf_multi_buffer", test_reallocation_orphan_leaf_multi_buffer);
     run("test_reallocation_orphan_leaf_data_to_unallocated", test_reallocation_orphan_leaf_data_to_unallocated);
+    run("test_reallocation_keep_sizes", test_reallocation_keep_sizes);
+    run("test_saved_plans", test_saved_plans);
+    run("test_sched_saved_plans", test_sched_saved_plans);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
+    run("test_smaller_buffer_after_grow_fail", test_smaller_buffer_after_grow_fail);
     run("test_reserve_fail_same_buffer_type", test_reserve_fail_same_buffer_type);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);

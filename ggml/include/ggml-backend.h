@@ -367,6 +367,18 @@ extern "C" {
     // Schedulers that share buffers must not compute at the same time: the caller synchronizes one before the other uses the buffers
     GGML_API ggml_backend_sched_t ggml_backend_sched_new_child(ggml_backend_sched_t parent, ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
 
+    // fork (modelai): For a scheduler that is reserved for several kinds of graphs, see ggml_gallocr_set_keep_sizes
+    GGML_API void                 ggml_backend_sched_set_keep_sizes(ggml_backend_sched_t sched, bool keep_sizes);
+
+    // fork (modelai): the plan of the last graph that was reserved or allocated, see ggml_gallocr_plan_save. A plan can only be used with
+    // the scheduler that made it. If it is not the current one, ggml_backend_sched_plan_use() resets the scheduler, and the next
+    // ggml_backend_sched_alloc_graph() waits for the last graph: the tensors can be in other places
+    typedef struct ggml_backend_sched_plan * ggml_backend_sched_plan_t;
+
+    GGML_API ggml_backend_sched_plan_t ggml_backend_sched_plan_save(ggml_backend_sched_t sched);
+    GGML_API void                      ggml_backend_sched_plan_use(ggml_backend_sched_t sched, ggml_backend_sched_plan_t plan);
+    GGML_API void                      ggml_backend_sched_plan_free(ggml_backend_sched_plan_t plan);
+
     // Returns false if not allocated yet, or if a scheduler that uses the same buffers reallocated them since: build and allocate the graph again
     GGML_API bool                 ggml_backend_sched_can_reuse(ggml_backend_sched_t sched);
 

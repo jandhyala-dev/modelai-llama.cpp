@@ -501,6 +501,7 @@ struct ggml_gallocr_buf_pool {
     struct vbuffer ** buffers; // [n_buffers]
     int n_buffers;
     uint64_t gen; // incremented when an allocator reallocates a buffer, or resets a buffer whose reset frees tensor state
+    bool keep_sizes; // fork (modelai): see ggml_gallocr_set_keep_sizes
 };
 
 struct ggml_gallocr {
@@ -519,6 +520,21 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+
+    // fork (modelai): names the plan in node_allocs and leaf_allocs
+    uint64_t plan_id;
+    uint64_t n_plans;
+    size_t * plan_sizes; // [n_buffers*GGML_VBUFFER_MAX_CHUNKS], the chunks that it needs
+};
+
+// fork (modelai)
+struct ggml_gallocr_plan {
+    uint64_t id;
+    struct node_alloc * node_allocs; // [n_nodes]
+    int n_nodes;
+    struct leaf_alloc * leaf_allocs; // [n_leafs]
+    int n_leafs;
+    size_t * sizes; // plan_sizes
 };
 
 static struct ggml_gallocr_buf_pool * ggml_gallocr_buf_pool_new(int n_bufs) {
@@ -569,6 +585,9 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
     galloc->buf_tallocs = calloc(n_bufs, sizeof(struct ggml_dyn_tallocr *));
     GGML_ASSERT(galloc->buf_tallocs != NULL);
 
+    galloc->plan_sizes = calloc(n_bufs * GGML_VBUFFER_MAX_CHUNKS, sizeof(size_t));
+    GGML_ASSERT(galloc->plan_sizes != NULL);
+
     for (int i = 0; i < n_bufs; i++) {
         galloc->bufts[i] = bufts[i];
 
@@ -611,6 +630,60 @@ bool ggml_gallocr_buf_pool_shared(ggml_gallocr_t galloc) {
     return galloc->pool->n_users > 1;
 }
 
+void ggml_gallocr_set_keep_sizes(ggml_gallocr_t galloc, bool keep_sizes) {
+    galloc->pool->keep_sizes = keep_sizes;
+}
+
+static size_t ggml_gallocr_plan_sizes_nbytes(ggml_gallocr_t galloc) {
+    return galloc->n_buffers * GGML_VBUFFER_MAX_CHUNKS * sizeof(size_t);
+}
+
+static void * ggml_gallocr_copy(const void * src, size_t size) {
+    void * dst = malloc(size > 0 ? size : 1);
+    GGML_ASSERT(dst != NULL);
+    if (size > 0) {
+        memcpy(dst, src, size);
+    }
+    return dst;
+}
+
+ggml_gallocr_plan_t ggml_gallocr_plan_save(ggml_gallocr_t galloc) {
+    ggml_gallocr_plan_t plan = malloc(sizeof(struct ggml_gallocr_plan));
+    GGML_ASSERT(plan != NULL);
+    plan->id          = galloc->plan_id;
+    plan->n_nodes     = galloc->n_nodes;
+    plan->n_leafs     = galloc->n_leafs;
+    plan->node_allocs = ggml_gallocr_copy(galloc->node_allocs, galloc->n_nodes * sizeof(struct node_alloc));
+    plan->leaf_allocs = ggml_gallocr_copy(galloc->leaf_allocs, galloc->n_leafs * sizeof(struct leaf_alloc));
+    plan->sizes       = ggml_gallocr_copy(galloc->plan_sizes, ggml_gallocr_plan_sizes_nbytes(galloc));
+    return plan;
+}
+
+bool ggml_gallocr_plan_in_use(ggml_gallocr_t galloc, ggml_gallocr_plan_t plan) {
+    return galloc->plan_id == plan->id;
+}
+
+void ggml_gallocr_plan_use(ggml_gallocr_t galloc, ggml_gallocr_plan_t plan) {
+    free(galloc->node_allocs);
+    free(galloc->leaf_allocs);
+    galloc->plan_id     = plan->id;
+    galloc->n_nodes     = plan->n_nodes;
+    galloc->n_leafs     = plan->n_leafs;
+    galloc->node_allocs = ggml_gallocr_copy(plan->node_allocs, plan->n_nodes * sizeof(struct node_alloc));
+    galloc->leaf_allocs = ggml_gallocr_copy(plan->leaf_allocs, plan->n_leafs * sizeof(struct leaf_alloc));
+    memcpy(galloc->plan_sizes, plan->sizes, ggml_gallocr_plan_sizes_nbytes(galloc));
+}
+
+void ggml_gallocr_plan_free(ggml_gallocr_plan_t plan) {
+    if (plan == NULL) {
+        return;
+    }
+    free(plan->node_allocs);
+    free(plan->leaf_allocs);
+    free(plan->sizes);
+    free(plan);
+}
+
 bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc) {
     return galloc->alloc_gen == galloc->pool->gen;
 }
@@ -646,6 +719,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->buf_tallocs);
     free(galloc->node_allocs);
     free(galloc->leaf_allocs);
+    free(galloc->plan_sizes);
     free(galloc);
 }
 
@@ -915,6 +989,13 @@ static bool ggml_gallocr_reserve_n_impl(
     // allocate in hash table
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
 
+    galloc->plan_id = ++galloc->n_plans;
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
+            galloc->plan_sizes[i*GGML_VBUFFER_MAX_CHUNKS + c] = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
+        }
+    }
+
     // set the node_allocs from the hash table
     if (galloc->n_nodes < graph->n_nodes) {
         free(galloc->node_allocs);
@@ -1008,7 +1089,8 @@ static bool ggml_gallocr_reserve_n_impl(
             // a shared buffer keeps the size of every chunk, the other allocators may need it
             // free the old buffer first, so that growing it does not need room for both
             size_t prev_sizes[GGML_VBUFFER_MAX_CHUNKS] = { 0 };
-            if (shared && galloc->buffers[i] != NULL) {
+            const bool keep = shared || galloc->pool->keep_sizes;
+            if (keep && galloc->buffers[i] != NULL) {
                 for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
                     prev_sizes[c] = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
                 }
@@ -1024,7 +1106,7 @@ static bool ggml_gallocr_reserve_n_impl(
             // the tensors allocated in the old buffer are no longer valid
             galloc->pool->gen++;
             if (!no_alloc) {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], shared ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], keep ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
@@ -1099,6 +1181,13 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buffers[i] == NULL) {
             return true;
+        }
+        // fork (modelai): after that, the next graph gets a buffer of its own size. A saved plan, or the one of another allocator that
+        // shares the buffers, can need a larger one
+        for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
+            if (galloc->plan_sizes[i*GGML_VBUFFER_MAX_CHUNKS + c] > ggml_vbuffer_chunk_size(galloc->buffers[i], c)) {
+                return true;
+            }
         }
     }
 

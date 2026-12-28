@@ -78,6 +78,23 @@ GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_i
 // graphs of allocators that share buffers must not be computed at the same time, the caller orders them
 GGML_API ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent);
 
+// fork (modelai): a buffer with several chunks (more than ggml_backend_buft_get_max_size) is reallocated when one of them has to grow,
+// and gets the chunks that the new graph needs: the others can shrink. With keep_sizes none does, so that a graph that was reserved
+// before still fits. For an allocator that is reserved for several kinds of graphs
+GGML_API void ggml_gallocr_set_keep_sizes(ggml_gallocr_t galloc, bool keep_sizes);
+
+// fork (modelai): An allocator has the plan of one graph: where each of its tensors goes. It holds every smaller graph with the same
+// nodes too. A graph with other nodes gets a plan of its own, which can need more memory than the ones that were reserved, even for
+// a small graph. An allocator that alternates between kinds of graphs can save the plan of the largest graph of each kind after it
+// has reserved it, and use it again. If the buffers have become smaller since then (see ggml_gallocr_set_keep_sizes), the graph gets a
+// new plan
+typedef struct ggml_gallocr_plan * ggml_gallocr_plan_t;
+
+GGML_API ggml_gallocr_plan_t ggml_gallocr_plan_save(ggml_gallocr_t galloc);
+GGML_API bool                ggml_gallocr_plan_in_use(ggml_gallocr_t galloc, ggml_gallocr_plan_t plan);
+GGML_API void                ggml_gallocr_plan_use(ggml_gallocr_t galloc, ggml_gallocr_plan_t plan); // a plan of this allocator
+GGML_API void                ggml_gallocr_plan_free(ggml_gallocr_plan_t plan);
+
 // false if not allocated yet, or if an allocator that uses the same buffers reallocated them (or reset them, when the reset frees tensor state) since
 GGML_API bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc);
 
