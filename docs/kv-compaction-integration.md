@@ -189,6 +189,22 @@ Compacted execution is explicitly blocked for:
 - optional subsampling
 - same solver stages as full fit mode
 
+[kv-compaction-algorithm.md](kv-compaction-algorithm.md#pipeline-modes) has all methods.
+
+### Methods that decode
+
+`self_study`, `chunked_self_study`, `on_policy`, `sequential_on_policy` and `context_prefill` call `llama_decode()` in the context that they compact. What that needs:
+
+- **Decode with `llama_kv_compact_decode()`.** `llama_batch_get_one()` always means sequence 0.
+- **Undo the text with `seq_undo`** (`src/llama-kv-compact-self-study.cpp`). Removing the generated cells is not enough: a recurrent state has moved on with every token, and a sliding-window cache has given the cells that left the window to the new tokens. `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` saves these two parts before the text, and nothing for a plain cache.
+- **Do not read what the last decode left in the context.** Logits, adapters and the output kind (`llama_set_embeddings()`) belong to the sequence that was decoded last. The caller gives the first token and sets the other two.
+- **The text has to fit** into the context of the sequence (`llama_n_ctx_seq()`) and into the table of a model with learned positions. The server refuses a text that does not fit into the slot.
+- **The eval callback returns true for `ask` only for the nodes that it reads.** The scheduler gives every such node a graph of its own and synchronizes the backend after it. A callback that asks for all nodes made these methods 7 to 9 times slower on a small model.
+- **Fit a layer again only as a whole** (`llama_kv_compact_refit_single_layer()`): it is written when all of its heads are fitted, so a fit that fails on the way leaves the layer as it was.
+- **The server checks the position of the slot afterwards** and clears the slot if the sequence is gone.
+
+Tests: `test-kv-compact-archs --decoding` writes such a text into each of two sequences of every generated model that the gate accepts, longer than its sliding window, and then evaluates the prompt again. Both sequences have to give the logits that they give without it. `test_compact_decoding.py` runs the five methods through the server: on every slot, with small batches, adapters, a hybrid model, a sliding window and a full cache. It compares the saved state of the other slot byte by byte.
+
 ## Internal API Surface
 
 The compaction interfaces remain internal to `src/`. Important entry points include:

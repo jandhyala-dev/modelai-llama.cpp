@@ -183,14 +183,18 @@ int32_t llama_kv_cache_compact(
     if (!ok) {
         LLAMA_LOG_ERROR("%s: compaction failed (method=%s, target=%u)\n",
                         __func__, method_name, target_tokens);
+        kv->compacted_prefix_clear(seq_id, true); // a part of one can be there, not in use
         return -1;
     }
 
     // Enable compacted prefix execution.
     if (!kv->compacted_prefix_set_execution(seq_id, true)) {
         LLAMA_LOG_ERROR("%s: failed to enable compacted prefix execution\n", __func__);
+        kv->compacted_prefix_clear(seq_id, true);
         return -1;
     }
+    // a method can keep fewer tokens than the target (nonuniform)
+    const uint32_t n_compacted = llama_kv_compact_get_active_prefix_counts(kv, seq_id).compacted_tokens;
 
     // Optionally free the cells the compacted prefix replaces; until then they stay in the cache,
     // masked from attention, so a refused reclaim costs memory but not correctness.
@@ -200,10 +204,10 @@ int32_t llama_kv_cache_compact(
     }
 
     LLAMA_LOG_INFO("%s: compacted seq %d: %u -> %u tokens (method=%s, prefix_ratio=%.1fx)\n",
-                   __func__, seq_id, compactable, target_tokens, method_name,
-                   (float)compactable / target_tokens);
+                   __func__, seq_id, compactable, n_compacted, method_name,
+                   (float)compactable / n_compacted);
 
-    return (int32_t)target_tokens;
+    return (int32_t)n_compacted;
 }
 
 // NOTE: Not thread-safe — must be called before inference begins or with external synchronization.

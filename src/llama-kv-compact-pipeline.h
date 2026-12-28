@@ -63,10 +63,14 @@ bool llama_kv_compact_omp_from_live_kv(
         int nnls_iters = 2,
         float lambda = 1e-6f);
 
+// The smallest target_tokens of the nonuniform pipeline: every head needs a budget.
+uint32_t llama_kv_compact_nonuniform_min_tokens(const llama_kv_cache & kv);
+
 // Solver pipeline with nonuniform per-head budgets (Algorithm 4).
 //
 // Instead of a single global top-k, each head gets an entropy-proportional
 // budget. The union of per-head selections forms the compacted position set.
+// It is smaller than target_tokens if heads select the same positions.
 // Heads that did NOT select a union position receive beta=-inf for it,
 // contributing zero attention weight through the softmax.
 //

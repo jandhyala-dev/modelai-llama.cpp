@@ -26,6 +26,10 @@ struct llama_kv_compact_prefill_q_config {
     uint32_t max_queries_per_kv_head = 1024;
     int      nnls_iters              = 2;
     float    lambda                  = 1e-6f;
+
+    // Repeat-prefill: the captured queries of all layers may take this much memory (0: no limit). With more tokens than
+    // that, the queries of some batches are captured, spread over the text. At 40 layers of 40 heads a token takes 0.8 MB.
+    uint32_t max_q_capture_mb        = 1024;
 };
 
 struct llama_kv_compact_prefill_q_stats {
@@ -50,11 +54,11 @@ struct llama_kv_compact_prefill_q_stats {
 //   4. Fit beta + V per head using real Q
 //
 // Caller contract:
-//   - prefix_tokens: the original token IDs for positions [p0, live_suffix_pos0)
-//   - seq_id MUST be 0 (llama_batch_get_one limitation)
-//   - KV cache will be overwritten for prefix positions (same data, harmless)
+//   - prefix_tokens: all tokens of the sequence, from position 0 (p0 has to be 0)
+//   - the state of the sequence is computed again: the adapters of the context have to be the ones of the sequence, for all
+//     of its tokens (not an aLoRA), and llama_set_embeddings() is off
 //
-// Returns true on success.
+// Returns true on success. If a decode fails, the sequence is removed from the memory.
 bool llama_kv_compact_prefill_q_from_live_kv(
         struct llama_context * ctx,
         llama_kv_cache       & kv,

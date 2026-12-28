@@ -643,6 +643,14 @@ bool llama_kv_compact_select_from_live_kv(
 // Nonuniform per-head budget pipeline (Algorithm 4)
 // ---------------------------------------------------------------------------
 
+uint32_t llama_kv_compact_nonuniform_min_tokens(const llama_kv_cache & kv) {
+    uint32_t n_heads = 0;
+    for (const auto & layout : kv.get_compacted_prefix()->get_layouts()) {
+        n_heads += layout.n_head_kv;
+    }
+    return n_heads * LLAMA_KV_COMPACT_BUDGET_FLOOR_PER_HEAD;
+}
+
 bool llama_kv_compact_nonuniform_from_live_kv(
         llama_kv_cache & kv,
         llama_seq_id seq_id,
@@ -692,7 +700,7 @@ bool llama_kv_compact_nonuniform_from_live_kv(
     }
 
     // Total budget floor (GAP-K): refuse if target can't allocate minimum per head.
-    const uint32_t total_floor = total_kv_heads * LLAMA_KV_COMPACT_BUDGET_FLOOR_PER_HEAD;
+    const uint32_t total_floor = llama_kv_compact_nonuniform_min_tokens(kv);
     if (target_tokens < total_floor) {
         LLAMA_LOG_WARN("%s: target_tokens=%u < %u heads × %u min = %u — "
                        "max recommended ratio: %.1fx. Refusing nonuniform compaction.\n",

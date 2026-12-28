@@ -23,6 +23,8 @@ struct llama_kv_compact_on_policy_config {
     int      nnls_iters               = 2;
     float    lambda                   = 1e-6f;
     float    quality_min_improvement  = 0.005f;  // stop if relative residual improvement < 0.5%
+    uint32_t max_q_capture_mb         = 1024;    // n_generate is reduced if the captured queries would take more (0: no limit)
+    llama_token first_token           = LLAMA_TOKEN_NULL; // of the generated text, see llama_kv_compact_first_token()
 };
 
 // Iterative on-policy compaction (Phase 8).
@@ -51,6 +53,8 @@ struct llama_kv_compact_sequential_config {
     uint32_t max_queries_per_kv_head  = 1024;
     int      nnls_iters               = 2;
     float    lambda                   = 1e-6f;
+    uint32_t max_q_capture_mb         = 1024;    // n_generate_q is reduced if the captured queries would take more (0: no limit)
+    llama_token first_token           = LLAMA_TOKEN_NULL; // of the generated text, see llama_kv_compact_first_token()
 };
 
 // Per-layer sequential on-policy compaction (Phase 8, experimental).

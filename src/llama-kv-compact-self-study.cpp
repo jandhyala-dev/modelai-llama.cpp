@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <numeric>
 #include <random>
 
@@ -98,7 +99,11 @@ void llama_q_capture_state::append_from_tensor(int32_t il, const struct ggml_ten
     // First call for this layer in the current step: append new data.
     // Subsequent calls: overwrite at the same offset (last one wins).
     if (lq.has_pending) {
-        // Overwrite the pending data at the same offset
+        // Overwrite the pending data at the same offset. A decode of several ubatches comes here too, and a later one can
+        // have more tokens than the first
+        if (lq.data.size() < lq.pending_off + new_floats) {
+            lq.data.resize(lq.pending_off + new_floats);
+        }
         q_capture_read(t, lq.data.data() + lq.pending_off, new_floats);
     } else {
         // First Qcur for this layer in this step: append
@@ -199,30 +204,111 @@ static llama_token sample_with_temperature(
     return (llama_token)dist(rng);
 }
 
+int32_t llama_kv_compact_decode(
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos pos0,
+        const llama_token * tokens,
+        uint32_t n_tokens) {
+
+    std::vector<llama_pos> pos(n_tokens);
+    std::iota(pos.begin(), pos.end(), pos0);
+    std::vector<int32_t>        n_seq_id(n_tokens, 1);
+    std::vector<llama_seq_id *> seq_ids(n_tokens, &seq_id);
+
+    const llama_batch batch = {
+        /*n_tokens =*/ (int32_t) n_tokens,
+        /*tokens   =*/ const_cast<llama_token *>(tokens),
+        /*embd     =*/ nullptr,
+        /*pos      =*/ pos.data(),
+        /*n_seq_id =*/ n_seq_id.data(),
+        /*seq_id   =*/ seq_ids.data(),
+        /*logits   =*/ nullptr,
+    };
+    return llama_decode(ctx, batch);
+}
+
+llama_token llama_kv_compact_first_token(struct llama_context * ctx, llama_token first_token) {
+    if (first_token != LLAMA_TOKEN_NULL) {
+        return first_token;
+    }
+    const float * logits = llama_get_logits_ith(ctx, -1);
+    if (!logits) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    return (llama_token) (std::max_element(logits, logits + n_vocab) - logits);
+}
+
+uint32_t llama_kv_compact_q_capture_max_tokens(const llama_hparams & hparams, uint32_t max_mb) {
+    size_t bytes_per_token = 0;
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        bytes_per_token += (size_t) hparams.n_head(0) * hparams.n_embd_head_k(il) * sizeof(float);
+    }
+    if (max_mb == 0 || bytes_per_token == 0) {
+        return UINT32_MAX;
+    }
+    return (uint32_t) std::clamp<size_t>((size_t) max_mb * 1024 * 1024 / bytes_per_token, 1, UINT32_MAX);
+}
+
+// The state of a sequence before text is generated in it.
+//
+// Cells after the last position can be removed, but a recurrent state has moved on with every token, and a sliding window
+// cache has given the cells that left the window to the new ones. These parts are saved here; for a memory without them
+// the partial state is empty.
+class seq_undo {
+public:
+    seq_undo(llama_context * ctx, llama_seq_id seq_id, llama_pos pos_max) : ctx(ctx), seq_id(seq_id), pos_max(pos_max) {
+        state.resize(llama_state_seq_get_size_ext(ctx, seq_id, flags));
+        saved = !state.empty() && llama_state_seq_get_data_ext(ctx, state.data(), state.size(), seq_id, flags) == state.size();
+    }
+
+    bool is_saved() const {
+        return saved;
+    }
+
+    // false: the sequence could not be brought back, it is removed
+    bool undo() {
+        llama_memory_t mem = llama_get_memory(ctx);
+        if (llama_state_seq_set_data_ext(ctx, state.data(), state.size(), seq_id, flags) == state.size() &&
+            llama_memory_seq_rm(mem, seq_id, pos_max + 1, -1) &&
+            llama_memory_seq_pos_max(mem, seq_id) == pos_max) {
+            return true;
+        }
+        llama_memory_seq_rm(mem, seq_id, -1, -1);
+        return false;
+    }
+
+private:
+    static constexpr llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+
+    llama_context *      ctx;
+    llama_seq_id         seq_id;
+    llama_pos            pos_max;
+    std::vector<uint8_t> state;
+    bool                 saved = false;
+};
+
 bool llama_kv_compact_self_study_generate(
         struct llama_context * ctx,
         llama_q_capture_state & q_state,
         uint32_t n_generate,
         llama_seq_id seq_id,
         float temperature,
-        uint32_t seed) {
-
-    // llama_batch_get_one() hardcodes sequence 0 (llama.h).
-    // F-M-07: Graceful return instead of abort for invalid seq_id.
-    if (seq_id != 0) {
-        LLAMA_LOG_ERROR("%s: self-study generation requires seq_id == 0 (llama_batch_get_one limitation), got %d\n",
-                        __func__, seq_id);
-        return false;
-    }
+        uint32_t seed,
+        llama_token first_token) {
 
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int32_t n_vocab     = llama_vocab_n_tokens(vocab);
 
-    // 1. KV capacity pre-check: current pos + n_generate must fit in n_ctx
+    // 1. KV capacity pre-check: current pos + n_generate must fit in the context of the sequence, and in the table of a model
+    //    with learned positions: past its end the decode aborts
     llama_memory_t mem = llama_get_memory(ctx);
     const llama_pos pos_max  = llama_memory_seq_pos_max(mem, seq_id);
-    const uint32_t  n_ctx    = llama_n_ctx(ctx);
+    const uint32_t  n_ctx    = model->pos_embd
+        ? std::min(llama_n_ctx_seq(ctx), (uint32_t) model->pos_embd->ne[1])
+        : llama_n_ctx_seq(ctx);
 
     if (pos_max < 0) {
         LLAMA_LOG_WARN("self-study: no tokens in seq %d\n", seq_id);
@@ -230,13 +316,32 @@ bool llama_kv_compact_self_study_generate(
     }
 
     // pos_max is inclusive, so used positions = pos_max + 1
-    if ((uint32_t)(pos_max + 1) + n_generate > n_ctx) {
+    if ((uint64_t) pos_max + 1 + n_generate > n_ctx) {
         LLAMA_LOG_WARN("self-study: insufficient KV capacity (%d used + %u needed > %u total)\n",
                        pos_max + 1, n_generate, n_ctx);
         return false;
     }
 
-    // 2. Save existing cb_eval and install Q-capture callback
+    // 2. First token: given, or from the last prefill logits
+    // Per-round seed provides diversity across rounds (M-01/m-02 fix).
+    std::mt19937 rng(seed);
+    llama_token token = first_token;
+    if (token == LLAMA_TOKEN_NULL) {
+        const float * logits = llama_get_logits_ith(ctx, -1);
+        if (!logits) {
+            LLAMA_LOG_ERROR("self-study: no logits available from prefill\n");
+            return false;
+        }
+        token = sample_with_temperature(logits, n_vocab, temperature, rng);
+    }
+
+    // 3. Save what cannot be removed later, then save existing cb_eval and install Q-capture callback
+    seq_undo undo(ctx, seq_id, pos_max);
+    if (!undo.is_saved()) {
+        LLAMA_LOG_ERROR("self-study: failed to save the state of seq %d\n", seq_id);
+        return false;
+    }
+
     const auto & cparams = ctx->get_cparams();
     auto prev_cb = cparams.cb_eval;
     auto prev_ud = cparams.cb_eval_user_data;
@@ -244,25 +349,10 @@ bool llama_kv_compact_self_study_generate(
     q_state.active = true;
     ctx->set_eval_callback(llama_q_capture_eval_callback, &q_state);
 
-    // 3. Seed token from last prefill logits
-    float * logits = llama_get_logits_ith(ctx, -1);
-    if (!logits) {
-        LLAMA_LOG_ERROR("self-study: no logits available from prefill\n");
-        q_state.active = false;
-        ctx->set_eval_callback(prev_cb, prev_ud);
-        return false;
-    }
-
-    // Per-round seed provides diversity across rounds (M-01/m-02 fix).
-    std::mt19937 rng(seed);
-    llama_token token = sample_with_temperature(logits, n_vocab, temperature, rng);
-
     // 4. Autoregressive generation loop
     uint32_t n_generated = 0;
     for (uint32_t i = 0; i < n_generate; i++) {
-        llama_batch batch = llama_batch_get_one(&token, 1);
-
-        if (llama_decode(ctx, batch) != 0) {
+        if (llama_kv_compact_decode(ctx, seq_id, pos_max + 1 + (llama_pos) i, &token, 1) != 0) {
             LLAMA_LOG_ERROR("self-study: decode failed at step %u\n", i);
             // Clear any pending state from partial cb_eval callbacks
             // that may have fired before the decode failure.
@@ -282,7 +372,7 @@ bool llama_kv_compact_self_study_generate(
         n_generated++;
 
         // Sample next token
-        logits = llama_get_logits_ith(ctx, -1);
+        const float * logits = llama_get_logits_ith(ctx, -1);
         if (!logits) {
             LLAMA_LOG_ERROR("self-study: no logits at step %u\n", i);
             break;
@@ -296,12 +386,10 @@ bool llama_kv_compact_self_study_generate(
     q_state.active = false;
     ctx->set_eval_callback(prev_cb, prev_ud);
 
-    // 6. Remove generated tokens from memory
-    //    pos_max + 1 is the first generated position; remove [pos_max+1, pos_max+1+n_generated)
-    if (n_generated > 0) {
-        const llama_pos gen_start = pos_max + 1;
-        const llama_pos gen_end   = gen_start + (llama_pos)n_generated;
-        llama_memory_seq_rm(mem, seq_id, gen_start, gen_end);
+    // 6. Remove generated tokens from memory. Also after a decode that failed: it can have changed a recurrent state
+    if (!undo.undo()) {
+        LLAMA_LOG_ERROR("self-study: failed to remove the generated tokens, seq %d is removed\n", seq_id);
+        return false;
     }
 
     LLAMA_LOG_INFO("self-study: captured Q from %u tokens (temp=%.1f, seq %d)\n",
@@ -407,31 +495,25 @@ void llama_q_capture_subsample(
 bool llama_q_capture_eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
     auto * state = static_cast<llama_q_capture_state *>(user_data);
 
-    if (!state || !state->active) {
-        return true;  // not active — pass through, don't abort
-    }
-
     // Fit against the self-attention KV cache. Cross-attention queries address the encoder.
-    if (strncmp(t->name, "Qcur", 4) != 0 || strncmp(t->name, "Qcur_cross-", 11) == 0) {
-        return true;  // not interested, continue
-    }
+    const bool is_query = state && state->active &&
+        strncmp(t->name, "Qcur", 4) == 0 && strncmp(t->name, "Qcur_cross-", 11) != 0;
+    const int32_t il = is_query ? parse_layer_index(t->name) : -1;
 
     if (ask) {
-        // Ask phase: accept candidate self-attention queries.
+        // Ask phase: true only for the nodes that the receive phase reads. The scheduler computes the nodes between them
+        // together; a node that is asked for gets a graph of its own, and the backend is synchronized after it.
         // ggml_n_dims(t) >= 3 does NOT work for single-token decode because
         // ne[2]=1 makes ggml report 2D even for post-RoPE [n_embd_head, n_head_q, 1].
         // The receive phase (append_from_tensor) validates dimensions and rejects
         // pre-reshape 2D projections where ne[0]=n_embd, ne[1]=n_tokens.
-        return true;
+        return il >= 0;
     }
 
     // Receive phase: copy tensor data into capture state
-    const int32_t il = parse_layer_index(t->name);
-    if (il < 0) {
-        return true;  // couldn't parse layer — skip, continue
+    if (il >= 0) {
+        state->append_from_tensor(il, t);
     }
-
-    state->append_from_tensor(il, t);
 
     return true;  // continue graph computation
 }
@@ -439,6 +521,13 @@ bool llama_q_capture_eval_callback(struct ggml_tensor * t, bool ask, void * user
 // ---------------------------------------------------------------------------
 // Self-study pipeline entry point (slice 6b-5)
 // ---------------------------------------------------------------------------
+
+struct metal_ctx_deleter {
+    void operator()(llama_kv_compact_metal_ctx * ctx) const {
+        llama_kv_compact_metal_free(ctx);
+    }
+};
+using metal_ctx_ptr = std::unique_ptr<llama_kv_compact_metal_ctx, metal_ctx_deleter>;
 
 // Compute mean L2 row norm across all rows of a matrix.
 static float compute_row_norm_mean(const llama_kv_compact_matrix & m) {
@@ -552,11 +641,14 @@ bool llama_kv_compact_self_study_from_live_kv(
     llama_q_capture_state q_state;
     q_state.reset((int32_t)n_layer, n_embd_head, n_head_q, total_generate);
 
+    // every round continues the sequence: after the first one, the last logits are the ones of the generated text
+    const llama_token first_token = llama_kv_compact_first_token(ctx, config.first_token);
+
     const auto t_gen_start = std::chrono::steady_clock::now();
     bool any_generated = false;
     for (uint32_t round = 0; round < eff_n_rounds; ++round) {
         const float temp = config.temperatures[round];
-        if (llama_kv_compact_self_study_generate(ctx, q_state, eff_n_generate, seq_id, temp, 42 + round)) {
+        if (llama_kv_compact_self_study_generate(ctx, q_state, eff_n_generate, seq_id, temp, 42 + round, first_token)) {
             any_generated = true;
         } else if (round == 0) {
             // First round must succeed; subsequent rounds are best-effort.
@@ -605,7 +697,7 @@ bool llama_kv_compact_self_study_from_live_kv(
     // --- Phase 2: Score + select ---
     // For each layer/head: regroup Q, subsample, extract K, accumulate scores.
     // Use Metal GPU when available for attention score computation.
-    auto * metal_ctx = llama_kv_compact_metal_create();
+    metal_ctx_ptr metal_ctx(llama_kv_compact_metal_create());
 
     std::vector<float> aggregate_scores(n_prefix_tokens, 0.0f);
 
@@ -678,7 +770,7 @@ bool llama_kv_compact_self_study_from_live_kv(
             if (metal_ctx) {
                 std::vector<float> head_scores(n_prefix_tokens, 0.0f);
                 if (llama_kv_compact_metal_attention_scores(
-                            metal_ctx,
+                            metal_ctx.get(),
                             entry.queries.data.data(), entry.queries.rows, entry.queries.cols,
                             entry.k.data.data(), entry.k.rows,
                             head_scores.data())) {
@@ -698,8 +790,7 @@ bool llama_kv_compact_self_study_from_live_kv(
     }
     const auto t_query_end = std::chrono::steady_clock::now();
 
-    llama_kv_compact_metal_free(metal_ctx);
-    metal_ctx = nullptr;
+    metal_ctx.reset();
 
     // Global selection: top-k across aggregated scores
     const std::vector<uint32_t> selected_local = llama_kv_compact_select_topk(aggregate_scores, n_selected);
@@ -984,11 +1075,14 @@ bool llama_kv_compact_chunked_self_study_from_live_kv(
     llama_q_capture_state q_state;
     q_state.reset((int32_t)n_layer, n_embd_head, n_head_q, total_generate);
 
+    // every round continues the sequence: after the first one, the last logits are the ones of the generated text
+    const llama_token first_token = llama_kv_compact_first_token(ctx, config.first_token);
+
     const auto t_gen_start = std::chrono::steady_clock::now();
     bool any_generated = false;
     for (uint32_t round = 0; round < eff_n_rounds; ++round) {
         const float temp = config.temperatures[round];
-        if (llama_kv_compact_self_study_generate(ctx, q_state, eff_n_generate, seq_id, temp, 42 + round)) {
+        if (llama_kv_compact_self_study_generate(ctx, q_state, eff_n_generate, seq_id, temp, 42 + round, first_token)) {
             any_generated = true;
         } else if (round == 0) {
             return false;
@@ -1146,7 +1240,7 @@ bool llama_kv_compact_chunked_self_study_from_live_kv(
     }
 
     // Per-chunk scoring with Metal GPU.
-    auto * metal_ctx = llama_kv_compact_metal_create();
+    metal_ctx_ptr metal_ctx(llama_kv_compact_metal_create());
 
     const auto t_query_start = std::chrono::steady_clock::now();
 
@@ -1177,7 +1271,6 @@ bool llama_kv_compact_chunked_self_study_from_live_kv(
                 if (!kv.compacted_prefix_copy_k_head_f32(
                             (int32_t)layout.layer_id, seq_id, head,
                             chunk_positions, k_data)) {
-                    llama_kv_compact_metal_free(metal_ctx);
                     return false;
                 }
 
@@ -1188,7 +1281,7 @@ bool llama_kv_compact_chunked_self_study_from_live_kv(
                 if (metal_ctx) {
                     std::vector<float> head_scores(cn, 0.0f);
                     if (llama_kv_compact_metal_attention_scores(
-                                metal_ctx,
+                                metal_ctx.get(),
                                 q_entry.queries.data.data(), q_entry.queries.rows, q_entry.queries.cols,
                                 chunk_k.data.data(), chunk_k.rows,
                                 head_scores.data())) {
@@ -1215,8 +1308,7 @@ bool llama_kv_compact_chunked_self_study_from_live_kv(
         }
     }
 
-    llama_kv_compact_metal_free(metal_ctx);
-    metal_ctx = nullptr;
+    metal_ctx.reset();
 
     const auto t_query_end = std::chrono::steady_clock::now();
 

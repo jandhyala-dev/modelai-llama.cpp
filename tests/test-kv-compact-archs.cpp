@@ -18,7 +18,15 @@
 // something else per KV cell. Support it, or refuse it in llama_kv_cache::compaction_unsupported_reason() and add it to the
 // refusals below. The test fails as well if the gate refuses a model that is not in that list.
 //
-// usage: test-kv-compact-archs --models <dir> [--filter <regex>] [-j <workers>] [-v]
+// With --decoding it tests the methods that decode instead. They change the memory of the sequence on the way:
+// - self_study and the on-policy methods write text into it. Afterwards both sequences have to give the logits that they give
+//   without the text. The text is longer than the room in a sliding window cache, and a recurrent state moves on with it.
+// - context_prefill evaluates the prompt again. The compaction has to be the one that the queries of the first prefill give.
+// - sequential_on_policy fits the layers a second time, with other queries. With the same queries nothing may change.
+// It also checks that a text which does not fit is refused, and the number of tokens that llama_kv_cache_compact() returns, with
+// the method that can keep fewer than asked.
+//
+// usage: test-kv-compact-archs --models <dir> [--decoding] [--filter <regex>] [-j <workers>] [-v]
 
 #include "common.h"
 #include "ggml.h"
@@ -26,7 +34,11 @@
 #include "llama.h"
 #include "src/llama-context.h"
 #include "src/llama-kv-cache.h"
+#include "src/llama-kv-compact-pipeline.h"
+#include "src/llama-kv-compact-prefill-q.h"
+#include "src/llama-kv-compact-self-study.h"
 #include "src/llama-kv-compact-utils.h"
+#include "src/llama-model.h"
 
 #include <algorithm>
 #include <atomic>
@@ -190,6 +202,162 @@ logits_t run(llama_model * model, const config & cfg, variant v, int prompt) {
     return res;
 }
 
+enum class decoding { NOTHING, TEXT, ONE_FEWER, FIRST_PREFILL, SECOND_PREFILL };
+
+llama_context_ptr make_context_decoding(llama_model * model) {
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx           = 512;
+    cparams.n_batch         = 32;
+    cparams.n_ubatch        = 16;
+    cparams.n_seq_max       = 2;
+    cparams.n_threads       = 2;
+    cparams.n_threads_batch = 2;
+    cparams.kv_unified      = true;
+    cparams.swa_full        = false;
+
+    llama_context_ptr ctx(llama_init_from_model(model, cparams));
+    if (!ctx) {
+        throw std::runtime_error("failed to create a context");
+    }
+    return ctx;
+}
+
+llama_token token_decoding(const llama_model * model, llama_seq_id seq, llama_pos pos) {
+    return 5 + (pos*(7 + 4*seq) + 3*seq) % (llama_vocab_n_tokens(llama_model_get_vocab(model)) - 5);
+}
+
+void decode_decoding(llama_context * ctx, llama_seq_id seq, llama_pos pos0, int n_tokens) {
+    std::vector<llama_token> tokens;
+    for (llama_pos pos = pos0; pos < pos0 + n_tokens; ++pos) {
+        tokens.push_back(token_decoding(llama_get_model(ctx), seq, pos));
+    }
+    if (llama_kv_compact_decode(ctx, seq, pos0, tokens.data(), n_tokens) != 0) {
+        throw std::runtime_error("failed to decode");
+    }
+}
+
+// the logits of three more tokens of the sequence seq, and of the other one
+logits_t run_decoding(llama_model * model, llama_seq_id seq, decoding what) {
+    llama_context_ptr ctx = make_context_decoding(model);
+    llama_memory_t    mem = llama_get_memory(ctx.get());
+    llama_kv_cache *  kv  = llama_kv_compact_get_cache(mem);
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    llama_q_capture_state queries;
+    llama_kv_compact_prepare_q_capture(ctx.get(), queries);
+
+    // the last decode before the compaction is one of the other sequence
+    if (what == decoding::FIRST_PREFILL) {
+        queries.active = true;
+        llama_set_eval_callback(ctx.get(), llama_q_capture_eval_callback, &queries);
+    }
+    for (llama_pos pos = 0; pos < n_prompt; pos += 16) {
+        decode_decoding(ctx.get(), seq, pos, 16);
+        queries.finalize_step();
+    }
+    llama_set_eval_callback(ctx.get(), nullptr, nullptr);
+    decode_decoding(ctx.get(), 1 - seq, 0, 32);
+    llama_synchronize(ctx.get());
+
+    const llama_kv_compact_prefill_q_config config;
+    bool ok = true;
+    switch (what) {
+        case decoding::NOTHING:
+            break;
+        case decoding::TEXT:
+            {
+                const uint32_t n_text = llama_model_n_swa(model) > 0 ? 256 : 8;
+                queries.active = false;
+                ok = llama_kv_compact_self_study_generate(ctx.get(), queries, n_text, seq, 0.0f, 1,
+                                                           token_decoding(model, seq, n_prompt - 1));
+                if (llama_memory_seq_pos_max(mem, seq) != n_prompt - 1) {
+                    throw std::runtime_error("the sequence has other positions after the text");
+                }
+            } break;
+        case decoding::ONE_FEWER:
+            kv->seq_rm(seq, n_prompt - 8, n_prompt - 7);
+            break;
+        case decoding::FIRST_PREFILL:
+            ok = llama_kv_compact_prefill_q_with_captured_state(*kv, seq, n_keep, suffix_pos0, queries, config);
+            break;
+        case decoding::SECOND_PREFILL:
+            {
+                std::vector<llama_token> tokens;
+                for (llama_pos pos = 0; pos < n_prompt; ++pos) {
+                    tokens.push_back(token_decoding(model, seq, pos));
+                }
+                ok = llama_kv_compact_prefill_q_from_live_kv(ctx.get(), *kv, seq, n_keep, suffix_pos0, tokens.data(), tokens.size(), config);
+            } break;
+    }
+    if (ok && (what == decoding::FIRST_PREFILL || what == decoding::SECOND_PREFILL)) {
+        ok = kv->compacted_prefix_set_execution(seq, true) && kv->compacted_prefix_reclaim_live_kv(seq);
+    }
+    if (!ok) {
+        throw std::runtime_error("the method failed");
+    }
+
+    logits_t res(2);
+    for (int i = 0; i < 3; ++i) {
+        for (const llama_seq_id s : { seq, 1 - seq }) {
+            decode_decoding(ctx.get(), s, (s == seq ? n_prompt : 32) + i, 1);
+            const float * logits = llama_get_logits_ith(ctx.get(), -1);
+            auto & all = res[s == seq ? 0 : 1];
+            all.insert(all.end(), logits, logits + n_vocab);
+        }
+    }
+    return res;
+}
+
+// The length of a text, the second fit of a layer for a range that does not start at position 0, and the number of tokens that a
+// compaction keeps.
+void check_limits(llama_model * model) {
+    llama_context_ptr ctx = make_context_decoding(model);
+    llama_kv_cache *  kv  = llama_kv_compact_get_cache(llama_get_memory(ctx.get()));
+    for (llama_pos pos = 0; pos < n_prompt; pos += 16) {
+        decode_decoding(ctx.get(), 0, pos, 16);
+        decode_decoding(ctx.get(), 1, pos, 16);
+    }
+    llama_synchronize(ctx.get());
+
+    // past the end of a table of positions the decode would abort
+    const int64_t n_pos = model->pos_embd ? std::min<int64_t>(llama_n_ctx_seq(ctx.get()), model->pos_embd->ne[1]) : llama_n_ctx_seq(ctx.get());
+    llama_q_capture_state queries;
+    llama_kv_compact_prepare_q_capture(ctx.get(), queries);
+    if (llama_kv_compact_self_study_generate(ctx.get(), queries, n_pos - n_prompt + 1, 0, 0.0f, 1, token_decoding(model, 0, n_prompt - 1))) {
+        throw std::runtime_error("generated a text that does not fit");
+    }
+
+    // Without captured queries the solver takes the keys. Random weights attend to all tokens almost alike: with more than two
+    // tokens, most of the models have no usable fit. A layer without one keeps its data, which is the same result here.
+    llama_q_capture_state no_queries;
+    llama_kv_compact_prepare_q_capture(ctx.get(), no_queries);
+    const llama_kv_compact_prefill_q_config config;
+    if (!llama_kv_compact_prefill_q_with_captured_state(*kv, 1, 2, suffix_pos0, no_queries, config, nullptr, 8) ||
+        !kv->compacted_prefix_set_execution(1, true)) {
+        throw std::runtime_error("failed to compact a range that starts at position 8");
+    }
+    const auto & layers = kv->get_compacted_prefix()->get_seq(1)->layers;
+    for (const auto & before : std::vector(layers)) {
+        const int il = before.layout.layer_id;
+        llama_kv_compact_refit_single_layer(*kv, 1, il, no_queries, config);
+        const auto & after = *std::find_if(layers.begin(), layers.end(), [&](const auto & l) { return (int) l.layout.layer_id == il; });
+        if (after.k_data != before.k_data || after.v_data != before.v_data || after.beta_data != before.beta_data) {
+            throw std::runtime_error("the second fit of layer " + std::to_string(il) + " is not the first one");
+        }
+    }
+
+    llama_compact_params params = llama_compact_default_params();
+    params.method             = LLAMA_COMPACT_METHOD_NONUNIFORM;
+    params.target_tokens      = std::max<uint32_t>(n_keep, llama_kv_compact_nonuniform_min_tokens(*kv));
+    params.live_suffix_tokens = n_prompt - suffix_pos0;
+    const int32_t  n_kept   = llama_kv_cache_compact(ctx.get(), 0, params);
+    const uint32_t n_stored = llama_kv_compact_get_active_prefix_counts(kv, 0).compacted_tokens;
+    // with many heads the target is the whole range, and nothing is compacted
+    if (n_kept != (params.target_tokens < suffix_pos0 ? (int32_t) n_stored : suffix_pos0)) {
+        throw std::runtime_error("nonuniform returned " + std::to_string(n_kept) + " tokens, " + std::to_string(n_stored) + " are stored");
+    }
+}
+
 float max_abs(const std::vector<float> & a) {
     float res = 0.0f;
     for (const float x : a) {
@@ -219,7 +387,8 @@ struct result {
     std::string details;
 };
 
-result check_model(llama_model * model, bool verbose) {
+// empty if the gate accepts the model
+result check_gate(llama_model * model) {
     {
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx     = 256;
@@ -236,9 +405,62 @@ result check_model(llama_model * model, bool verbose) {
             return { result::REFUSED, kv->compaction_unsupported_reason() };
         }
     }
+    return { result::OK, "" };
+}
 
-    result res;
-    res.status = result::OK;
+result check_decoding(llama_model * model, bool verbose) {
+    result res = check_gate(model);
+    if (res.status != result::OK) {
+        return res;
+    }
+
+    float worst = 0.0f; // relative to the tolerance
+    for (const llama_seq_id seq : { 0, 1 }) {
+        const logits_t nothing   = run_decoding(model, seq, decoding::NOTHING);
+        const logits_t one_fewer = run_decoding(model, seq, decoding::ONE_FEWER);
+
+        const float scale  = max_abs(nothing[0]);
+        const float effect = max_abs_diff(one_fewer[0], nothing[0]);
+        const float tol    = std::max(tol_effect*effect, tol_scale*scale);
+
+        const auto check = [&](const char * name, const std::vector<float> & a, const std::vector<float> & b) {
+            const float diff = max_abs_diff(a, b);
+            const bool  ok   = effect > 0.0f && std::isfinite(effect) && diff <= tol;
+            worst = std::max(worst, diff/tol);
+            if (!ok) {
+                res.status = result::FAIL;
+            }
+            if (!ok || verbose) {
+                char line[256];
+                std::snprintf(line, sizeof(line), "\n    sequence %d, %s: off by %.2e, one token fewer %.2e, largest logit %.2e%s",
+                        seq, name, diff, effect, scale, ok ? "" : " (beyond the tolerance)");
+                res.details += line;
+            }
+        };
+
+        const logits_t text = run_decoding(model, seq, decoding::TEXT);
+        check("after a text in it", text[0], nothing[0]);
+        check("the other one after the text", text[1], nothing[1]);
+
+        const logits_t first  = run_decoding(model, seq, decoding::FIRST_PREFILL);
+        const logits_t second = run_decoding(model, seq, decoding::SECOND_PREFILL);
+        check("compacted after a second prefill", second[0], first[0]);
+        check("the other one after the second prefill", second[1], first[1]);
+    }
+    check_limits(model);
+
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.2f of the tolerance", worst);
+    res.details = buf + res.details;
+
+    return res;
+}
+
+result check_model(llama_model * model, bool verbose) {
+    result res = check_gate(model);
+    if (res.status != result::OK) {
+        return res;
+    }
 
     float worst = 0.0f; // relative to the tolerance
     for (const auto & cfg : configs) {
@@ -288,6 +510,7 @@ int main(int argc, char ** argv) {
     std::string models_dir;
     std::string filter    = ".*";
     int         n_workers = 4;
+    bool        decoding  = false;
     bool        verbose   = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -298,6 +521,8 @@ int main(int argc, char ** argv) {
             filter = argv[++i];
         } else if (arg == "-j" && i + 1 < argc) {
             n_workers = std::max(1, std::atoi(argv[++i]));
+        } else if (arg == "--decoding") {
+            decoding = true;
         } else if (arg == "-v") {
             verbose = true;
         } else {
@@ -306,7 +531,7 @@ int main(int argc, char ** argv) {
         }
     }
     if (models_dir.empty()) {
-        std::fprintf(stderr, "usage: %s --models <dir> [--filter <regex>] [-j <workers>] [-v]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s --models <dir> [--decoding] [--filter <regex>] [-j <workers>] [-v]\n", argv[0]);
         return 1;
     }
 
@@ -331,7 +556,8 @@ int main(int argc, char ** argv) {
             current_model = std::filesystem::path(paths[i]).stem().string();
             try {
                 llama_model_ptr model(llama_model_load_from_file(paths[i].c_str(), llama_model_default_params()));
-                results[i] = model ? check_model(model.get(), verbose) : result { result::FAIL, "failed to load" };
+                results[i] = !model ? result { result::FAIL, "failed to load" } :
+                              decoding ? check_decoding(model.get(), verbose) : check_model(model.get(), verbose);
             } catch (const std::exception & err) {
                 results[i] = { result::FAIL, err.what() };
             }

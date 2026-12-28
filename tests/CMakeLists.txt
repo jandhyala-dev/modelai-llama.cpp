@@ -305,6 +305,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-kv-compact-archs PROPERTIES
         FIXTURES_REQUIRED generate-models
     )
+    # the methods that decode leave the rest of the memory as it was
+    llama_test(
+        test-kv-compact-archs
+        NAME test-kv-compact-archs-decoding
+        LABEL main
+        ARGS --models "${MODEL_DIR}" --decoding
+    )
+    set_tests_properties(test-kv-compact-archs-decoding PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
 
     # a state load replaces live cells and compacted tokens together: plain, iSWA, hybrid and hybrid iSWA caches
     llama_build(test-kv-compact-state-load.cpp)

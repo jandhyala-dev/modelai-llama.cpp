@@ -53,14 +53,13 @@ bool llama_kv_compact_prefill_q_from_live_kv(
         llama_kv_compact_prefill_q_stats * stats,
         llama_pos p0) {
 
-    GGML_ASSERT(seq_id == 0 && "prefill-Q pipeline requires seq_id == 0");
-
-    if (n_prefix_tokens_input == 0 || prefix_tokens == nullptr) {
+    if (seq_id < 0 || n_prefix_tokens_input == 0 || prefix_tokens == nullptr) {
         return false;
     }
-
-    // llama_batch_get_one assigns positions starting from 0; callers must use p0=0.
-    GGML_ASSERT(p0 == 0 && "prefill-Q pipeline requires p0 == 0 (batch position limitation)");
+    if (p0 != 0) {
+        LLAMA_LOG_ERROR("prefill-Q: the tokens are evaluated from position 0, p0 = %d is not supported\n", p0);
+        return false;
+    }
 
     // Phase 1: Repeat-prefill with Q-capture.
     const auto & hparams = ctx->get_model().hparams;
@@ -68,8 +67,20 @@ bool llama_kv_compact_prefill_q_from_live_kv(
     const uint32_t n_embd_head = hparams.n_embd_head_k(0);
     const uint32_t n_head_q    = hparams.n_head(0);
 
+    // One ubatch per decode, the capture keeps the queries of one. Without the memory for all queries, some batches are enough:
+    // the solver takes max_queries_per_kv_head of them.
+    const uint32_t n_capture = std::min(n_prefix_tokens_input,
+                                        llama_kv_compact_q_capture_max_tokens(hparams, config.max_q_capture_mb));
+    const uint32_t batch_size = std::min({ n_capture, 512u, ctx->n_batch(), ctx->n_ubatch() });
+    const uint32_t n_batches  = (n_prefix_tokens_input + batch_size - 1) / batch_size;
+    const uint32_t n_batches_capture = n_capture == n_prefix_tokens_input ? n_batches : n_capture / batch_size;
+    if (n_batches_capture < n_batches) {
+        LLAMA_LOG_WARN("prefill-Q: capturing the queries of %u of %u batches (%u MB budget)\n",
+                       n_batches_capture, n_batches, config.max_q_capture_mb);
+    }
+
     llama_q_capture_state q_state;
-    q_state.reset((int32_t) n_layer, n_embd_head, n_head_q, n_prefix_tokens_input);
+    q_state.reset((int32_t) n_layer, n_embd_head, n_head_q, n_capture);
 
     // Save and install Q-capture callback.
     const auto & cparams = ctx->get_cparams();
@@ -79,25 +90,21 @@ bool llama_kv_compact_prefill_q_from_live_kv(
     q_state.active = true;
     ctx->set_eval_callback(llama_q_capture_eval_callback, &q_state);
 
-    // Re-decode prefix tokens. Process in batches to avoid exceeding batch size.
-    const uint32_t batch_size = std::min(n_prefix_tokens_input, (uint32_t) 512);
-    bool prefill_ok = true;
-
-    // First, remove the existing prefix from KV cache so we can re-decode.
+    // First, remove the sequence so we can re-decode it. All of it: a recurrent state cannot go back to a position.
     llama_memory_t mem = llama_get_memory(ctx);
-    llama_memory_seq_rm(mem, seq_id, p0, (llama_pos)(p0 + n_prefix_tokens_input));
+    llama_memory_seq_rm(mem, seq_id, -1, -1);
 
-    for (uint32_t i = 0; i < n_prefix_tokens_input; i += batch_size) {
-        const uint32_t cur_batch = std::min(batch_size, n_prefix_tokens_input - i);
+    bool prefill_ok = true;
+    for (uint32_t ib = 0; ib < n_batches && prefill_ok; ++ib) {
+        const uint32_t i = ib * batch_size;
 
-        // Build batch with correct positions.
-        llama_batch batch = llama_batch_get_one(
-            const_cast<llama_token *>(prefix_tokens + i), (int32_t) cur_batch);
+        // evenly spread, the last batch is always one of them
+        q_state.active = uint64_t(ib + 1) * n_batches_capture / n_batches > uint64_t(ib) * n_batches_capture / n_batches;
 
-        if (llama_decode(ctx, batch) != 0) {
-            LLAMA_LOG_ERROR("prefill-Q: decode failed at offset %u\n", i);
-            prefill_ok = false;
-            break;
+        prefill_ok = llama_kv_compact_decode(ctx, seq_id, (llama_pos) i, prefix_tokens + i,
+                                             std::min(batch_size, n_prefix_tokens_input - i)) == 0;
+        if (!prefill_ok) {
+            LLAMA_LOG_ERROR("prefill-Q: decode failed at offset %u, seq %d is removed\n", i, seq_id);
         }
 
         q_state.finalize_step();
@@ -108,8 +115,12 @@ bool llama_kv_compact_prefill_q_from_live_kv(
     ctx->set_eval_callback(prev_cb, prev_ud);
 
     if (!prefill_ok) {
+        // a part of the text would look like all of it
+        llama_memory_seq_rm(mem, seq_id, -1, -1);
         return false;
     }
+    // the K and V of the last batch can still be on their way
+    llama_synchronize(ctx);
 
     // Phase 2-3: Use captured Q for compaction (delegates to shared implementation).
     return llama_kv_compact_prefill_q_with_captured_state(
@@ -397,9 +408,10 @@ bool llama_kv_compact_refit_single_layer(
         return false;
     }
 
-    // Get all prefix positions (needed for full K extraction).
+    // Get all positions that the compacted tokens stand for (needed for full K extraction). The tokens before them stay live:
+    // a fit to them too would count them twice.
     std::vector<llama_pos> all_prefix_positions;
-    if (!kv.compacted_prefix_seq_positions(seq_id, 0, seq->live_suffix_pos0, all_prefix_positions)) {
+    if (!kv.compacted_prefix_seq_positions(seq_id, seq->range_pos0, seq->live_suffix_pos0, all_prefix_positions)) {
         return false;
     }
     if (all_prefix_positions.empty()) {
@@ -431,6 +443,14 @@ bool llama_kv_compact_refit_single_layer(
         /* nnls_upper_bound */ 0.0f,
         /* ridge_scale      */ LLAMA_KV_COMPACT_RIDGE_SPECTRAL,
     };
+
+    // The new data is written when all heads have it: with a head that fails, the layer stays as it was.
+    struct head_fit {
+        llama_kv_compact_matrix k;
+        llama_kv_compact_matrix v;
+        std::vector<float>      beta;
+    };
+    std::vector<head_fit> fits(layout.n_head_kv);
 
     for (uint32_t head = 0; head < layout.n_head_kv; ++head) {
         // Extract full K from live cache.
@@ -469,13 +489,13 @@ bool llama_kv_compact_refit_single_layer(
         }
 
         // Gather compacted K rows.
-        llama_kv_compact_matrix compacted_k;
+        auto & compacted_k = fits[head].k;
         if (!gather_matrix_rows(full_k, selected_local_indices, compacted_k)) {
             return false;
         }
 
         // Fit beta.
-        std::vector<float> beta;
+        auto & beta = fits[head].beta;
         if (!llama_kv_compact_fit_beta(queries, full_k,
                                         compacted_k, solver_opts,
                                         beta, nullptr)) {
@@ -492,24 +512,28 @@ bool llama_kv_compact_refit_single_layer(
             llama_kv_compact_matrix full_v(n_prefix, layout.n_embd_head_v);
             full_v.data = std::move(full_v_data);
 
-            llama_kv_compact_matrix compacted_v;
+            auto & compacted_v = fits[head].v;
             if (!llama_kv_compact_fit_values(queries, full_k, full_v,
                                               compacted_k, beta, solver_opts,
                                               compacted_v) ||
                 !compacted_payload_representable(layout.type_v, compacted_v)) {
                 return false;
             }
+        }
+    }
+
+    for (uint32_t head = 0; head < layout.n_head_kv; ++head) {
+        const auto & fit = fits[head];
+        if (layout.n_embd_head_v > 0) {
             write_compacted_payload(dst_layer.v_data, layout.type_v,
                           layout.n_head_kv, n_selected, head,
-                          layout.n_embd_head_v, compacted_v);
+                          layout.n_embd_head_v, fit.v);
         }
-
-        // Write K and beta.
         write_compacted_payload(dst_layer.k_data, layout.type_k,
                       layout.n_head_kv, n_selected, head,
-                      layout.n_embd_head_k, compacted_k);
+                      layout.n_embd_head_k, fit.k);
         for (uint32_t token = 0; token < n_selected; ++token) {
-            dst_layer.beta_data[size_t(head) * n_selected + token] = beta[token];
+            dst_layer.beta_data[size_t(head) * n_selected + token] = fit.beta[token];
         }
     }
 

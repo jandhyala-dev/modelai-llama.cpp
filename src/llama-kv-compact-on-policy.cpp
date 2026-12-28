@@ -90,8 +90,11 @@ bool llama_kv_compact_iterative_on_policy_from_live_kv(
         return true;
     }
 
-    // On-policy passes.
+    // On-policy passes. Each one continues the sequence: after the first one, the last logits are the ones of the generated text
+    const llama_token first_token = llama_kv_compact_first_token(ctx, config.first_token);
+
     const auto & hparams = ctx->get_model().hparams;
+    const uint32_t n_generate  = std::min(config.n_generate, llama_kv_compact_q_capture_max_tokens(hparams, config.max_q_capture_mb));
     const uint32_t n_layer     = hparams.n_layer_all;
     const uint32_t n_embd_head = hparams.n_embd_head_k(0);
     const uint32_t n_head_q    = hparams.n_head(0);
@@ -105,10 +108,13 @@ bool llama_kv_compact_iterative_on_policy_from_live_kv(
 
         // Generate continuation with Q-capture.
         llama_q_capture_state q_state;
-        q_state.reset((int32_t) n_layer, n_embd_head, n_head_q, config.n_generate);
+        q_state.reset((int32_t) n_layer, n_embd_head, n_head_q);
 
         const auto t_gen_start = std::chrono::steady_clock::now();
-        if (!llama_kv_compact_self_study_generate(ctx, q_state, config.n_generate, seq_id)) {
+        if (!llama_kv_compact_self_study_generate(ctx, q_state, n_generate, seq_id, 0.0f, 42, first_token)) {
+            if (kv.seq_pos_max(seq_id) < 0) {
+                return false; // the text could not be taken back, the sequence and its compacted prefix are removed
+            }
             LLAMA_LOG_WARN("on-policy: Q-capture generation failed at pass %u, keeping previous result\n", pass);
             break;
         }
@@ -127,8 +133,10 @@ bool llama_kv_compact_iterative_on_policy_from_live_kv(
         if (!llama_kv_compact_prefill_q_with_captured_state(
                     kv, seq_id, target_tokens, live_suffix_pos0,
                     q_state, pass_config, &pass_stats, p0)) {
-            LLAMA_LOG_WARN("on-policy: solver failed at pass %u, keeping previous result\n", pass);
-            break;
+            // it has replaced the previous result
+            LLAMA_LOG_ERROR("on-policy: solver failed at pass %u\n", pass);
+            kv.compacted_prefix_clear(seq_id, true);
+            return false;
         }
 
         total_solver_ms += pass_stats.solver_time_ms;
@@ -215,18 +223,25 @@ bool llama_kv_compact_sequential_on_policy_from_live_kv(
     const uint32_t n_layer     = hparams.n_layer_all;
     const uint32_t n_embd_head = hparams.n_embd_head_k(0);
     const uint32_t n_head_q    = hparams.n_head(0);
+    const uint32_t n_generate  = std::min(config.n_generate_q, llama_kv_compact_q_capture_max_tokens(hparams, config.max_q_capture_mb));
 
     uint32_t layers_refit = 0;
+
+    // for all layers: after the first one, the last logits are the ones of the generated text
+    const llama_token first_token = llama_kv_compact_first_token(ctx, config.first_token);
 
     for (size_t idx = 0; idx < layouts.size(); ++idx) {
         const int32_t model_layer_id = (int32_t) layouts[idx].layer_id;
 
         // Generate continuation with Q-capture.
         llama_q_capture_state q_state;
-        q_state.reset((int32_t) n_layer, n_embd_head, n_head_q, config.n_generate_q);
+        q_state.reset((int32_t) n_layer, n_embd_head, n_head_q);
 
         const auto t_gen_start = std::chrono::steady_clock::now();
-        if (!llama_kv_compact_self_study_generate(ctx, q_state, config.n_generate_q, seq_id)) {
+        if (!llama_kv_compact_self_study_generate(ctx, q_state, n_generate, seq_id, 0.0f, 42, first_token)) {
+            if (kv.seq_pos_max(seq_id) < 0) {
+                return false; // the text could not be taken back, the sequence and its compacted prefix are removed
+            }
             LLAMA_LOG_WARN("sequential on-policy: Q-capture failed at layout %zu (layer %d), stopping\n",
                            idx, model_layer_id);
             break;

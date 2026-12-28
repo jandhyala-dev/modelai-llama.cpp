@@ -122,14 +122,10 @@ static const std::set<std::string> & get_compact_allowed_methods() {
     return methods;
 }
 
-// V4-G: Check if context-prefill Q-capture is enabled via env var.
-// When enabled, all prefills capture post-RoPE Q tensors for later compaction use.
-static bool is_context_q_capture_enabled() {
-    static const bool enabled = [] {
-        const char * env = std::getenv("LLAMA_COMPACT_CONTEXT_Q_CAPTURE");
-        return env && env[0] != '\0' && env[0] != '0';
-    }();
-    return enabled;
+// The methods of /compact that decode: they evaluate the prompt again or generate text in the memory of the slot
+static bool compact_method_decodes(const std::string & method) {
+    return method == "self_study" || method == "chunked_self_study" ||
+           method == "on_policy"  || method == "sequential_on_policy" || method == "context_prefill";
 }
 
 // F-M-16: Get the base llama_kv_cache from a context (handles plain, iSWA, and hybrid layouts).
@@ -825,11 +821,6 @@ struct server_slot {
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
 
-    // V4-G: Context-prefill Q-capture state.
-    // When enabled, the original prefill captures post-RoPE Q tensors via cb_eval,
-    // making them available for compaction without repeat-prefill overhead.
-    std::unique_ptr<llama_q_capture_state> q_capture_state;
-
     // V4-F: One-shot guard for auto-compaction. Set true after first auto-compact
     // attempt per request. Reset on new request (launch_slot_with_task).
     bool auto_compact_attempted = false;
@@ -863,9 +854,6 @@ struct server_slot {
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
-
-        // V4-G: release Q-capture memory when slot is done
-        q_capture_state.reset();
 
         // V4-F: reset auto-compact guard for next request
         auto_compact_attempted = false;
@@ -1644,26 +1632,6 @@ private:
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
     int n_empty_consecutive = 0;
-
-    // V4-G: Q-capture state for the batch currently being decoded.
-    // Set in update_slots() before the decode loop, committed per decode step
-    // in decode(), and cleared in update_slots() after the loop.
-    llama_q_capture_state * active_q_capture = nullptr;
-
-    // V4-G: the state is owned by the capturing slot's unique_ptr and is freed
-    // if that slot is released (release() -> reset() -> q_capture_state.reset()),
-    // e.g. on a decode error. Never dereference active_q_capture without this check.
-    bool q_capture_owner_alive() const {
-        if (!active_q_capture) {
-            return false;
-        }
-        for (const auto & slot : slots) {
-            if (slot.q_capture_state.get() == active_q_capture) {
-                return true;
-            }
-        }
-        return false;
-    }
 
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
@@ -4495,13 +4463,58 @@ private:
                     }
 
                     // Phase 8: Resolve auto-tuning sentinels based on compression ratio.
-                    const bool high_compression = (cp.ratio >= 10.0f);
+                    // The same rule as in llama_kv_cache_compact().
+                    const bool high_compression = cp.ratio >= 10.0f || (explicit_target && compactable / (float) cp.target_tokens >= 10.0f);
                     if (cp.max_queries         == UINT32_MAX) { cp.max_queries         = high_compression ? 512u  : 256u;  }
                     if (cp.nnls_iters          < 0)           { cp.nnls_iters          = high_compression ? 4     : 2;     }
                     if (cp.lambda              < 0.0f)        { cp.lambda              = high_compression ? 1e-5f : 1e-6f; }
-                    if (cp.n_generate          == UINT32_MAX) { cp.n_generate          = high_compression ? 512u  : 256u;  }
                     if (cp.max_queries_per_kv_head == UINT32_MAX) { cp.max_queries_per_kv_head = high_compression ? 2048u : 1024u; }
                     if (cp.n_on_policy_passes  == UINT32_MAX) { cp.n_on_policy_passes  = high_compression ? 2u    : 1u;    }
+
+                    if (method == "nonuniform" && target_tokens < llama_kv_compact_nonuniform_min_tokens(*kv)) {
+                        clear_pending();
+                        send_error(task, string_format("nonuniform keeps at least 2 tokens for each head, the target of %u tokens is below the %u that this model needs",
+                                target_tokens, llama_kv_compact_nonuniform_min_tokens(*kv)), ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    const bool decodes = compact_method_decodes(method);
+                    if (method == "context_prefill") {
+                        if (cp.p0 != 0) {
+                            clear_pending();
+                            send_error(task, "context_prefill evaluates the prompt again from its start, p0 has to be 0", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        if (lora_all_alora(slot->prompt.lora)) {
+                            clear_pending();
+                            send_error(task, "context_prefill is not supported with an aLoRA: a part of the prompt was evaluated without it", ERROR_TYPE_NOT_SUPPORTED);
+                            break;
+                        }
+                    }
+
+                    // the other methods that decode generate a text after the prompt, it has to fit into the slot
+                    if (decodes && method != "context_prefill") {
+                        const bool     sequential = method == "sequential_on_policy";
+                        const uint32_t n_room     = (uint32_t) std::max(0, slot->n_ctx - (int32_t) prompt_tokens);
+                        uint32_t &     n_text     = sequential ? cp.n_generate_q_sequential : cp.n_generate;
+                        if (n_room == 0 || (n_text != UINT32_MAX && n_text > n_room)) {
+                            clear_pending();
+                            send_error(task, string_format("%s generates a text after the prompt (%s), and the slot has room for %u more tokens",
+                                    method.c_str(), sequential ? "n_generate_q_sequential" : "n_generate", n_room), ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        if (n_text == UINT32_MAX) {
+                            n_text = std::min(sequential ? 64u : high_compression ? 512u : 256u, n_room);
+                        }
+                    }
+                    // the first token of that text. The logits in the context can be the ones of another slot
+                    const llama_token first_token = slot->prompt.tokens[prompt_tokens - 1];
+
+                    // so can the adapters and the kind of output. The next batch sets them for its slot
+                    if (decodes) {
+                        common_set_adapter_lora(ctx_tgt, slot->prompt.lora);
+                        llama_set_embeddings(ctx_tgt, false);
+                    }
 
                     // Run compaction
                     const int64_t t_start = ggml_time_us();
@@ -4525,6 +4538,7 @@ private:
                         ss_config.max_queries_per_kv_head = cp.max_queries_per_kv_head;
                         ss_config.nnls_iters              = cp.nnls_iters;
                         ss_config.lambda                  = cp.lambda;
+                        ss_config.first_token             = first_token;
                         llama_kv_compact_self_study_stats ss_stats;
                         ok = kv->compacted_prefix_self_study_from_live_kv(ctx_tgt, seq_id, target_tokens, live_suffix_pos0, ss_config, &ss_stats, cp.p0);
                     } else if (method == "chunked_self_study") {
@@ -4533,6 +4547,7 @@ private:
                         ss_config.max_queries_per_kv_head = cp.max_queries_per_kv_head;
                         ss_config.nnls_iters              = cp.nnls_iters;
                         ss_config.lambda                  = cp.lambda;
+                        ss_config.first_token             = first_token;
                         llama_kv_compact_self_study_stats ss_stats;
                         ok = kv->compacted_prefix_chunked_self_study_from_live_kv(ctx_tgt, seq_id, target_tokens, live_suffix_pos0, ss_config, &ss_stats, cp.p0);
                     } else if (method == "nonuniform") {
@@ -4549,6 +4564,7 @@ private:
                         op_config.max_queries_per_kv_head = cp.max_queries_per_kv_head;
                         op_config.nnls_iters              = cp.nnls_iters;
                         op_config.lambda                  = cp.lambda;
+                        op_config.first_token             = first_token;
                         llama_kv_compact_pipeline_stats stats;
                         ok = kv->compacted_prefix_iterative_on_policy_from_live_kv(ctx_tgt, seq_id, target_tokens, live_suffix_pos0, &stats, cp.p0, op_config);
                     } else if (method == "sequential_on_policy") {
@@ -4557,43 +4573,36 @@ private:
                         sq_config.max_queries_per_kv_head = cp.max_queries_per_kv_head;
                         sq_config.nnls_iters              = cp.nnls_iters;
                         sq_config.lambda                  = cp.lambda;
+                        sq_config.first_token             = first_token;
                         llama_kv_compact_pipeline_stats stats;
                         ok = kv->compacted_prefix_sequential_on_policy_from_live_kv(ctx_tgt, seq_id, target_tokens, live_suffix_pos0, &stats, cp.p0, sq_config);
                     } else if (method == "context_prefill") {
-                        // V4-G: Use Q captured during the original prefill if available,
-                        // otherwise fall back to repeat-prefill.
+                        // evaluates the prompt again and takes the queries of its tokens
                         llama_kv_compact_prefill_q_config pq_config;
-                        pq_config.max_queries_per_kv_head = (cp.max_queries_per_kv_head != UINT32_MAX)
-                            ? cp.max_queries_per_kv_head : 1024u;
+                        pq_config.max_queries_per_kv_head = cp.max_queries_per_kv_head;
                         pq_config.nnls_iters              = cp.nnls_iters;
                         pq_config.lambda                  = cp.lambda;
                         llama_kv_compact_prefill_q_stats pq_stats;
 
-                        if (slot->q_capture_state && slot->q_capture_state->n_layers > 0) {
-                            // Use pre-captured Q from context-prefill — zero extra cost.
-                            SRV_INF("context_prefill: using pre-captured Q (%d layers)\n",
-                                    slot->q_capture_state->n_layers);
-                            ok = llama_kv_compact_prefill_q_with_captured_state(
-                                *kv, seq_id, target_tokens, live_suffix_pos0,
-                                *slot->q_capture_state, pq_config, &pq_stats, cp.p0);
-                        } else {
-                            // Fallback: repeat-prefill to capture Q (doubles prefill cost).
-                            // Note: repeat-prefill requires p0=0 (llama_batch_get_one limitation).
-                            if (cp.p0 != 0) {
-                                clear_pending();
-                                send_error(task, "context_prefill repeat-prefill fallback requires p0=0", ERROR_TYPE_INVALID_REQUEST);
-                                break;
-                            }
-                            SRV_WRN("context_prefill: %s\n", "no pre-captured Q available, falling back to repeat-prefill");
-                            const auto & prefix_tokens = slot->prompt.tokens.get_text_tokens();
-                            ok = llama_kv_compact_prefill_q_from_live_kv(
-                                ctx_tgt, *kv, seq_id, target_tokens, live_suffix_pos0,
-                                prefix_tokens.data(), (uint32_t) prefix_tokens.size(),
-                                pq_config, &pq_stats, 0);
-                        }
+                        const auto & prompt_text = slot->prompt.tokens.get_text_tokens();
+                        ok = llama_kv_compact_prefill_q_from_live_kv(
+                            ctx_tgt, *kv, seq_id, target_tokens, live_suffix_pos0,
+                            prompt_text.data(), (uint32_t) prompt_text.size(),
+                            pq_config, &pq_stats, 0);
+                    }
+
+                    // a method that decodes changes the memory of the slot and brings it back. If that failed, it has removed the
+                    // sequence: the slot must not count on its tokens
+                    if (decodes && llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), seq_id) != slot->prompt.tokens.pos_next() - 1) {
+                        SLT_ERR(*slot, "%s", "the compaction has lost the state of the slot, clearing it\n");
+                        slot->prompt_clear();
+                        clear_pending();
+                        send_error(task, "Compaction failed and the slot lost its state, the next request computes its prompt again", ERROR_TYPE_SERVER);
+                        break;
                     }
 
                     if (!ok) {
+                        kv->compacted_prefix_clear(seq_id, true); // not in use yet
                         clear_pending();
                         send_error(task, "Compaction failed — check server logs for details", ERROR_TYPE_SERVER);
                         break;
@@ -4601,6 +4610,7 @@ private:
 
                     // Enable execution and optionally reclaim live KV
                     if (!kv->compacted_prefix_set_execution(seq_id, true)) {
+                        kv->compacted_prefix_clear(seq_id, true);
                         clear_pending();
                         send_error(task, "Failed to enable compacted prefix execution", ERROR_TYPE_SERVER);
                         break;
@@ -4646,9 +4656,9 @@ private:
                     res->live_suffix_tokens = live_suffix;
                     res->counts_before     = { counts_before.logical, counts_before.cells, counts_before.stored, counts_before.replaced };
                     res->counts_after      = { counts_after.logical,  counts_after.cells,  counts_after.stored,  counts_after.replaced };
-                    res->compacted_tokens  = target_tokens;
+                    res->compacted_tokens  = counts_after.stored; // nonuniform can keep fewer than the target
                     res->original_tokens   = compactable;
-                    res->compression_ratio = compactable > 0 ? (double) compactable / target_tokens : 0.0;
+                    res->compression_ratio = counts_after.stored > 0 ? (double) compactable / counts_after.stored : 0.0;
                     res->compaction_time_ms = t_compact_ms;
                     res->reclaimed          = reclaimed;
                     // Copy hybrid budget resolution metadata.
@@ -4894,27 +4904,6 @@ private:
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
         }
 
-        // V4-G: Install Q-capture callback if exactly one slot is prefilling with Q-capture.
-        // Multi-slot Q-capture is not supported (tensors can't be separated per-slot).
-        active_q_capture = nullptr;
-        {
-            int n_q_capture_slots = 0;
-            for (auto & slot : slots) {
-                if (slot.q_capture_state && slot.state == SLOT_STATE_PROCESSING_PROMPT) {
-                    active_q_capture = slot.q_capture_state.get();
-                    n_q_capture_slots++;
-                }
-            }
-            if (n_q_capture_slots > 1) {
-                SRV_WRN("context-prefill Q-capture disabled: %d slots prefilling\n", n_q_capture_slots);
-                active_q_capture = nullptr;
-            }
-        }
-        if (active_q_capture) {
-            active_q_capture->active = true;
-            llama_set_eval_callback(ctx_tgt, llama_q_capture_eval_callback, active_q_capture);
-        }
-
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
@@ -4953,42 +4942,6 @@ private:
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
-
-            // V4-G: post_decode() may have released the capturing slot, freeing the
-            // state. Uninstall the callback eagerly so the next view's llama_decode
-            // cannot write into freed memory.
-            if (active_q_capture && !q_capture_owner_alive()) {
-                llama_set_eval_callback(ctx_tgt, nullptr, nullptr);
-                active_q_capture = nullptr;
-            }
-        }
-
-        // V4-G: Restore callback and deactivate Q-capture after all batch views processed.
-        if (active_q_capture) {
-            // A decode error may have released the owning slot, freeing the state
-            // (slot release() -> reset() -> q_capture_state.reset()). Only touch the
-            // state if a slot still owns it; always restore the eval callback.
-            if (q_capture_owner_alive()) {
-                active_q_capture->active = false;
-            }
-            llama_set_eval_callback(ctx_tgt, nullptr, nullptr);
-
-            // Log captured Q stats for slots that finished prefill.
-            for (auto & slot : slots) {
-                if (slot.q_capture_state.get() == active_q_capture &&
-                        slot.state != SLOT_STATE_PROCESSING_PROMPT) {
-                    uint32_t total_tokens = 0;
-                    for (const auto & layer : slot.q_capture_state->layers) {
-                        if (layer.n_tokens > total_tokens) {
-                            total_tokens = layer.n_tokens;
-                        }
-                    }
-                    SLT_INF(slot, "context-prefill Q-capture complete: %u tokens captured across %d layers\n",
-                            total_tokens, slot.q_capture_state->n_layers);
-                }
-            }
-
-            active_q_capture = nullptr;
         }
     }
 
@@ -5386,14 +5339,6 @@ private:
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
-
-                        // V4-G: Initialize Q-capture for context-prefill if enabled.
-                        if (is_context_q_capture_enabled()) {
-                            slot.q_capture_state = std::make_unique<llama_q_capture_state>();
-                            llama_kv_compact_prepare_q_capture(ctx_tgt, *slot.q_capture_state);
-                            SLT_INF(slot, "context-prefill Q-capture initialized (%d layers)\n",
-                                    slot.q_capture_state->n_layers);
-                        }
 
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
@@ -6243,11 +6188,6 @@ private:
         } else {
             // success, apply batch metrics
             metrics_post_decode(off, batch.view.size(), has_output);
-        }
-
-        // V4-G: commit Q-capture data from this decode step
-        if (active_q_capture) {
-            active_q_capture->finalize_step();
         }
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
@@ -7144,6 +7084,31 @@ static int get_compact_id_slot(const json & data, int default_value) {
     }
     // a number that does not fit is not the number of a slot either. As a double, because 2^64 - 1 is -1 as an int64_t
     return (int) std::clamp<double>(value.get<double>(), INT_MIN, INT_MAX);
+}
+
+// fork (modelai): a number of the request for /compact, def if there is none. A compaction cannot be undone, so a value that is
+// not understood is an error, it must not end up as the default or as another number
+template <typename T>
+static T get_compact_number(const json & data, const char * name, T def, double min, double max) {
+    if (!data.contains(name) || data.at(name).is_null()) {
+        return def;
+    }
+    const json & value  = data.at(name);
+    const double number = value.is_number() ? value.get<double>() : NAN;
+    const bool   whole  = std::is_integral<T>::value;
+    if (!(number >= min && number <= max) || (whole && number != std::floor(number))) {
+        throw std::invalid_argument(string_format("\"%s\" must be %s from %.10g to %.10g", name, whole ? "an integer" : "a number", min, max));
+    }
+    return (T) number;
+}
+
+// fork (modelai): a number of tokens or queries, UINT32_MAX (automatic) if there is none or it is -1
+static uint32_t get_compact_count(const json & data, const char * name) {
+    const int count = get_compact_number(data, name, -1, -1, INT_MAX);
+    if (count == 0) {
+        throw std::invalid_argument(string_format("\"%s\" must not be 0", name));
+    }
+    return count < 0 ? UINT32_MAX : (uint32_t) count;
 }
 
 std::unique_ptr<server_res_generator> server_routes::create_response(bool bypass_sleep) {
@@ -8342,19 +8307,31 @@ void server_routes::init_routes() {
         auto & cp = task.compact_params;
         cp.slot_revision       = get_slot_revision(data);
         cp.id_slot             = get_compact_id_slot(data, cp.slot_revision.empty() ? 0 : -1);
+        if (data.contains("method") && !data.at("method").is_null() && !data.at("method").is_string()) {
+            throw std::invalid_argument("\"method\" must be a string");
+        }
+        if (data.contains("reclaim") && !data.at("reclaim").is_null() && !data.at("reclaim").is_boolean()) {
+            throw std::invalid_argument("\"reclaim\" must be true or false");
+        }
         cp.method              = json_value(data, "method",              std::string("select"));
-        cp.target_tokens       = json_value(data, "target_tokens",       -1);
-        cp.ratio               = json_value(data, "ratio",               2.0f);
-        cp.live_suffix_tokens  = json_value(data, "live_suffix_tokens",  0);
-        cp.p0                  = json_value(data, "p0",                  (llama_pos) 0);
-        cp.max_queries         = json_value(data, "max_queries",         (uint32_t) UINT32_MAX);
-        cp.nnls_iters          = json_value(data, "nnls_iters",          -1);
-        cp.lambda              = json_value(data, "lambda",              -1.0f);
-        cp.n_generate          = json_value(data, "n_generate",          (uint32_t) UINT32_MAX);
-        cp.max_queries_per_kv_head = json_value(data, "max_queries_per_kv_head", (uint32_t) UINT32_MAX);
         cp.reclaim             = json_value(data, "reclaim",             true);
-        cp.n_on_policy_passes  = json_value(data, "n_on_policy_passes",  (uint32_t) UINT32_MAX);
-        cp.n_generate_q_sequential = json_value(data, "n_generate_q_sequential", (uint32_t) 64);
+        cp.target_tokens       = get_compact_number(data, "target_tokens",      -1, -1, INT_MAX);
+        cp.ratio               = get_compact_number(data, "ratio",              2.0f, -1e9, 1e9);
+        cp.live_suffix_tokens  = get_compact_number(data, "live_suffix_tokens", 0, 0, INT_MAX);
+        cp.p0                  = get_compact_number(data, "p0",                 (llama_pos) 0, INT_MIN, INT_MAX);
+        cp.max_queries         = get_compact_count (data, "max_queries");
+        cp.nnls_iters          = get_compact_number(data, "nnls_iters",         -1, -1, 1000);
+        cp.lambda              = get_compact_number(data, "lambda",             -1.0f, -1.0, 1e9);
+        cp.n_generate          = get_compact_count (data, "n_generate");
+        cp.max_queries_per_kv_head = get_compact_count(data, "max_queries_per_kv_head");
+        cp.n_on_policy_passes  = (uint32_t) get_compact_number(data, "n_on_policy_passes", -1, -1, 100); // -1 is UINT32_MAX: automatic
+        cp.n_generate_q_sequential = get_compact_count(data, "n_generate_q_sequential");
+        if (cp.target_tokens == 1) {
+            throw std::invalid_argument("\"target_tokens\" must be at least 2");
+        }
+        if (cp.lambda < 0.0f && cp.lambda != -1.0f) {
+            throw std::invalid_argument("\"lambda\" must be -1 (automatic) or at least 0");
+        }
 
         res->rd.post_task(std::move(task));
 

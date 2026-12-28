@@ -31,6 +31,9 @@ struct llama_kv_compact_self_study_config {
     // allocation would exceed this limit.  Prevents OOM on ≤16 GB machines.
     // Set to 0 to disable the guard (not recommended).
     uint32_t max_q_capture_mb = 1024;  // 1 GB default
+
+    // First token of the generated text, see llama_kv_compact_first_token()
+    llama_token first_token = LLAMA_TOKEN_NULL;
 };
 
 // Statistics output
@@ -97,11 +100,9 @@ struct llama_q_capture_state {
 
 // cb_eval callback function for Q-capture.
 //
-// Ask phase (ask=true):  continues evaluation; the receive phase selects self-attention queries
-//   (dimension filtering deferred to append_from_tensor in the receive phase)
-// Receive phase (ask=false): copies GPU-synced tensor data into the capture state
-//
-// Must return true to continue graph computation, false to abort.
+// Ask phase (ask=true):  returns true for the self-attention queries, which the scheduler then passes to the receive phase
+//   (dimension filtering deferred to append_from_tensor in the receive phase), and false for all other nodes
+// Receive phase (ask=false): copies GPU-synced tensor data into the capture state. Returns true, false would cancel the graph
 bool llama_q_capture_eval_callback(struct ggml_tensor * t, bool ask, void * user_data);
 
 // ---------------------------------------------------------------------------
@@ -109,17 +110,39 @@ bool llama_q_capture_eval_callback(struct ggml_tensor * t, bool ask, void * user
 // ---------------------------------------------------------------------------
 
 struct llama_context;
+struct llama_hparams;
 
-// Generate n_generate continuation tokens from the current context state,
+// llama_decode() of tokens that follow each other in any sequence (llama_batch_get_one() only knows sequence 0).
+// The last token has an output.
+int32_t llama_kv_compact_decode(
+        struct llama_context * ctx,
+        llama_seq_id seq_id,
+        llama_pos pos0,
+        const llama_token * tokens,
+        uint32_t n_tokens);
+
+// The first token of a text that continues a sequence: first_token, or if it is LLAMA_TOKEN_NULL the most likely one after
+// the last decode. The context does not know which sequence that was, so a caller with more than one gives the token.
+// Returns LLAMA_TOKEN_NULL if there are no logits.
+llama_token llama_kv_compact_first_token(struct llama_context * ctx, llama_token first_token);
+
+// The number of tokens whose queries of all layers fit into max_mb, at least 1. No limit if max_mb is 0.
+uint32_t llama_kv_compact_q_capture_max_tokens(const struct llama_hparams & hparams, uint32_t max_mb);
+
+// Generate n_generate continuation tokens from the current state of the sequence,
 // capturing post-RoPE Q tensors into q_state via cb_eval.
+//
+// The text is written into the memory of the sequence and removed again: the sequence is as it was before, also its
+// recurrent state and its sliding window. If that fails, the sequence is removed from the memory and the result is false.
 //
 // temperature controls sampling diversity:
 //   - 0.0 = greedy (argmax)
 //   - > 0.0 = softmax(logits / temp) with random sampling
 //
 // Caller contract:
-//   - seq_id MUST be 0 (enforced by assert)
-//   - Context must have been prefilled (logits available from last decode)
+//   - first_token is the first token of the text. LLAMA_TOKEN_NULL: it is sampled from the logits of
+//     the last decode, which has to be the one of this sequence
+//   - the adapters of the context are the ones of the sequence, and llama_set_embeddings() is off
 //   - q_state must be initialized via reset() before this call
 //   - KV cache must have room for n_generate additional tokens
 //
@@ -130,7 +153,8 @@ bool llama_kv_compact_self_study_generate(
         uint32_t n_generate,
         llama_seq_id seq_id,
         float temperature = 0.0f,
-        uint32_t seed = 42);
+        uint32_t seed = 42,
+        llama_token first_token = LLAMA_TOKEN_NULL);
 
 // ---------------------------------------------------------------------------
 // GQA regrouping + subsampling (slice 6b-3)
@@ -185,8 +209,7 @@ class llama_kv_cache;
 //      b. Write compacted K/V/beta payloads
 //
 // Caller contract:
-//   - seq_id MUST be 0 (llama_batch_get_one limitation)
-//   - Context must have been prefilled (logits available)
+//   - The one of llama_kv_compact_self_study_generate() for the context, config.first_token is the first token of the text
 //   - KV cache must have room for config.n_generate additional tokens
 //   - live_suffix_pos0 must be > p0
 //   - target_tokens must be > 0

@@ -22,6 +22,7 @@ Supported query sources:
 
 - Cache-key surrogates: reuse live K vectors as approximate Q vectors.
 - Self-study queries: autoregressively generate continuation tokens, capture post-RoPE Q tensors through `cb_eval`, regroup Q heads into KV-head matrices, then subsample.
+- Prefill queries: evaluate the text of the conversation again and capture its queries in the same way.
 
 The self-study path is higher quality because Q and K are both represented in the same RoPE-baked space used by the real attention computation. Cache-key surrogates remain useful as a cheaper fallback.
 
@@ -44,7 +45,7 @@ The beta term preserves the additive attention correction introduced by Attentio
 Key properties:
 
 - All solver math is fp32.
-- Regularization uses `lambda = 1e-6`.
+- Regularization uses `lambda = 1e-6`, or `1e-5` from a ratio of 10.
 - Beta is stored in compacted-prefix payloads after fitting.
 - The `select` pipeline uses zero beta by design.
 - Beta is a logit added after the softmax scale: `kq_scale * (q . k) + beta`. At runtime it enters through the attention bias, which `build_attn_mha` adds to the KQ mask (after the scale); with ALiBi the mask is multiplied by each head's slope, so beta is divided by that slope when it is materialized. `test-kv-compact-beta-units` checks these units with weight-independent identities.
@@ -76,7 +77,9 @@ For non-GQA models, regrouping becomes a pass-through with one Q head per KV hea
 
 ## Pipeline Modes
 
-### Select
+The names in parentheses are the methods of `POST /compact`; the [server README](../tools/server/README.md#post-compact-compact-the-kv-cache-of-a-slot) has the request and its parameters. `llama_kv_cache_compact()` offers the five methods that do not decode. The server allows only `select` by default (`LLAMA_COMPACT_ALLOWED_METHODS`).
+
+### Select (`select`)
 
 - Query source: none
 - Selection: the earliest positions of the range
@@ -84,7 +87,7 @@ For non-GQA models, regrouping becomes a pass-through with one Q head per KV hea
 - V: copied from selected live rows
 - Flash attention: compatible
 
-### Fit
+### Fit (`solver`)
 
 - Query source: cache-key surrogates
 - Selection: top-k scores followed by solver fitting
@@ -92,7 +95,7 @@ For non-GQA models, regrouping becomes a pass-through with one Q head per KV hea
 - V: least-squares fit
 - Flash attention: requires non-flash path because non-zero beta uses additive `kq_b`
 
-### OMP
+### OMP (`omp`)
 
 - Query source: cache-key surrogates
 - Selection: OMP with periodic NNLS refits
@@ -100,11 +103,34 @@ For non-GQA models, regrouping becomes a pass-through with one Q head per KV hea
 - V: least-squares fit
 - Flash attention: requires non-flash path
 
-### Self-study
+### Chunked (`chunked`)
+
+- Like fit, but the tokens are selected in chunks of 8192, each with its share of the target. For ranges that are too long for one solve
+
+### Nonuniform (`nonuniform`)
+
+- Like fit, but every head selects its own number of tokens: more if its attention is concentrated on a few. The union of all selections is kept, so it can be smaller than the target. A head gets beta = -inf for the tokens that only other heads selected
+- The target has to allow 2 tokens for each head
+
+### Self-study (`self_study`, `chunked_self_study`)
 
 - Query source: autoregressive continuation with Q capture
-- Selection / fitting: same solver stages as full fit mode
+- Selection / fitting: same solver stages as full fit mode; the chunked variant scores the range in chunks of 8192 tokens
 - Flash attention: zero-beta mode remains compatible; non-zero beta requires non-flash path
+
+### On-policy (`on_policy`, `sequential_on_policy`)
+
+- `on_policy`: a fit, then up to `n_on_policy_passes` times a continuation that is generated with the compacted tokens in use, and a new fit of beta and V to its queries. It stops early if the residual improves by less than 0.5%, and fails if one of the fits fails
+- `sequential_on_policy`: a fit, then for every layer in turn a short continuation and a new fit of this layer, so that a layer sees what the fits before it have changed. A layer whose new fit fails keeps the first one
+
+### Context prefill (`context_prefill`)
+
+- Query source: the text of the conversation, evaluated again from position 0
+- Selection / fitting: same solver stages as full fit mode
+
+### Methods that decode
+
+The last three groups run the model in the memory of the sequence that they compact. When they are done, the sequence is as it was: the generated tokens are gone, and the recurrent state of a hybrid model and the sliding window have their old content. If that fails, the sequence is removed from the memory, and the caller has to evaluate its text again. Other sequences are not touched. The caller sets the adapters of the sequence and turns off `llama_set_embeddings()`. The text starts with the token that the caller gives, because the logits of the last decode can belong to another sequence.
 
 ## Quality Metrics
 
@@ -145,7 +171,7 @@ The implementation does not currently provide:
 
 - M-RoPE execution support
 - SWA-layer compaction
-- hybrid recurrent-attention compaction
+- compaction of recurrent layers: on a hybrid model, only the attention layers are compacted
 - public API guarantees for compacted-prefix internals
 
-Those remain explicitly gated or deferred.
+Those remain explicitly gated or deferred. The [support matrix](kv-compaction-integration.md#architecture-support-matrix) has the details.

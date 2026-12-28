@@ -298,21 +298,48 @@ int main() {
         bool accepted = llama_q_capture_eval_callback(tc3d.t, true, &state);
         if (!check(test_prefix, accepted, "callback ask: 3D Qcur should be accepted", rc)) return rc;
 
-        // Non-Qcur tensor name — should pass through
-        tensor_ctx tc_other;
-        if (!check(test_prefix, make_f32_tensor_3d(tc_other, "Kcur-0", 2, 2, 1, data),
-                   "callback ask: create non-Qcur tensor", rc)) return rc;
-        bool passed_through = llama_q_capture_eval_callback(tc_other.t, true, &state);
-        if (!check(test_prefix, passed_through, "callback ask: non-Qcur should pass through", rc)) return rc;
+        // All other nodes are not asked for: the scheduler computes and synchronizes a node that is asked for alone.
+        // The receive phase never cancels the graph, whatever it is given.
+        for (const char * name : { "Kcur-0", "Qcur_cross-0", "Qcur", "Qcur-", "Qcur-x", "leaf_3" }) {
+            tensor_ctx tc_other;
+            if (!check(test_prefix, make_f32_tensor_3d(tc_other, name, 2, 2, 1, data),
+                       "callback ask: create another tensor", rc)) return rc;
+            if (!check(test_prefix, !llama_q_capture_eval_callback(tc_other.t, true, &state),
+                       std::string("callback ask: should not ask for ") + name, rc)) return rc;
+            if (!check(test_prefix, llama_q_capture_eval_callback(tc_other.t, false, &state) && state.layers[0].data.empty(),
+                       std::string("callback receive: should ignore and continue after ") + name, rc)) return rc;
+        }
 
-        // Inactive state — should pass through
+        // Inactive or null state: nothing is asked for, the graph continues
         state.active = false;
-        bool inactive_result = llama_q_capture_eval_callback(tc3d.t, true, &state);
-        if (!check(test_prefix, inactive_result, "callback ask: inactive should pass through", rc)) return rc;
+        if (!check(test_prefix, !llama_q_capture_eval_callback(tc3d.t, true, &state) &&
+                                 llama_q_capture_eval_callback(tc3d.t, false, &state) && state.layers[0].data.empty(),
+                   "callback: an inactive state should capture nothing", rc)) return rc;
+        if (!check(test_prefix, !llama_q_capture_eval_callback(tc3d.t, true, nullptr) &&
+                                 llama_q_capture_eval_callback(tc3d.t, false, nullptr),
+                   "callback: a null state should capture nothing", rc)) return rc;
+    }
 
-        // Null state — should not crash
-        bool null_result = llama_q_capture_eval_callback(tc3d.t, true, nullptr);
-        if (!check(test_prefix, null_result, "callback ask: null state should pass through", rc)) return rc;
+    // -----------------------------------------------------------------------
+    // Test 6b: a decode of several ubatches overwrites the pending queries, a later ubatch can have more tokens
+    // -----------------------------------------------------------------------
+    {
+        llama_q_capture_state state;
+        state.reset(1, 2, 2);
+        state.active = true;
+
+        const float one[]   = {1.0f, 2.0f, 3.0f, 4.0f};
+        const float three[] = {5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f, 16.0f};
+        tensor_ctx tc_one, tc_three;
+        if (!check(test_prefix, make_f32_tensor_3d(tc_one, "Qcur-0", 2, 2, 1, one) &&
+                                make_f32_tensor_3d(tc_three, "Qcur-0", 2, 2, 3, three),
+                   "larger ubatch: create tensors", rc)) return rc;
+        llama_q_capture_eval_callback(tc_one.t,   false, &state);
+        llama_q_capture_eval_callback(tc_three.t, false, &state);
+        state.finalize_step();
+        const auto & lq = state.layers[0];
+        if (!check(test_prefix, lq.n_tokens == 3 && lq.data == std::vector<float>(three, three + 12),
+                   "larger ubatch: should have its three tokens", rc)) return rc;
     }
 
     // -----------------------------------------------------------------------

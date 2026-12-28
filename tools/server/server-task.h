@@ -228,7 +228,7 @@ struct server_task {
         uint32_t    max_queries_per_kv_head = UINT32_MAX; // self_study param (UINT32_MAX = auto)
         bool        reclaim             = true;      // reclaim live KV cells after compaction
         uint32_t    n_on_policy_passes  = UINT32_MAX; // on_policy iterations (UINT32_MAX = auto)
-        uint32_t    n_generate_q_sequential = 64;    // sequential_on_policy per-layer generation
+        uint32_t    n_generate_q_sequential = UINT32_MAX; // sequential_on_policy per-layer generation (UINT32_MAX = auto)
     };
     compact_action compact_params;
 
