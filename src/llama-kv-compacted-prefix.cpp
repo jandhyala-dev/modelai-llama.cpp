@@ -669,7 +669,8 @@ bool llama_compacted_prefix_store::seq_cp(llama_seq_id seq_id_src, llama_seq_id 
     dst.enabled             = true;
     dst.execution_enabled   = src_in_use; // the source has passed the checks of set_execution_enabled()
     dst.is_imrope           = src.is_imrope;
-    dst.logical_token_count = std::max(dst.logical_token_count, src.logical_token_count);
+    // both can have tokens that the other one does not have
+    dst.logical_token_count = std::max({ dst.logical_token_count, src.logical_token_count, dst.compacted_token_count() });
     dst.replaced.add(in_range(src.replaced));
     if (!src_in_use) {
         // the cells of the source were copied, too

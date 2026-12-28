@@ -745,6 +745,19 @@ int test_seq_cp_merge() {
     store.seq_cp(1, 0, 3, -1);
     if (!check(s0->logical_positions == positions({ 0, 3, 6, 12, 14, 21 }) && is(0, 1, 2, 0) && s0->replaced.count() == 30, "the same copy again should change nothing", rc)) return rc;
 
+    // more tokens than either range had positions: a state with them can be saved and loaded
+    for (const llama_seq_id seq_id : { 2, 3 }) {
+        if (!check(store.configure_seq(seq_id, 3, { 0, 1, 2 }, 3) && store.set_execution(seq_id, true), "configure_seq for the merge should succeed", rc)) return rc;
+    }
+    store.seq_add(3, 0, -1, 3);
+    store.seq_cp(3, 2, -1, -1);
+    test_io_write_buffer writer;
+    store.state_write(writer, 2);
+    store.clear_seq(2);
+    test_io_read_buffer reader(writer.buf);
+    if (!check(!expect_throw([&]() { store.state_read(reader, 2); }), "the state of a target should load", rc)) return rc;
+    if (!check(store.get_seq(2)->logical_positions == positions({ 0, 1, 2, 3, 4, 5 }) && store.execution_enabled(2), "a state should have the tokens of both", rc)) return rc;
+
     return rc;
 }
 
