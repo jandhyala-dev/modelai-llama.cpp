@@ -594,7 +594,7 @@ Note for `multimodal_data` in JSON object prompts. This should be an array of st
 `n_keep`: Specify the number of tokens from the prompt to retain when the context size is exceeded and tokens need to be discarded. The number excludes the BOS token.
 By default, this value is set to `0`, meaning no tokens are kept. Use `-1` to retain all tokens from the prompt.
 
-`n_cmpl`: Number of completions to generate from the current prompt. If input has multiple prompts, the output will have N prompts times `n_cmpl` entries. *(this fork)* With a unified KV cache, the completions read the same cells for their prompt. A request that gets the slot of a finished one while another still generates does not use `n_cache_reuse`, and waits before a context shift until the other one has ended.
+`n_cmpl`: Number of completions to generate from the current prompt. If input has multiple prompts, the output will have N prompts times `n_cmpl` entries. *(this fork)* With a unified KV cache, the completions read the same cells for their prompt. A request that gets the slot of a finished one while another still generates does not use `n_cache_reuse`, and waits before a context shift until the other one has ended. With `--backend-sampling`, a request for several completions samples on the CPU: they begin with the same logits, and the backend would give all of them the same first token.
 
 `n_cache_reuse`: Min chunk size to attempt reusing from the cache via KV shifting. For more info, see `--cache-reuse` arg. Default: `0`, which is disabled. Ignored for recurrent and hybrid models.
 

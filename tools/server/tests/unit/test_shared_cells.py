@@ -182,3 +182,22 @@ def test_slot_action_leaves_the_other_answer_alone(action: str):
     run = run_while_second_generates(prompt, seed, 300, act)
     assert run.after_first.status_code == 200, run.after_first.body
     assert max_prob_diff(run.second, undisturbed.second) < MAX_NOISE
+
+
+def test_each_answer_samples_its_first_token():
+    """The answers begin with the same logits. The backend samples one token from them, and that would be the first of every answer."""
+    global server
+    server.n_slots = 4
+    server.start()
+
+    def answers(backend_sampling: bool) -> list[list[int]]:
+        res = server.make_request("POST", "/completion", data={
+            "prompt": STORY + "They found a", "n_cmpl": 4, "n_predict": 8, "seed": 42, "temperature": 1.5, "min_p": 0.0, "top_p": 1.0,
+            "ignore_eos": True, "cache_prompt": False, "return_tokens": True, "backend_sampling": backend_sampling,
+        })
+        assert res.status_code == 200, res.body
+        return [answer["tokens"] for answer in res.body]
+
+    expected = answers(backend_sampling=False)
+    assert len({tokens[0] for tokens in expected}) > 1, "the answers of this seed must not begin with the same token"
+    assert answers(backend_sampling=True) == expected

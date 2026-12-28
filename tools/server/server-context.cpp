@@ -2857,6 +2857,9 @@ private:
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
+            // the answers to one request sample their first tokens from the same logits, and the backend would sample one token for all
+            use_backend_sampling &= !task.is_parent() && !task.is_child();
+
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
