@@ -44,6 +44,19 @@ void llama_q_capture_state::reset(int32_t n_layers_, uint32_t n_embd_head_, uint
     }
 }
 
+// Read the start of a captured tensor as F32.
+static void q_capture_read(const struct ggml_tensor * t, float * dst, size_t n) {
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(t, dst, 0, n * sizeof(float));
+        return;
+    }
+
+    GGML_ASSERT(t->type == GGML_TYPE_BF16);
+    std::vector<ggml_bf16_t> tmp(n);
+    ggml_backend_tensor_get(t, tmp.data(), 0, n * sizeof(ggml_bf16_t));
+    ggml_bf16_to_fp32_row(tmp.data(), dst, (int64_t) n);
+}
+
 void llama_q_capture_state::append_from_tensor(int32_t il, const struct ggml_tensor * t) {
     if (il < 0 || il >= n_layers) {
         LLAMA_LOG_WARN("q_capture: layer index %d out of range [0, %d)\n", il, n_layers);
@@ -65,9 +78,10 @@ void llama_q_capture_state::append_from_tensor(int32_t il, const struct ggml_ten
         return;
     }
 
-    // Ensure the tensor is F32
-    if (t->type != GGML_TYPE_F32) {
-        LLAMA_LOG_WARN("q_capture: expected F32 tensor, got type %d\n", (int)t->type);
+    // With BF16 activations (cparams.act_type) the queries are BF16, build_attn() casts them to F32 after this node.
+    // A query that is skipped is not an error: the compaction takes the keys instead, with a lower quality.
+    if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_BF16) {
+        LLAMA_LOG_WARN("q_capture: expected an F32 or BF16 tensor, got type %d\n", (int)t->type);
         return;
     }
 
@@ -85,12 +99,12 @@ void llama_q_capture_state::append_from_tensor(int32_t il, const struct ggml_ten
     // Subsequent calls: overwrite at the same offset (last one wins).
     if (lq.has_pending) {
         // Overwrite the pending data at the same offset
-        ggml_backend_tensor_get(t, lq.data.data() + lq.pending_off, 0, new_floats * sizeof(float));
+        q_capture_read(t, lq.data.data() + lq.pending_off, new_floats);
     } else {
         // First Qcur for this layer in this step: append
         const size_t old_size = lq.data.size();
         lq.data.resize(old_size + new_floats);
-        ggml_backend_tensor_get(t, lq.data.data() + old_size, 0, new_floats * sizeof(float));
+        q_capture_read(t, lq.data.data() + old_size, new_floats);
 
         lq.pending_off = old_size;
         lq.has_pending = true;

@@ -10,6 +10,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -64,9 +65,9 @@ bool make_f32_tensor_2d(tensor_ctx & tc, const char * name,
     return true;
 }
 
-bool make_f32_tensor_3d(tensor_ctx & tc, const char * name,
-                        int64_t d0, int64_t d1, int64_t d2,
-                        const float * data) {
+bool make_tensor_3d(tensor_ctx & tc, ggml_type type, const char * name,
+                    int64_t d0, int64_t d1, int64_t d2,
+                    const void * data) {
     struct ggml_init_params params = {
         /* .mem_size   = */ ggml_tensor_overhead() * 2,
         /* .mem_buffer = */ nullptr,
@@ -75,7 +76,7 @@ bool make_f32_tensor_3d(tensor_ctx & tc, const char * name,
     tc.ctx = ggml_init(params);
     if (!tc.ctx) { return false; }
 
-    tc.t = ggml_new_tensor_3d(tc.ctx, GGML_TYPE_F32, d0, d1, d2);
+    tc.t = ggml_new_tensor_3d(tc.ctx, type, d0, d1, d2);
     if (!tc.t) { return false; }
 
     ggml_set_name(tc.t, name);
@@ -88,6 +89,12 @@ bool make_f32_tensor_3d(tensor_ctx & tc, const char * name,
 
     ggml_backend_tensor_set(tc.t, data, 0, ggml_nbytes(tc.t));
     return true;
+}
+
+bool make_f32_tensor_3d(tensor_ctx & tc, const char * name,
+                        int64_t d0, int64_t d1, int64_t d2,
+                        const float * data) {
+    return make_tensor_3d(tc, GGML_TYPE_F32, name, d0, d1, d2, data);
 }
 
 } // namespace
@@ -232,6 +239,47 @@ int main() {
 
         // Should be silently rejected — no data appended
         if (!check(test_prefix, state.layers[0].data.empty(), "dim mismatch: should reject mismatched tensor", rc)) return rc;
+    }
+
+    // -----------------------------------------------------------------------
+    // Test 5b: queries in BF16 (--act-type bf16), and a type that no query has
+    // -----------------------------------------------------------------------
+    {
+        llama_q_capture_state state;
+        state.reset(1, 2, 2);
+        state.active = true;
+
+        // two steps, the first one with a BF16 tensor before and after a norm: the last one counts, and nothing behind the
+        // values of this step is written (BF16 has half the size, a read of n floats would run over the end of the tensor)
+        const float first[8]  = {9.0f, 9.0f, 9.0f, 9.0f, 9.0f, 9.0f, 9.0f, 9.0f};
+        const float second[8] = {1.0f, -2.5f, 0.15625f, 96.0f, -0.0078125f, 3.0f, 1024.0f, -7.0f};  // exact in BF16
+        const float third[4]  = {5.0f, 6.0f, 7.0f, 8.0f};
+        ggml_bf16_t first_bf16[8];
+        ggml_bf16_t second_bf16[8];
+        ggml_fp32_to_bf16_row(first,  first_bf16,  8);
+        ggml_fp32_to_bf16_row(second, second_bf16, 8);
+
+        tensor_ctx tc1, tc2, tc3, tc4;
+        if (!check(test_prefix, make_tensor_3d(tc1, GGML_TYPE_BF16, "Qcur-0", 2, 2, 2, first_bf16) &&
+                                make_tensor_3d(tc2, GGML_TYPE_BF16, "Qcur_normed-0", 2, 2, 2, second_bf16) &&
+                                make_f32_tensor_3d(tc3, "Qcur-0", 2, 2, 1, third) &&
+                                make_tensor_3d(tc4, GGML_TYPE_I32, "Qcur-0", 2, 2, 1, third),
+                   "bf16: create tensors", rc)) return rc;
+
+        llama_q_capture_eval_callback(tc1.t, false, &state);
+        llama_q_capture_eval_callback(tc2.t, false, &state);
+        state.finalize_step();
+        llama_q_capture_eval_callback(tc3.t, false, &state);
+        state.finalize_step();
+        llama_q_capture_eval_callback(tc4.t, false, &state);
+        state.finalize_step();
+
+        const auto & lq = state.layers[0];
+        if (!check(test_prefix, lq.n_tokens == 3, "bf16: should have the tokens of both steps, and none of the I32 tensor", rc)) return rc;
+        if (!check(test_prefix, lq.data.size() == 12 &&
+                                std::equal(second, second + 8, lq.data.begin()) &&
+                                std::equal(third,  third  + 4, lq.data.begin() + 8),
+                   "bf16: the values should be those of the last tensor of each step", rc)) return rc;
     }
 
     // -----------------------------------------------------------------------
