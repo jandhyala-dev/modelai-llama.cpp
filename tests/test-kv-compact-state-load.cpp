@@ -535,17 +535,13 @@ void check_failed_save(llama_model * model) {
     const bytes  saved   = read_file();
     check(n_saved > 0 && saved.size() == n_saved, "a state is saved to a file");
 
-    // the context tries to reserve its graphs once for a new setting, so each try gets a new sampler
-    std::vector<llama_sampler_ptr> samplers;
-    const auto set_huge = [&]() {
-        samplers.push_back(make_huge_sampler());
-        return llama_set_sampler(ctx.get(), 0, nullptr) && llama_set_sampler(ctx.get(), 0, samplers.back().get());
-    };
-    if (set_huge()) {
+    // every save tries to reserve the graphs again
+    llama_sampler_ptr smpl = make_huge_sampler();
+    if (llama_set_sampler(ctx.get(), 0, smpl.get())) {
         check(llama_state_seq_get_size(ctx.get(), 0) == 0, "a state that cannot be saved has no size");
-        check(set_huge() && llama_state_seq_save_file(ctx.get(), file.c_str(), 0, &token, 1) == 0 && read_file() == saved,
+        check(llama_state_seq_save_file(ctx.get(), file.c_str(), 0, &token, 1) == 0 && read_file() == saved,
               "a state that cannot be saved leaves the file as it was");
-        check(set_huge() && !llama_state_save_file(ctx.get(), file.c_str(), &token, 1) && read_file() == saved,
+        check(!llama_state_save_file(ctx.get(), file.c_str(), &token, 1) && read_file() == saved,
               "a whole context that cannot be saved leaves the file as it was");
         check(llama_set_sampler(ctx.get(), 0, nullptr) && llama_state_seq_save_file(ctx.get(), file.c_str(), 0, &token, 1) == n_saved &&
               read_file() == saved, "it is saved again without that sampler");

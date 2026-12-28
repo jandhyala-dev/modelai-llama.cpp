@@ -1196,8 +1196,6 @@ void llama_context::sched_reserve() {
         return;
     }
 
-    sched_need_reserve = false;
-
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
@@ -1406,6 +1404,9 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+
+    // fork (modelai): not before all of it worked, a reserve that fails is tried again
+    sched_need_reserve = false;
 }
 
 // fork (modelai): the graph that is reserved has all streams of the cache, and each of them has as many tokens. For a ubatch with a
@@ -1547,6 +1548,8 @@ bool llama_context::memory_update(bool optimize) {
             if (abort_callback_old) {
                 set_abort_callback(abort_callback_old, abort_callback_data_old);
             }
+            // the plan is the one of the update, and a buffer that could not grow for it is gone
+            sched_need_reserve = true;
             throw;
         }
         if (abort_callback_old) {
@@ -2538,7 +2541,13 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         t_compute_start_us = ggml_time_us();
     }
 
-    sched_reserve();
+    // fork (modelai): see decode()
+    try {
+        sched_reserve();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return -2;
+    }
 
     n_queued_tokens += n_tokens;
 
@@ -2874,12 +2883,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
-    sched_reserve();
+    // fork (modelai): Without memory for the graphs these two throw, before the batch has changed anything. Nothing above
+    // llama_decode() expects an exception. The next decode tries again
+    try {
+        sched_reserve();
+
+        // handle any pending shifts/copies
+        memory_update(false);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return -2;
+    }
 
     bool did_optimize = false;
-
-    // handle any pending shifts/copies
-    memory_update(false);
 
     llama_memory_context_ptr mctx;
 

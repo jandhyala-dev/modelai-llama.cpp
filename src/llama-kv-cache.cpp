@@ -2260,16 +2260,15 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             res->reset();
 
             auto * gf = build_graph_shift(res, lctx);
+            // fork (modelai): the shift is still pending after a failure, and a decode that goes on would use the K of the old positions
             if (!ggml_backend_sched_alloc_graph(sched, gf)) {
-                LLAMA_LOG_ERROR("%s: failed to allocate compute graph for K-shift\n", __func__);
-                return updated;
+                throw std::runtime_error("failed to allocate compute graph for K-shift");
             }
 
             res->set_inputs(nullptr);
 
             if (lctx->graph_compute(gf, false) != GGML_STATUS_SUCCESS) {
-                LLAMA_LOG_ERROR("%s: failed to compute K-shift\n", __func__);
-                return updated;
+                throw std::runtime_error("failed to compute K-shift");
             }
 
             updated = true;
