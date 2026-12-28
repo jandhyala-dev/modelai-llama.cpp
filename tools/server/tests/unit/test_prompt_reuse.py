@@ -8,6 +8,7 @@ import struct
 import zlib
 
 import pytest
+from unit.test_compact_slots import generated_model
 from utils import *
 
 server = ServerPreset.tinygemma3()
@@ -95,3 +96,25 @@ def test_next_turn_of_a_chat_with_an_image():
     # the first prompt with its image is the start of the second one
     assert n_first > 256
     assert second["timings"]["cache_n"] >= n_first
+
+
+@pytest.mark.parametrize("model", ["mamba2-dense", "jamba-dense", "nemotron_h-dense"])
+def test_removed_text_does_not_come_back(model: str):
+    """A recurrent state has read the text that n_cache_reuse takes out of the middle of a prompt, so it cannot be used.
+    Upstream's test_completion_cache_reuse covers a hybrid model, this one also a model without any attention."""
+    global server
+    server = ServerPreset.tinyllama2()
+    server.model_hf_repo = server.model_hf_file = None
+    server.model_file = generated_model(f"{model}.gguf")
+    server.n_ctx = 256
+    server.n_slots = 1
+    server.n_batch = server.n_ubatch = 64  # makes a checkpoint of the first prompt behind the text that is removed
+    server.cache_ram = 0  # else the state of the first run comes back
+    server.temperature = 0.0
+    server.start()
+    start, removed, rest = ([5 + (i * k) % 120 for i in range(n)] for n, k in ((20, 3), (24, 7), (80, 11)))
+    expected = complete(start + rest, n_predict=4, n_probs=5, cache_prompt=False)
+    complete(start + removed + rest, n_predict=1)
+    actual = complete(start + rest, n_predict=4, n_probs=5, n_cache_reuse=8)
+    assert actual["timings"]["cache_n"] <= len(start)
+    assert actual["completion_probabilities"] == expected["completion_probabilities"]
