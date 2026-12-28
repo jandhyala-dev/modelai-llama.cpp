@@ -235,6 +235,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--metrics` | enable prometheus compatible metrics endpoint (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_METRICS) |
 | `--props` | enable changing global properties via POST /props (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_PROPS) |
 | `--slots, --no-slots` | expose slots monitoring endpoint (default: enabled)<br/>(env: LLAMA_ARG_ENDPOINT_SLOTS) |
+| `--endpoint-compact, --no-endpoint-compact` | expose KV cache compaction endpoint /compact (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_COMPACT) |
 | `--slot-save-path PATH` | path to save slot kv cache (default: disabled)<br/>(env: LLAMA_ARG_SLOT_SAVE_PATH) |
 | `--media-path PATH` | directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled) |
 | `--media-allow-private-urls` | allow http(s) media URLs (e.g. image_url) that point to local or private addresses (default: disabled, only public addresses)<br/>(env: LLAMA_ARG_MEDIA_ALLOW_PRIVATE_URLS) |
@@ -256,6 +257,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--chat-template-file JINJA_TEMPLATE_FILE` | set custom jinja chat template file (default: template taken from model's metadata)<br/>if suffix/prefix are specified, template will be disabled<br/>only commonly used templates are accepted (unless --jinja is set before this flag):<br/>list of built-in templates:<br/>bailing, bailing-think, bailing2, chatglm3, chatglm4, chatml, command-r, deepseek, deepseek-ocr, deepseek2, deepseek3, exaone-moe, exaone3, exaone4, falcon3, gemma, gigachat, glmedge, gpt-oss, granite, granite-4.0, granite-4.1, grok-2, hunyuan-dense, hunyuan-moe, hunyuan-vl, kimi-k2, llama2, llama2-sys, llama2-sys-bos, llama2-sys-strip, llama3, llama4, megrez, minicpm, mistral-v1, mistral-v3, mistral-v3-tekken, mistral-v7, mistral-v7-tekken, monarch, openchat, orion, pangu-embedded, phi3, phi4, rwkv-world, seed_oss, smolvlm, solar-open, vicuna, vicuna-orca, yandex, zephyr<br/>(env: LLAMA_ARG_CHAT_TEMPLATE_FILE) |
 | `--skip-chat-parsing, --no-skip-chat-parsing` | force a pure content parser, even if a Jinja template is specified; model will output everything in the content section, including any reasoning and/or tool calls (default: disabled)<br/>(env: LLAMA_ARG_SKIP_CHAT_PARSING) |
 | `--prefill-assistant, --no-prefill-assistant` | whether to prefill the assistant's response if the last message is an assistant message (default: prefill enabled)<br/>when this flag is set, if the last message is an assistant message then it will be treated as a full message and not prefilled<br/><br/>(env: LLAMA_ARG_PREFILL_ASSISTANT) |
+| `--parallel-tool-calls, --no-parallel-tool-calls` | enable parallel tool calls by default (default: disabled)<br/>(env: LLAMA_ARG_PARALLEL_TOOL_CALLS) |
 | `--chat-input-special, --no-chat-input-special` | experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: enabled)<br/>note: this is not a security feature, do not rely on it to prevent prompt injection<br/>(env: LLAMA_ARG_CHAT_INPUT_SPECIAL) |
 | `-sps, --slot-prompt-similarity SIMILARITY` | how much the prompt of a request must match the prompt of a slot in order to use that slot (default: 0.10, 0.0 = disabled) |
 | `--lora-init-without-apply` | load LoRA adapters without applying them (apply later via POST /lora-adapters) (default: disabled) |
@@ -592,7 +594,7 @@ Note for `multimodal_data` in JSON object prompts. This should be an array of st
 `n_keep`: Specify the number of tokens from the prompt to retain when the context size is exceeded and tokens need to be discarded. The number excludes the BOS token.
 By default, this value is set to `0`, meaning no tokens are kept. Use `-1` to retain all tokens from the prompt.
 
-`n_cmpl`: Number of completions to generate from the current prompt. If input has multiple prompts, the output will have N prompts times `n_cmpl` entries.
+`n_cmpl`: Number of completions to generate from the current prompt. If input has multiple prompts, the output will have N prompts times `n_cmpl` entries. *(this fork)* With a unified KV cache, the completions read the same cells for their prompt. A request that gets the slot of a finished one while another still generates does not use `n_cache_reuse`, and waits before a context shift until the other one has ended.
 
 `n_cache_reuse`: Min chunk size to attempt reusing from the cache via KV shifting. For more info, see `--cache-reuse` arg. Default: `0`, which is disabled. Ignored for recurrent and hybrid models.
 
@@ -1406,6 +1408,108 @@ The body can be empty.
     "n_erased": 1745
 }
 ```
+
+### POST `/compact`: Compact the KV cache of a slot
+
+*(this fork)* Replaces a range of the conversation in a slot by fewer tokens, which frees cells of the KV cache. The model then reads the kept tokens in place of the range, so its answers can differ. The dropped tokens do not come back until the prompt is evaluated again, for example by a completion with `"cache_prompt": false`.
+
+A compaction does not free positions: the whole conversation still counts against the context size of the slot. It also stops the slot from sharing its prompt while it is busy.
+
+The server needs the option `--endpoint-compact`. `GET /props` shows whether the route is there (`endpoint_compact`), and whether this model and its KV cache can be compacted (`modelai.capabilities.compacted_prefix.available`).
+
+```sh
+curl -X POST "http://localhost:8080/compact" \
+    -d '{"slot_revision": "5be0c7e2a91d4f36-17", "ratio": 4, "live_suffix_tokens": 200}'
+```
+
+*Options:*
+
+A value of a wrong type or out of range is an error, and nothing is changed. `null` is the same as no value, except for `slot_revision`.
+
+`id_slot`: The slot. Default: the slot in the state `slot_revision`, or slot `0` if there is no `slot_revision` either.
+
+`slot_revision`: Compact only if the slot is in this state, see [below](#slot_revision-act-on-a-slot-only-if-it-still-holds-the-expected-state).
+
+`ratio`: The number of tokens in the range for each token that is kept, at least `1`. Default: `2.0`. On a hybrid model, only the attention layers can be compacted, so the server keeps more tokens: the number is divided by the share of these layers, up to 4 times as many.
+
+`target_tokens`: The number of tokens to keep, at least `2`. It replaces `ratio` and is used as it is. Default: `-1`, which means `ratio`. So does `0`.
+
+`live_suffix_tokens`: The number of tokens at the end of the conversation that stay as they are. Default: `0`. The default method keeps the first tokens of the range, so the recent part of the conversation only survives here.
+
+`p0`: The first position of the range. The tokens before it stay as they are. Default: `0`.
+
+`reclaim`: Free the cells of the range. Default: `true`. With `false` the model reads the kept tokens too, but the cells stay in use, and a later request cannot free them either.
+
+`method`: Default: `select`. The others are experimental and have to be allowed with the environment variable `LLAMA_COMPACT_ALLOWED_METHODS` (default: `select`), for example `select,solver`. They fit the kept tokens to a set of queries, which takes longer:
+
+| `method` | The queries that it uses |
+| -------- | ----------- |
+| `select` | None. It keeps the first tokens of the range as they are, and works with flash attention |
+| `solver`, `omp`, `chunked`, `nonuniform` | The keys in the cache, as an estimate |
+| `context_prefill` | Those of the prompt, which it evaluates again. `p0` has to be `0`, and an aLoRA is not supported |
+| `self_study`, `chunked_self_study`, `on_policy`, `sequential_on_policy` | Those of a text that it generates after the prompt. The slot needs room for the text |
+
+The server does not work on other requests while a compaction runs, and a compaction cannot be interrupted. One that takes longer than the environment variable `LLAMA_COMPACT_TIMEOUT_MS` (default: `30000`) is only reported in the log. The state of the other slots does not change, and nothing of a text that a method generates stays in the slot.
+
+These options are for the methods that use queries. `-1` is the default for all of them, and lets the server choose. The second number is for a ratio of 10 or more:
+
+| Option | Chosen by the server | |
+| ------ | ----------- | ----------- |
+| `max_queries` | 256 / 512 | Estimated queries for each head. `on_policy` uses them for its first fit |
+| `max_queries_per_kv_head` | 1024 / 2048 | Queries of a text for each head of the K cache |
+| `nnls_iters` | 2 / 4 | Iterations of the fit, 0 to 1000 |
+| `lambda` | 1e-6 / 1e-5 | Regularization of the fit, 0 or more |
+| `n_generate` | 256 / 512 | Tokens to generate for `self_study`, `chunked_self_study` and `on_policy`. The server chooses fewer if the slot has less room, a larger value than the room is an error |
+| `n_generate_q_sequential` | 64 | The same for `sequential_on_policy` |
+| `n_on_policy_passes` | 1 / 2 | Texts that `on_policy` generates after its first fit, 0 to 100 |
+
+**Response format**
+
+```json
+{
+    "success": true,
+    "id_slot": 0,
+    "slot_revision": "5be0c7e2a91d4f36-18",
+    "method": "select",
+    "compacted_tokens": 250,
+    "original_tokens": 1000,
+    "compression_ratio": 4.0,
+    "compaction_time_ms": 2.034,
+    "reclaimed": true,
+    "applied": true,
+    "outcome": "applied",
+    "range": { "p0": 0, "p1": 1000 },
+    "live_suffix_tokens": 200,
+    "logical_tokens_before": 1200,
+    "logical_tokens_after": 1200,
+    "active_n_kv_before": 1200,
+    "active_n_kv_after": 1200,
+    "cells_before": 1200,
+    "cells_after": 200,
+    "replaced_tokens_before": 0,
+    "replaced_tokens_after": 1000
+}
+```
+
+- `compacted_tokens`: The number of tokens that are kept for the `original_tokens` of the range `[p0, p1)`. `nonuniform` can keep fewer than it was asked for.
+- `applied`: Whether the request changed anything. If not, `outcome` has the reason:
+  - `already_compacted`: The slot has a compacted range. It cannot be compacted again, and the numbers are those of this range.
+  - `target_not_smaller`: The range does not have more tokens than the request wants to keep.
+  - `hybrid_noop`: The same on a hybrid model, after its correction of `ratio`.
+  - `empty_range`: `live_suffix_tokens` covers the whole conversation.
+- `logical_tokens_*`: The positions that are in use. A compaction does not change them. `active_n_kv_*` are the older names.
+- `cells_*`: The cells that the slot uses in the KV cache. The kept tokens are stored outside of it.
+- `replaced_tokens_*`: The positions that the kept tokens stand for.
+- `hybrid`: Only on a hybrid model with a `ratio`: how the number of tokens to keep was corrected.
+
+**Errors**
+
+- `400`: A wrong option, a method that is not allowed, a slot without a prompt, or no room for the text of the method. Nothing is changed.
+- `409`: The slot is not in the state `slot_revision`. Nothing is changed.
+- `501`: Not supported, the message has the reason: for this KV cache (see the [support matrix](../../docs/kv-compaction-integration.md#architecture-support-matrix)), for a conversation with images or audio, or for `context_prefill` with an aLoRA. Nothing is changed.
+- `500`: The compaction failed. The conversation is as before, unless the message says that the slot lost its state: the next request then evaluates its whole prompt.
+
+If the slot is busy, the request waits until it is free. How the methods work: [docs/kv-compaction-algorithm.md](../../docs/kv-compaction-algorithm.md).
 
 ### `slot_revision`: act on a slot only if it still holds the expected state
 

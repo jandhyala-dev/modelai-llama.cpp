@@ -16,8 +16,9 @@ Three long-lived branches, no sprawl. Feature work uses short-lived branches off
 
 ## Sync Cadence
 
-- **Weekly:** Automated CI sync every Saturday 2PM PDT (`modelai-upstream-sync.yml`). Updates `upstream-master`, merges `upstream/master` into `upstream-sync`, builds and tests the merge, fast-forwards `modelai-main`, then rebuilds `modelai-main` and verifies `build/bin/llama-server --version` carries the current `HEAD` SHA before pushing. Opens a GitHub Issue on failure.
-- **Emergency:** Security patches (e.g., RCE fixes) are synced and merged same-day via `workflow_dispatch`.
+- **Weekly, by hand:** update `upstream-master`, merge it into `upstream-sync`, build and test the merge, review it with Appendix B of `docs/review-standards/hostile-review-protocol.md`, fast-forward `modelai-main`, rebuild, and check that `build/bin/llama-server --version` has the `HEAD` SHA.
+- **Emergency:** Security patches (e.g., RCE fixes) are synced and merged same-day.
+- **Automatic sync:** `modelai-upstream-sync.yml` does the same without the review, on Saturdays or via `workflow_dispatch`, and opens a GitHub Issue on failure. GitHub has disabled it for inactivity, so it does not run (checked on 2026-12-28).
 
 ## What Gets Validated on Each Merge
 
@@ -28,8 +29,21 @@ Three long-lived branches, no sprawl. Feature work uses short-lived branches off
 5. **Binary stamp verification:** `./build/bin/llama-server --version` must report the current `modelai-main` `HEAD` SHA
 6. **COT resolver verification:** CI clones the `cot` repo as a sibling checkout and verifies `InferenceServer.find_binary()` auto-resolves the freshly rebuilt sibling `modelai-llama.cpp/build/bin/llama-server` with no env var and no `engines.yaml` override
 7. **Conflict resolution:** Merge conflicts in compaction files are resolved manually and re-tested
-8. **CI workflow audit:** New upstream workflows are disabled to prevent billing drain on the fork. Only files named `modelai-*` are enabled in the tree (nine). Which of them GitHub runs is another question: on 2026-12-26 six were active (`ci`, `ci-windows`, `server-smoke`, `perf-smoke`, `auto-label`, `dashboard`), and `upstream-sync`, `upstream-watch` and `stale` were disabled by GitHub for inactivity
+8. **CI workflow audit:** New upstream workflows are disabled to prevent billing drain on the fork. Only files named `modelai-*` are enabled in the tree (nine), and GitHub runs six of them, see CI Workflow Management below
 9. **Upstream KV cache watch:** Check for open PRs or merged changes that touch KV cache internals (see Weekly Upstream Watch below)
+
+## Tests That Only Upstream's Workflows Run
+
+Upstream starts some tests from its workflows and from `ci/run.sh`, not from `ctest`. The fork disables these workflows, so nothing ran them here until 2026-12-28. Run them at every sync, on a build of all targets. `M` is a small Q4_0 model such as `stories15M-q4_0.gguf`, and the generated models are in `build/tests/test-models` after the main gate.
+
+| Test | Command | 2026-12-28, on Metal |
+|------|---------|----------------------|
+| Shifts on every architecture | in the main gate since `02b1e8b0e`: `test-llama-archs-kv-shift` | passes. Before `c0280daf7`, 244 of 248 cases failed, but only with the cases that this change adds (YaRN, and a magnitude factor of 1.25): the test as upstream has it passes on the faulty code |
+| One model over several devices | `GGML_METAL_DEVICES=N ./build/bin/test-llama-archs -s 1` with N from 1 to 4 | passes |
+| State, graph reuse and offload | `./build/bin/test-llama-context --model M -ngl 99 -c 1024 -fa on`, also `-fa off`, and both with `-ngl 10 --no-op-offload` | passes |
+| Fused operations | `./build/bin/test-fusion --models build/tests/test-models --device MTL0 --check tests/fusion/MTL.csv` | 381 pass. 17 fail: 16 are models that only the fork generates, which the table does not have, and one fails on upstream too |
+| Several contexts in threads | `./build/bin/test-thread-safety -m M --parallel 2 -t 2 -p hello` | passes |
+| A remote device | `./build/bin/test-llama-archs --rpc HOST:PORT -s 1`, also with `--kv-shift` | not run: it needs a build with `GGML_RPC=ON`. The fork changes nothing in that backend |
 
 ## Local Developer Rebuild
 
@@ -50,7 +64,7 @@ cmake --build build --config Release -j $(sysctl -n hw.logicalcpu)
 
 ## Weekly Upstream Watch
 
-Runs every Saturday at 2 PM MT via GitHub Actions (`modelai-upstream-watch.yml`). Checks for upstream activity that could affect our compaction code:
+Checks for upstream activity that could affect our compaction code. `modelai-upstream-watch.yml` is meant to run it every Saturday, but GitHub has disabled it for inactivity (checked on 2026-12-28), so it is a part of the sync by hand:
 
 **1. Open PRs touching KV cache:**
 ```bash
@@ -63,12 +77,13 @@ gh api "repos/ggml-org/llama.cpp/commits?path=src/llama-kv-cache.cpp&since=$(dat
 gh api "repos/ggml-org/llama.cpp/commits?path=src/llama-kv-cache.h&since=$(date -v-7d +%Y-%m-%dT%H:%M:%SZ)" --jq '.[].commit.message | split("\n")[0]'
 ```
 
-If either check finds results, the workflow creates a GitHub Issue tagged `upstream-watch` with the findings. No email — just an issue to review during the next sync.
+The workflow would create a GitHub Issue tagged `upstream-watch` with the findings.
 
 ## Sync History
 
 | Date | Commits Synced | Notable Changes | Merge Commit |
 |------|---------------|-----------------|-------------|
+| 2026-12-28 | 32 upstream commits (`a08d6ab72`..`2da0b0247`) | BF16 activations with `--act-type` (#33975), top-k straight from the logits (#32458), the prompt cache saves a conversation when a request of another one takes its slot (#35898), the scheduler reservation after device embeddings (#36083), `--moe-cache-fit` (#35961), the jinja float filter (#35831), a tokenizer hash (#35855), MiniMax-M3.1 files without indexer metadata (#36061), chat template filters over string parts and dotted attributes (#36066, #36069), PLaMo-2 with a scaled `ssm_out` in BF16 or F32 (#35798, #36123), conversion of LoRA halves with a shared input (#33869) and of DistilBERT classifiers with ReLU (#35946), and backend work for SYCL (10), CUDA (5), OpenCL (2) and Vulkan (1). One conflict, `AGENTS.md`, which stays the one of the fork. No workflow. #33975 adds the field `type_act` to `llama_context_params`: a program outside this repository that links the library must be compiled again, with the older `llama.h` it crashes at its first context. Fork adaptation: query capture reads BF16 (`3ac7b3ae6`). In the same candidate: `slot_revision` (`0e4de4765`), decisions on a compacted slot (`9312b8cf2`), the compaction methods that decode (`e254d85d5`), and the changes of six pull requests that upstream has not merged yet ([#35292](https://github.com/ggml-org/llama.cpp/pull/35292), [#34974](https://github.com/ggml-org/llama.cpp/pull/34974), [#34757](https://github.com/ggml-org/llama.cpp/pull/34757), [#36012](https://github.com/ggml-org/llama.cpp/pull/36012), [#35577](https://github.com/ggml-org/llama.cpp/pull/35577), [#35597](https://github.com/ggml-org/llama.cpp/pull/35597)), see Upstream Defects Fixed Locally | `6a4fe9ff0`, `466145933`, `6b09cc4c4`, `fa310dc2d`, `0e49a318e` |
 | 2026-12-26 | 9 upstream commits (`26d4e0308`..`a08d6ab72`) | KV rows for flash attention on SYCL (#33487), `POOL_1D` for OpenCL (#35878), fewer subgroup reductions in `GATED_DELTA_NET` on Vulkan (#35618), no multiplication by a scale of 1 in Granite (#35790). No conflict, no workflow. In the same candidate: the fixes for findings R1 and R2 of the review of `996427333` (`0c2695fb9`, `6f6bbf210`) and for copies after a rollback (`fb261a785`) | `3abe96a09` |
 | 2026-12-25 | 26 upstream commits (`29bf7a1b2`..`26d4e0308`) | Union-typed tool arguments in the Muse parser (#35590), fused `soft_max` sweeps (#26468), the embeddings pool span API (#34451), videos in `/v1/systemone` (#35240), `n_rot` for PLaMo2 (#35789), contiguous per-layer inputs for Gemma 4 (#31793), backend work for OpenCL (Adreno matmuls, #35464), SYCL, Vulkan and WebGPU. One conflict, a blank line in `tools/server/server-common.cpp`. In the same candidate: the fixes after the independent review of `660f7c105` (sequence operations on a compacted sequence `175f8d5a1`, the numbers of a slot and contract 0.2.0 `bff041d41`, streamed tool arguments `699a37d28`), the reviewer's guard for empty copies (`ea623eec2`, merged in `97918498b`), and the defects of upstream that the fork now fixes (table below). No workflow changed | `83e91a34c`, `518247c1d`, `cde976427` |
 | 2026-12-24 | 465 upstream commits (`e73bdeb34`..`29bf7a1b2`) | Prompt sharing between slots (#32358), disk prompt cache (#32303), draft contexts that share compute buffers (#34202), chat dialects (#35332), memory creation in the model classes (#35070), `test-backend-ops` split into files, new models (Aion, Clef2, GLM Loop, Nemochonk, Quark). Fork adaptations (`158987403`, `4dc992a19`): a copy of a compacted sequence keeps its compacted prefix, a compacted slot does not share its prompt, the disk-cache key covers the compacted state, Nemochonk is refused. Older bugs fixed on the way: a server crash when stats are read during a decode (`2abd9cbe3`), query capture on a reused graph (`905f4992b`), beta ignored by the server (`819eda5ec`), the compacted K after a position shift (`2847f968c`), a compaction before a pending shift or copy (`511163b05`, completed in `8c17a1b29` and `846c4a549`), a crash on Gemma 4 E2B/E4B (`19eb038ee`), Qwen4Exp and tensor split over several GPUs now refused (`9835a81c6`), an old beta after a cut (`c8a6b6dfc`), slow reads from private GPU memory (`62f7369dc`), a state load that could mix two texts (`fad451d6f`), a compaction while a Gemma 4 draft reads the cells (`6496e5696`). 3 new workflows disabled | `0d4b73368` |
@@ -94,28 +109,37 @@ The fork carries local fixes for these because they hit ModelAI / COT hot paths.
 | [#21919](https://github.com/ggml-org/llama.cpp/issues/21919) | `edba5ae49`, dropped in `7443c3856` | Fixed upstream 2026-05-14; `src/unicode.cpp` is upstream's again | `tests/test-unicode-split.cpp` keeps the fork's long combining-mark regression test, which passes on upstream's splitter |
 | [#21831](https://github.com/ggml-org/llama.cpp/issues/21831), [#21903](https://github.com/ggml-org/llama.cpp/issues/21903) | `edba5ae49`, dropped in `d68e26f04` | Fixed upstream 2026-05-25 | Short hybrid / SWA sessions keep reusable checkpoints instead of forcing full prompt re-processing next turn; tested by `test_short_session_on_a_hybrid_model` |
 
-## Upstream Defects Fixed Locally, Not Reported Upstream
+## Upstream Defects Fixed Locally
 
-Found during the syncs of 2026-12-24 to 2026-12-26, by the fork's tests and by the independent reviewer. They are in upstream's code at `a08d6ab72`. None is reported upstream yet. Each row is a place where a later sync can conflict, and can be dropped when upstream fixes it: run the named test on upstream's version first.
+Found during the syncs of 2026-12-24 to 2026-12-28, by the fork's tests and by the independent reviewer. They are in upstream's code at `2da0b0247`. The fork has reported none of them. Upstream's tracker was searched on 2026-12-28: 12 of the 23 have an open pull request of somebody else. The tests of ten of these pass on the fork. The other two (#34323 and #34910) change more than the defect and are not taken over. Each row is a place where a later sync can conflict, and can be dropped when upstream fixes it: run the named test on upstream's version first.
 
-| Defect | Where | Local Commit | Test |
-|--------|-------|--------------|------|
-| A decode call of several ubatches lost a part of the sliding window (Gemma 3 and 4, EXAONE 4) | `llama_kv_cache::prepare()`, `get_purged_cells()` | `4b9a59ea4` | `test-kv-cache-ubatches` |
-| A state saved while a K-shift or a copy between streams waits | `llama_context::state_settle()`, `llama_kv_cache::state_write()` | `353a22f1c` | `test-kv-compact-state-load` |
-| `pos_div()` recorded the move of a cell with the wrong sign | `src/llama-kv-cells.h` | `353a22f1c` | `test-kv-compact-seq-ops` (division) |
-| A K-shift that the abort callback stopped was applied twice to the finished layers | `llama_context::memory_update()` | `353a22f1c` | `test-kv-compact-shared-cache` (abort during the shift) |
-| A slot file that is cut off aborted the process | `llama_file::read_raw()` (POSIX) | `353a22f1c` | `test-kv-compact-state-load` |
-| A failed load of an iSWA or hybrid memory left the parts that had loaded | `llama_context::state_read_memory()` | `353a22f1c` | `test-kv-compact-state-load` |
-| `seq_keep` kept the tokens of the other streams | `llama_kv_cache::seq_keep()` | `353a22f1c` | `test-kv-compact-seq-ops` |
-| A copy replaced a recurrent state whatever its range was: for a range without a token of the source, and for one that ends before the last token | `llama_memory_recurrent::seq_cp()`, `seq_cp()` of the hybrid memories and of DeepSeek V4, `llama_memory_seq_cp()` | `353a22f1c` (only a source without a state), `6f6bbf210` | `test-seq-cp` |
-| A copy between two streams compared its range with the size of the stream: `[n_ctx - 1, inf)` copied everything, a range with all tokens or with none stopped the process | `llama_kv_cache::seq_cp()` | `6f6bbf210` | `test-seq-cp` |
-| A copy of a rolled-back recurrent state lost the rollback, and a save of the whole context then stopped the process. A rollback outlived its state | `rs_idx` in `llama-memory-recurrent.cpp` and `llama-kv-cache-dsv4.cpp` | `fb261a785` | `test-seq-cp` (rollbacks) |
-| A failed save destroyed the old state file, and one that failed on close was reported as a success | `llama_context::state_save_file()`, `state_seq_save_file()`, the slot save of the server | `0c2695fb9` | `test-state-file`, `test_slot_save_failed.py` |
-| A copy of an empty range replaced a stream or a recurrent state | `llama_memory_seq_cp()` | `ea623eec2` (the reviewer) | `test-kv-compact-shared-cache`, `test-kv-compact-seq-ops` |
-| The idle timer of the server queue was written without its lock | `server_queue::start_loop()` | `7fbc9a7d0` | ThreadSanitizer run of the server tests |
-| `ggml_set` and `ggml_acc` on Metal copied only 1024 values of a row | `ggml-metal-ops.cpp` | `1887c0fca` | `test-backend-ops` (`SET`, `ACC`) |
-| A failed buffer reservation left a freed pointer with the other ids of the buffer type | `ggml_gallocr_reserve_n_impl()` | `7576dcdd4` | `test-alloc` |
-| Chameleon aborted on a ubatch without outputs; PLM aborted with flash attention and with a tensor split | `src/models/chameleon.cpp`, `src/models/plm.cpp`, `llm_arch_supports_sm_tensor()` | `831878b31` | `test-llama-archs-chameleon`, `test-llama-archs-plm` |
+At every sync, search the tracker again for each row, and run the tests of a pull request that fixes one against the fork's own fix. On 2026-12-28 that found a regression in the fork: `353a22f1c` removed a whole sequence when only a checkpoint of it had failed to load (`ce2311da0`).
+
+| Defect | Where | Local Commit | Test | In Upstream's Tracker |
+|--------|-------|--------------|------|-------------------------|
+| A decode call of several ubatches lost a part of the sliding window (Gemma 3 and 4, EXAONE 4) | `llama_kv_cache::prepare()`, `get_purged_cells()` | `4b9a59ea4` | `test-kv-cache-ubatches` | none found |
+| A state saved while a K-shift or a copy between streams waits | `llama_context::state_settle()`, `llama_kv_cache::state_write()` | `353a22f1c` | `test-kv-compact-state-load` | issue [#33345](https://github.com/ggml-org/llama.cpp/issues/33345), [#34049](https://github.com/ggml-org/llama.cpp/pull/34049) (open) |
+| `pos_div()` recorded the move of a cell with the wrong sign | `src/llama-kv-cells.h` | `353a22f1c` | `test-kv-compact-seq-ops` (division) | [#32975](https://github.com/ggml-org/llama.cpp/pull/32975) (open) |
+| A K-shift that the abort callback stopped was applied twice to the finished layers | `llama_context::memory_update()` | `353a22f1c` | `test-kv-compact-shared-cache` (abort during the shift) | none found |
+| A slot file that is cut off aborted the process | `llama_file::read_raw()` (POSIX) | `353a22f1c` | `test-kv-compact-state-load` | none found |
+| A failed load left the parts of a memory that had loaded (iSWA, hybrid and others). On a hybrid model, a checkpoint that failed to load removed the attention cells too | `state_read()` and `state_clear()` of each memory | `353a22f1c`, replaced by the change of the pull request in `ce2311da0` | `test-kv-compact-state-load`, `test-llama-context` (`rf`) | [#34974](https://github.com/ggml-org/llama.cpp/pull/34974) (open) |
+| `seq_keep` kept the tokens of the other streams | `llama_kv_cache::seq_keep()` | `353a22f1c` | `test-kv-compact-seq-ops` | [#34527](https://github.com/ggml-org/llama.cpp/pull/34527) (open) |
+| A copy replaced a recurrent state whatever its range was: for a range without a token of the source, and for one that ends before the last token | `llama_memory_recurrent::seq_cp()`, `seq_cp()` of the hybrid memories and of DeepSeek V4, `llama_memory_seq_cp()` | `353a22f1c` (only a source without a state), `6f6bbf210` | `test-seq-cp` | none found |
+| A copy between two streams compared its range with the size of the stream: `[n_ctx - 1, inf)` copied everything, a range with all tokens or with none stopped the process | `llama_kv_cache::seq_cp()` | `6f6bbf210` | `test-seq-cp` | none found for the copy of everything; issue [#29718](https://github.com/ggml-org/llama.cpp/issues/29718) for a range with a part of the tokens, closed as not planned |
+| A copy of a rolled-back recurrent state lost the rollback, and a save of the whole context then stopped the process. A rollback outlived its state | `rs_idx` in `llama-memory-recurrent.cpp` and `llama-kv-cache-dsv4.cpp` | `fb261a785` | `test-seq-cp` (rollbacks) | none found for the copy; issue [#29726](https://github.com/ggml-org/llama.cpp/issues/29726) has the same stop by another route, closed as not planned |
+| A failed save destroyed the old state file, and one that failed on close was reported as a success | `llama_context::state_save_file()`, `state_seq_save_file()`, the slot save of the server | `0c2695fb9` | `test-state-file`, `test_slot_save_failed.py` | none found |
+| A copy of an empty range replaced a stream or a recurrent state | `llama_memory_seq_cp()` | `ea623eec2` (the reviewer) | `test-kv-compact-shared-cache`, `test-kv-compact-seq-ops` | none found |
+| The idle timer of the server queue was written without its lock | `server_queue::start_loop()` | `7fbc9a7d0` | ThreadSanitizer run of the server tests | none found (harmless) |
+| `ggml_set` and `ggml_acc` on Metal copied only 1024 values of a row | `ggml-metal-ops.cpp` | `1887c0fca` | `test-backend-ops` (`SET`, `ACC`) | none found |
+| A failed buffer reservation left a freed pointer with the other ids of the buffer type | `ggml_gallocr_reserve_n_impl()` | `7576dcdd4` | `test-alloc` | [#34766](https://github.com/ggml-org/llama.cpp/pull/34766) (open) |
+| Chameleon aborted on a ubatch without outputs; PLM aborted with flash attention and with a tensor split | `src/models/chameleon.cpp`, `src/models/plm.cpp`, `llm_arch_supports_sm_tensor()` | `831878b31` | `test-llama-archs-chameleon`, `test-llama-archs-plm` | none found |
+| A chat shorter than the sliding window did not use the live state of its slot: the last reply was computed again with every turn | `server_prompt::get_reuse()` | `a627942fb`, the change of the pull request | `test-server-component` (`swa, prompt shorter than n_swa`), `test_prompt_reuse.py` | [#35292](https://github.com/ggml-org/llama.cpp/pull/35292) (open) |
+| Cache reuse shifted the text of a recurrent state, which cannot give up what it has read: removed text came back in the answer (Mamba, RWKV, Jamba, Nemotron-H, Granite hybrid) | `load_model()` and the prompt processing in `server-context.cpp` | `34ed4f8fa`, the change of the pull request; tests `6abf3a85f` | `test_completion.py` (`cache_reuse`), `test_prompt_reuse.py` | [#34757](https://github.com/ggml-org/llama.cpp/pull/34757) (open) |
+| A K-shift multiplied all cached keys by the RoPE magnitude factor again (YaRN, LongRoPE) | `llama_kv_cache::build_rope_shift()` | `c0280daf7`, the change of the pull request; tests `02b1e8b0e` | `test-llama-archs-kv-shift`, `test-kv-compact-shared-cache` | issue [#35930](https://github.com/ggml-org/llama.cpp/issues/35930), [#36012](https://github.com/ggml-org/llama.cpp/pull/36012) (open) |
+| A context shift or cache reuse on the slot of a finished answer moved the cells of another answer to the same request | the two shifts in `server-context.cpp`, `llama_kv_cache::seq_shares_cells()` | `8ab694512` | `test_shared_cells.py`, `test-seq-cp` (shared cells) | issue [#34885](https://github.com/ggml-org/llama.cpp/issues/34885) for the library, not for the server. [#34910](https://github.com/ggml-org/llama.cpp/pull/34910) (open) copies the cells inside `llama_memory_seq_add()`, which cannot report a full cache: not taken over |
+| The second answer to a request got the prompt before all of it was decoded, if the batch was split. All running requests ended with an error | `decode()` in `server-context.cpp` | `92cbd836a`, the change of the pull request | `test_kv_preempt.py` (`n_cmpl`), `test_many_requests.py` | issue [#35576](https://github.com/ggml-org/llama.cpp/issues/35576), [#35577](https://github.com/ggml-org/llama.cpp/pull/35577) (open) |
+| The old text in the slots of requests that wait could not be freed when the cache was full. All running requests ended with an error, although they fitted | `try_clear_idle_slots()`, `try_clear_waiting_slots()` in `server-context.cpp` | `f9a7d8ce6` | `test_many_requests.py` | [#34323](https://github.com/ggml-org/llama.cpp/pull/34323) (open) does it as a part of a larger change that ends requests: not taken over |
+| Several questions about an image stopped the server on a decision model with non-causal attention | `server_decision_context::can_share_prompt()` | `0fe1d3827`, the change of the pull request | `test_systemone.py` (`noncausal_many_questions`) | issue [#35409](https://github.com/ggml-org/llama.cpp/issues/35409), [#35597](https://github.com/ggml-org/llama.cpp/pull/35597) (open) |
 
 ## Upstream Issues Verified Compatible
 
@@ -144,7 +168,8 @@ Before shipping compaction, we audited every upstream KV cache change that could
 |-------|----------|-------------|
 | [#19679](https://github.com/ggml-org/llama.cpp/issues/19679), [#19304](https://github.com/ggml-org/llama.cpp/issues/19304) | Critical | Grammar stack crash on Apple Metal (flash attention + jinja, or 86K context + 50 tool calls). As of 2026-12-02: #19304 fixed upstream, #19679 closed for inactivity (not re-tested) |
 | [#11970](https://github.com/ggml-org/llama.cpp/issues/11970) | Medium | KV cache truncation on chat completions — silent context loss (still open 2026-12-02) |
-| `tests/test-backend-sampler.cpp:905` (not reported) | Low, test only | With `LLAMACPP_TEST_MODELFILE` set, the test adds a bias of +10 to one token, samples with seed 88 and expects that token. With stories15M-q4_0 the token has a probability of 0.32 and the sampler returns 4755 instead of 2787, on `660f7c105` and on the 2026-12-25 candidate alike (found by the reviewer). Upstream lowered the bias from +100 because of a Vulkan failure (the TODO above the line). Without the variable the test exits 0 without running, as do `test-autorelease` and `test-model-load-cancel`, which pass with it |
+| `tests/test-backend-sampler.cpp:906` (not reported) | Low, test only | With `LLAMACPP_TEST_MODELFILE` set, the test adds a bias of +10 to one token, samples with seed 88 and expects that token. With stories15M-q4_0 the token has a probability of 0.32 and the sampler returns 4755 instead of 2787, on `660f7c105` and on the 2026-12-25 candidate alike (found by the reviewer). Upstream lowered the bias from +100 because of a Vulkan failure (the TODO above the line). Without the variable the test exits 0 without running, as do `test-autorelease` and `test-model-load-cancel`, which pass with it |
+| `test_systemone.py::test_systemone_audio_then_text_no_realloc[lfm2-d1-omni]` on Metal (not reported) | Low | The server stops with `unexpected graph reallocation` at the first audio request, only with `GGML_SCHED_DEBUG_REALLOC=1`, which the test sets. Without it the graph is allocated once more. The same on upstream's `6a1e889f7`: `llama_context::encode()` does not reserve the scheduler again after device embeddings, as `decode()` does since #36083 |
 
 ## Build Provenance and Web UI Version
 
@@ -156,8 +181,9 @@ Forking llama.cpp inherits all upstream GitHub Actions workflows. We disable inh
 - CI billing drain (minutes consumed on every push)
 - Self-hosted runner queue failures (runners don't exist in the fork)
 
-**Active workflows (9):** `modelai-ci`, `modelai-server-smoke`, `modelai-perf-smoke`, `modelai-ci-windows`, `modelai-upstream-sync`, `modelai-upstream-watch`, `modelai-dashboard`, `modelai-auto-label`, `modelai-stale`
-**Disabled:** All inherited upstream workflows (renamed to `.disabled`)
+- **Enabled in the tree (9 files):** `modelai-ci`, `modelai-server-smoke`, `modelai-perf-smoke`, `modelai-ci-windows`, `modelai-upstream-sync`, `modelai-upstream-watch`, `modelai-dashboard`, `modelai-auto-label`, `modelai-stale`
+- **Active on GitHub (6 of them, checked on 2026-12-28):** `modelai-ci`, `modelai-server-smoke`, `modelai-perf-smoke`, `modelai-ci-windows`, `modelai-dashboard`, `modelai-auto-label`. GitHub has disabled `modelai-upstream-sync`, `modelai-upstream-watch` and `modelai-stale` for inactivity, so the weekly sync and the watch are done by hand. `gh workflow enable <file>` turns one on again
+- **Disabled in the tree:** all inherited upstream workflows (renamed to `.disabled`)
 
 When upstream adds new workflow files (e.g., splitting `build.yml` into per-platform files), they are disabled in the next sync commit.
 

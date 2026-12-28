@@ -237,6 +237,25 @@ Audited fork against arXiv:2602.16284 reference implementation. Identified 16 ga
 
 ---
 
+## The Right Conversation, and Compaction Methods That Decode (2026-12-28)
+
+Details and commits are in `docs/BUGS-AND-FIXES.md`.
+
+- Every state of a slot has a name that is never used again (`slot_revision`). A completion returns it, and `/compact` and the slot actions act on exactly this state or answer 409 and change nothing. A client that does not send it gets the old behavior. `/props` has the flag `modelai.capabilities.features.slot_revision`; the contract version stays 0.2.0, because fields were only added
+- `/compact` and the slot actions refuse a slot number that is not an integer. It named some slot: `"id_slot": "1"` was slot 0, `1.5` was slot 1
+- A decision (`/v1/systemone`) evaluates its whole prompt when its slot is compacted
+- `self_study`, `chunked_self_study`, `on_policy`, `sequential_on_policy` and `context_prefill` work on every slot, leave the recurrent state, the sliding window and the other slots as they were, and are 7 to 9 times faster on a small model. The server still allows only `select` by default
+- `/compact` refuses parameters of a wrong type or out of range. `/compact` and `llama_kv_cache_compact()` return the number of tokens that are kept, not the target
+- `LLAMA_COMPACT_CONTEXT_Q_CAPTURE` is removed, it had no effect on a compaction
+- The server README documents `POST /compact` and `slot_revision`
+- A chat that is shorter than the sliding window of its model (Gemma 3 and 4 and others) goes on from what its slot holds. Every turn computed the last reply again (upstream pull request 35292)
+- A context checkpoint that fails to load leaves the rest of its sequence, so an older checkpoint still works. The fork removed the whole sequence since 2026-12-25; only programs that use the library could get there (upstream pull request 34974)
+- `/compact` answers 501 with the reason `no_kv_cache` for a model without attention and for the sparse-attention caches. It was a 500
+- Defects of upstream, fixed with the changes of open upstream pull requests: cache reuse is off for recurrent and hybrid models, where removed text came back in the answers (34757); a shift does not multiply the cached keys by the RoPE magnitude factor again (36012); a request with several answers does not end all others when a batch is decoded in parts (35577); several questions about an image do not stop a server with a non-causal decision model (35597)
+- Defects of upstream, fixed by the fork: a context shift or cache reuse does not move the text of another answer to the same request, and the old text in slots that wait gives its cells to a request that needs them, instead of an error for every running request
+- New tests: `test_slot_revision.py`, `test_compact_decoding.py`, `test_prompt_reuse.py`, `test_shared_cells.py`, `test_many_requests.py` (8 clients on a cache that is too small for them), `test-kv-compact-archs --decoding`, `test-llama-archs --kv-shift` in the main gate, a server that is killed during a save, embeddings and decisions next to a compacted slot, checkpoints that are cut off on all ten kinds of memory. The harness of the server tests refuses a port that another server holds (`test_harness.py`)
+- 32 upstream commits, among them BF16 activations (`--act-type`), top-k straight from the logits, and a prompt cache that saves a conversation before another one takes its slot. `llama_context_params` has a new field (`type_act`), so programs that link the library must be compiled again. Clients of the server are not affected
+
 ## Safe Saves and Copies on Hybrid Models (2026-12-26)
 
 After the independent review of `996427333` (FAIL, findings R1 and R2). Details and commits are in `docs/BUGS-AND-FIXES.md`.
@@ -282,16 +301,15 @@ After the independent review of `660f7c105` (FAIL, findings F1 to F4 and C1 to C
 
 | Metric | Value |
 |--------|-------|
-| Fork-specific commits | 150+ |
-| Fix commits | 29 |
-| Critical/Major bugs fixed | 18 |
+| Fork-specific commits | More than 370 without merges (2026-12-28), 114 of them with "fix" in the subject |
+| Bugs | 101 entries in `docs/BUGS-AND-FIXES.md` |
 | Models validated | 17 (15 pass quality gate) |
 | Architectures supported | 5 (standard, iSWA, hybrid, hybrid-iSWA, IMROPE) |
-| Compaction pipelines | 7 (select, solver, OMP, self-study, chunked, on-policy, sequential) |
+| Compaction methods | 10 (`docs/kv-compaction-algorithm.md`) |
 | Best quality (cosine) | 0.999 (Qwen3-30B-A3B at 4K/2x) |
 | Best speedup | +63% decode at 8K/8x (Qwen3-8B) |
 | Max effective context | 256K from 64K physical (100% recall) |
-| C++ test points | 53 CI-gated, 66 total |
+| Tests (2026-12-28) | 104 in the main gate, 23 in the model gate, 3 with Python, and 50 files of server tests |
 | Engine test tiers | 8 (pytests → live dashboard) |
-| CI workflows | 7 active |
+| CI workflows | 9 in the tree, 6 active on GitHub (`docs/UPSTREAM-SYNC.md`) |
 | Adversarial review rounds | Every merge gated |

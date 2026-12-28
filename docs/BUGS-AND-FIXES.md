@@ -4,7 +4,7 @@ This document tracks every bug discovered, investigated, and fixed in modelai-ll
 
 We believe transparency about bugs is a quality signal, not a weakness. Every entry below was found through adversarial testing, fixed with a root-cause analysis, and verified with regression tests.
 
-**Total: 80 entries (50 Critical/Major, 30 Minor/Infra).**
+**Total: 101 entries: 50 Critical/Major and 26 Minor/Infra up to 2026-12-23, and 25 of every severity since then.**
 
 ---
 
@@ -727,7 +727,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **What happened:** A load dropped the compacted tokens of the destination first, and replaced its cells only if the state had cells. A sequence that was compacted with the default parameters has none left after the reclaim. Loaded over a longer text, its compacted tokens were followed by the rest of that text. The state of an empty sequence did not empty the destination either. A load that failed, for example because the state came from a cache with another number of streams, left the destination without its compacted tokens, and the cells that they had replaced were gone.
 
-**Fix:** A load now replaces the cells and the compacted tokens of a sequence together. If it fails in this KV cache, the sequence there stays as it was or is empty. An iSWA or a hybrid memory loads its parts one after the other, as upstream does, and after a failure its other parts can hold the new state or still the old one, so a caller has to clear the sequence then. `test-kv-compact-state-load` loads every kind of content over every other kind, for one sequence and for whole contexts, and cuts states off in many places, on four kinds of KV cache. On a Llama model the published version fails 184 of its checks.
+**Fix:** A load now replaces the cells and the compacted tokens of a sequence together. If it fails in this KV cache, the sequence there stays as it was or is empty. An iSWA or a hybrid memory loads its parts one after the other. Since `ce2311da0` a load that fails in one part leaves none with a half: see "A Checkpoint That Failed to Load Removed the Whole Sequence". `test-kv-compact-state-load` loads every kind of content over every other kind, for one sequence and for whole contexts, and cuts states off in many places, on four kinds of KV cache. On a Llama model the published version fails 184 of its checks.
 
 ### A Compaction Did Not Wait for a Draft With Its Own Compute Buffers
 
@@ -846,6 +846,22 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **Commit:** this documentation update (after `7443c3856`) | The algorithm, integration, design-decision and highlights documents described `select` as top-k by attention score. Since `6f33d3c5c` it keeps the earliest positions of the compacted range.
 
+### Minor Fixes (Bundled in Earlier Commits)
+
+| ID | Description | Fix |
+|----|-------------|-----|
+| m-02 | Per-round RNG seed was fixed at 42 for all rounds | Per-round unique seed |
+| m-03 | `partial_sort` bound excess (`k_select + i` vs `k_select`) | Corrected bound |
+| m-04 | Missing `isfinite` check in OMP Cholesky solver | Added guard |
+| R1-Minor-2 | All-negative-infinity logits in temperature sampling | Guard added |
+| R1-Minor-3 | JSON parser key validation (missing digit requirement) | Require digits, consume full key |
+
+---
+
+## Reviews and Syncs Since 2026-12-24
+
+Of every severity, the newest last. A finding number belongs to an independent review.
+
 ### New Upstream Features That Did Not Fit Compaction (2026-12-24 Sync)
 
 **Commits:** `158987403`, `4dc992a19` | Found before the sync was published. A busy slot now shares its prompt prefix with new requests; a compacted slot does not, because those requests did not ask for a lossy context (`test_busy_compacted_slot_keeps_its_prefix`). The key of the disk prompt cache (`--cache-disk`) includes the version of the compacted state, so a file from an older format is not offered (`test-state-restore-compacted-prefix`). Compaction is refused on Nemochonk (`qsa_attention`): its indexer picks the cells that a query attends to, and a compacted token has no indexer key (`test-kv-compact-arch-gate`).
@@ -888,7 +904,7 @@ What a client sees: while a stringified argument is generated nothing arrives, t
 - **`llama_kv_cells::pos_div()`** recorded the move of a cell with the wrong sign, so the K-shift after `llama_memory_seq_div()` rotated K the wrong way (logits off by 0.29 on stories15M).
 - **A state saved while an update waits.** `llama_memory_seq_add()` and a copy to another stream change K and V with the next decode. A state that was saved before it had the new positions and the old K. `llama_context::state_settle()` runs the updates before a state is written or read. A save that cannot do that fails before it opens the file. (That protected the old file from this one failure only. A write that failed later still destroyed it, see "A Failed Save Destroyed the Last Good File" below.)
 - **A slot file that is cut off** aborted the process in `state_seq_load_file()`: the POSIX `llama_file::read_raw()` read past the end without an error. It throws now, as the Windows one does.
-- **A failed load of an iSWA or hybrid memory** left the parts that had loaded already next to those that had not. The sequence is now removed from all of them (`llama_context::state_read_memory()`).
+- **A failed load of an iSWA or hybrid memory** left the parts that had loaded already next to those that had not. The sequence was removed from all of them (`llama_context::state_read_memory()`), which was wrong for a checkpoint: see "A Checkpoint That Failed to Load Removed the Whole Sequence" below.
 - **`llama_memory_seq_keep()`** kept the tokens of the other streams of a cache with one stream per sequence.
 - **A K-shift that the abort callback stopped** between two layers rotated the layers that were done once more on the next try (logits off by 0.38 on stories15M). A memory update no longer asks the callback; the decode after it does.
 - **`server_queue::start_loop()`** wrote the idle timer without the lock that every other writer holds.
@@ -922,15 +938,110 @@ One rule now holds for every memory, and it is decided before any part of a memo
 
 **Commit:** `fb261a785` | Found while fixing R2, in upstream's code. With speculative decoding the last tokens of a recurrent state can be taken back. `seq_rm()` notes which snapshot is meant, and the next decode reads it. A copy in between did not take the note along: it went on from the state with the tokens that had been taken back (logits off by 18% of the largest one on a generated LFM3), on LFM2, LFM2 MoE, LFM3, Nemotron-H, Nemotron-H MoE, Inkling2, DeepSeek V4 and V4.1. On the first six a save of the whole context then stopped the process (`cannot write shared recurrent state with different rollback indices`). Programs that use the library with `n_rs_seq` and copy sequences get there directly. In the server the only such copy is `copy_prompt_to()`, which decision requests (`/v1/systemone`) use, so it takes a hybrid decision model with speculative decoding; it was not reproduced through the server. A note could also outlive its state (`llama_memory_seq_keep()`, a removal of `[0, n)`, a token that two sequences share), and the next text of that sequence started from a stale snapshot. The note now belongs to the state (integration guide, Rollbacks). Tested by `test-seq-cp` at three rollback points: 10 comparisons of the logits of the twelfth token after the rollback with the same text that was never rolled back (the copy and its source, in both orders, after other sequences moved the cell, and after a save and a load), and 4 of a sequence that lost its state.
 
-### Minor Fixes (Bundled in Earlier Commits)
+### A Compaction With BF16 Activations Did Not See the Queries
 
-| ID | Description | Fix |
-|----|-------------|-----|
-| m-02 | Per-round RNG seed was fixed at 42 for all rounds | Per-round unique seed |
-| m-03 | `partial_sort` bound excess (`k_select + i` vs `k_select`) | Corrected bound |
-| m-04 | Missing `isfinite` check in OMP Cholesky solver | Added guard |
-| R1-Minor-2 | All-negative-infinity logits in temperature sampling | Guard added |
-| R1-Minor-3 | JSON parser key validation (missing digit requirement) | Require digits, consume full key |
+**Commit:** `3ac7b3ae6` | Upstream's `--act-type bf16` (fa786e7e98) makes the queries BF16, and the capture read F32 only: the methods that use the queries of the model fell back to the keys, with a warning. It converts BF16 now. `test-kv-compact-self-study` captures both types, and refuses one that no query has. Only CUDA devices with BF16 use these activations, so a whole compaction with them has not run on a device yet.
+
+### A Late `/compact` or Save Could Hit Another Conversation
+
+**Commit:** `0e4de4765` | Named by the independent review of `996427333` as what the server needs before a client may compact on its own. A client knows the number of its slot, not what is in it. Between the end of its turn and its `/compact`, a request of another client could take the slot: the compaction answered 200 with `applied: true` and dropped tokens of the other conversation, a save wrote that conversation into the file of the first one, a restore or an erase replaced it. Positions, cells and sizes do not show the difference, two conversations of the same length have the same ones. A slot number that was not one still named a slot: `"id_slot": "1"` was slot 0, `1.5` was slot 1, `/slots/0abc` was slot 0.
+
+Every state of a slot now has a name that is never used again, `slot_revision`, and the requests act on exactly the state that they name or answer 409 and change nothing (integration guide, The right conversation; server README, `slot_revision`). A request without a name acts on whatever the slot holds, as before. The contract version stays 0.2.0, `/props` has the flag `slot_revision`.
+
+`test_slot_revision.py` (new, 50 tests): every action after another client took the slot, a request that overtakes one that waits, the same prompt again, failed starts (also of a second answer, after the prompt cache had put another conversation into the slot of the first one, `22d4e0ddc`) and failed compactions, a restart, a sleep, slots that moved to the prompt cache, clients that share the slots, every result format with and without streaming, and values that are not a name. Clients that share two slots without names hit the wrong conversation in this test, with names never.
+
+### A Decision Could Read a Lossy Copy of Its Question
+
+**Commit:** `9312b8cf2` | Found while testing which requests read compacted tokens. A decision (`/v1/systemone`) that landed on a compacted slot with the same start, or got a compacted state from the prompt cache, continued from the compacted tokens like the next turn of a chat. It is an answer about its whole prompt, and only the positions of its outputs were always evaluated. It now clears such a slot and evaluates the whole prompt. `test_compact_slots.py::test_decisions_and_compacted_slots` compares the probabilities with those of an empty slot. The same file now tests that an embedding request never reads compacted tokens, and that a compacted chat comes back from the prompt cache as it was.
+
+### The Methods That Decode Worked on Slot 0 Only
+
+**Commit:** `e254d85d5` | `self_study`, `chunked_self_study`, `on_policy`, `sequential_on_policy` and `context_prefill` generate a text or evaluate the prompt again in the context that they compact. The server allows only `select` by default, so this needed `LLAMA_COMPACT_ALLOWED_METHODS`. The rules that came out of it are in the integration guide, Methods that decode.
+
+- They only knew sequence 0. On another slot `context_prefill` stopped the server (`GGML_ASSERT(seq_id == 0)`), the self-study methods answered 500, and the on-policy methods answered 200 without their own step.
+- The generated text was removed from the KV cache only. In the recurrent state of a hybrid model it stayed, so the chat went on as if it had said it, and on a model with a sliding window it pushed the tokens of the chat out of the window.
+- They used the logits, the adapters and the output kind that the last decode had left in the context. With two slots these can be the ones of the other slot.
+- `context_prefill` with a batch size below 512 failed after it had removed the prompt: the next request stopped the server.
+- The second fit of a layer (`sequential_on_policy`) took the live tokens before `p0` into the range as well, so they counted twice. A fit that failed left the layer half written, and a failed pass of `on_policy` was reported as its previous result.
+- The callback that captures the queries asked the scheduler for every node of the graph, which then computed and synchronized each one alone. On stories260K, 300 tokens take 0.6 s with `self_study` instead of 5.1 s, 0.3 s with `on_policy` instead of 2.1 s.
+- The queries of the on-policy methods and of `context_prefill` had no memory limit, a decode of several ubatches could write past the end of the capture buffer, and an early return leaked the Metal context of the scoring.
+- `LLAMA_COMPACT_CONTEXT_Q_CAPTURE` is removed. It captured the queries of every prefill, and the slot dropped them when the request ended, before a compaction could use them.
+
+Tests: `test-kv-compact-archs --decoding` (new in the main gate) on all 126 generated models that the gate accepts, both sequences. `test_compact_decoding.py` (new, 59 tests) through the server: every slot, small batches, another slot's logits, adapters and embeddings, a hybrid model, a sliding window, a full cache.
+
+### `/compact` Took Wrong Parameters and Reported Its Target as the Result
+
+**Commit:** `e254d85d5` | A parameter of a wrong type or out of range became another number: `"ratio": "4"` and `"target_tokens": -5` were the default ratio 2, `"target_tokens": 4294967346` was 50, `"n_generate": -1` filled the whole slot with generated text, and a million iterations of the fit kept the server busy for 53 s on the smallest test model. They answer 400 now and change nothing. `compacted_tokens` was the number of tokens that the request had asked for. `nonuniform` keeps the union of what its heads select, which can be less (35 for a target of 60), so the number was too high and the ratio too low; `llama_kv_cache_compact()` returned the target too. Both return the stored number now. A tenfold compression that was asked for with `target_tokens` got the fit for small ratios. The parameters and the result of `/compact` are documented in the server README, which had not mentioned the route.
+
+### A Checkpoint That Failed to Load Removed the Whole Sequence
+
+**Commit:** `ce2311da0` | A regression of the fork, from `353a22f1c` (2026-12-25), so it was in `996427333` and `5a9e29e87`. Major in the library; the server never got there. Found on 2026-12-28 by running the test of upstream pull request 34974, which fixes the same defect of upstream, against the fork.
+
+A context checkpoint (`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`) has only the sliding window or the recurrent state. The other cells of the sequence stay in the cache while it is loaded. When such a load failed, the fork removed the sequence from every part, the cells that the checkpoint did not have included, and its compacted tokens. The next checkpoint, an older and good one, then loaded without an error into a sequence that had lost the rest of its text: wrong logits, off by 2.2% of the largest one on a generated Gemma 3, 48% on Gemma 4 and 40% on LFM3, where upstream is right. (On Qwen3.5 both were wrong, by 21%.) Upstream is wrong after a failed load of a whole state, which is what `353a22f1c` had fixed.
+
+The rule is now the one of the pull request, and the code is too: each memory clears what the failed load was about to replace. A whole state that fails leaves the sequence as it was or empty in every part. A checkpoint that fails clears the parts that a checkpoint has and leaves the others alone, with the compacted tokens. `llama_context::state_read_memory()` is gone. The server needs no change: it evaluates the prompt again when a checkpoint does not load.
+
+`test-kv-compact-state-load` cuts a checkpoint at 35 places, then loads an older one and compares the logits, on ten models that cover the ten kinds of memory. On `5a9e29e87` 27 of the 35 are wrong for Gemma 3, Qwen3.5 and LFM3. The test of the pull request (`test-llama-context`, `rf`) failed 63 of 161 models on the fork and fails none now.
+
+### A Short Chat on a Model With a Sliding Window Computed Its Last Reply Again
+
+**Commit:** `a627942fb` | Upstream's defect, and upstream's fix (pull request 35292, not merged yet). Speed only, no wrong text. On Gemma 3 and 4 and every other model with a sliding window, a chat that is shorter than the window did not go on from what its slot held. The server went back to the checkpoint before the last user message, so each turn computed the last question and the last reply once more, until the chat was longer than the window.
+
+`server_prompt::get_reuse()` accepts the live state if the window that it needs is still in the cache. For a short chat that window starts at position 0, and the test for it, `0 < 0`, was false. A cache that still has position 0 has lost nothing, and is now accepted. In a chat of 420 tokens on a generated Gemma 3, 399 tokens come from the cache instead of 295, as on a model without a window.
+
+`test_prompt_reuse.py` (new, 4 tests) compares how many tokens the next turn takes from the cache with the number on a model without a window, also with an image in the chat and after a restore. Three of the four fail without the fix. 140 random turns around the size of the window, on two slots, gave the same text with and without the cache.
+
+### Cache Reuse Brought Removed Text Back on Recurrent and Hybrid Models
+
+**Commits:** `34ed4f8fa`, tests `6abf3a85f` | Upstream's defect, and upstream's fix (pull request 34757, not merged yet). Major: wrong text, also text of another client. Only with `--cache-reuse` or `n_cache_reuse`, which are off by default.
+
+Cache reuse takes a part out of the middle of the cached prompt and shifts the rest. A recurrent state (Mamba, RWKV, Jamba, Nemotron-H, Granite hybrid) cannot give up what it has read. The server went on from a checkpoint of the old prompt, so the model still knew the text that is not in the new one, and did not know a part of the text that is. The option is switched off for these models now, with a warning, and the parameter is ignored.
+
+The test of the pull request has one hybrid model and did not notice when the condition for purely recurrent models was missing. `test_prompt_reuse.py` compares the probabilities on mamba2, jamba and nemotron_h with those of a prompt that never had the text.
+
+### Every Shift Made the Cached Keys Larger
+
+**Commits:** `c0280daf7`, tests `02b1e8b0e` | Upstream's defect (issue 35930), and upstream's fix (pull request 36012, not merged yet). Major: lower quality on models with a RoPE magnitude factor (YaRN, LongRoPE), after a context shift or cache reuse.
+
+The cached keys already have the factor from their first rotation. The function that shifts them multiplied by it again, each time: 1.19 on Phi-3.5, 1.14 with a YaRN factor of 4. A shift goes over all cells, so the keys of the other conversations grew too, and so did the compacted ones, which use the same function.
+
+Upstream's test for shifts (`test-llama-archs --kv-shift`) did not show this. It scaled the positions linearly, where the factor is 1, and passes on the faulty code (123 of 123). The pull request adds cases with YaRN and with a factor of 1.25: 244 of 248 cases fail without the fix. Upstream starts this test only from one of its workflows, which are disabled in the fork, so it is a part of the main gate now. `test-kv-compact-shared-cache` shifts a plain and a compacted sequence three times.
+
+### A Shift Moved the Text of Another Answer
+
+**Commit:** `8ab694512` | Upstream's defect; upstream knows how the library behaves (issue 34885), not what it does to the server. Major: wrong text. Needs a unified cache (the default), several answers to one request (`n` or `n_cmpl` above 1), and `--context-shift` or cache reuse.
+
+The answers to one request share the cells of their prompt. When the first one ends, its slot is free. If the next request on it shifted these cells, they moved for every sequence, under an answer that was still being generated. On upstream's server, 20 of 20 answers were wrong after a cache reuse, with probabilities off by up to 0.2, and 16 of 20 after a context shift.
+
+The server asks `llama_kv_cache::seq_shares_cells()` before it shifts. Cache reuse is ignored for such a request, and a context shift waits until the other answer has ended. This cannot lock up: only the slot of the first answer waits, and the others neither shift nor get paused. The open pull request 34910 changes the library instead: it copies cells inside `llama_memory_seq_add()`. That fails when the cache is full, and the function cannot report it.
+
+`test_shared_cells.py` covers both ways, and `/compact` and erase, which were right. `test-seq-cp` compares the new function with the cells that a shift really moves, on every kind of memory.
+
+### A Request With Several Answers Ended All Others When the Cache Was Nearly Full
+
+**Commit:** `92cbd836a` | Upstream's defect (issue 35576), and upstream's fix (pull request 35577, not merged yet). Major: the error 500 for every running request.
+
+When the cache is nearly full, the server decodes a batch in parts. The second answer got its copy of the prompt after the first part, when the prompt was not complete. Its next token was refused ("Invalid input batch"), and the server then ends every request. It gets the copy after the part with the end of the prompt now.
+
+Found by many parallel requests on a small cache: 42 errors in 20 seconds on upstream's server. No test with one or two requests decodes a batch in parts, so `test_many_requests.py` (new) does that all the time, with 8 clients. It checks that no request fails, and that every answer is the one that the same text gets alone.
+
+### Old Text in Waiting Slots Filled the Cache
+
+**Commit:** `f9a7d8ce6` | Upstream's defect; the open pull request 34323 clears the same slots as a part of a larger change. Major: the error 500 "Context size has been exceeded" for every running request, although all of them fitted. Found by `test_many_requests.py`, in 2 of 24 runs.
+
+A slot that gets a request keeps the text of the earlier one until the request starts. With a unified cache nothing could free these cells: the server cleared only slots without a request, and pauses only requests that run. If the request that needed a cell had several answers, which cannot be paused, the server gave up.
+
+The slots of the second and later answers go on from the prompt of the first one, so their old text is of no use, and is cleared like that of a slot without a request. A request that waits for its turn, or for another one to compute the start that they share, can do without the text that it wanted to reuse. It is dropped if no request can be paused.
+
+### Several Questions About an Image Stopped the Server
+
+**Commit:** `0fe1d3827` | Upstream's defect (issue 35409), and upstream's fix (pull request 35597, not merged yet). Critical for decision models with non-causal attention (`/v1/systemone`): one valid request ended the process.
+
+The questions of a request share the start of their prompt: the first one computes it, and the others wait for it. A non-causal model reads its prompt whole, so with an image the first question never stopped at the end of the shared start and finished while the others still waited (`GGML_ASSERT(slot.task->n_tokens_shared == 0)`). Without an image there was no crash, but the first question got another answer than with one slot. The questions of such a model do not share a prompt now. `test_systemone_noncausal_many_questions` covers both.
+
+### `/compact` Answered 500 for a Model That Cannot Be Compacted
+
+**Commit:** `9f7bd62b2` | Minor. For a model without attention (Mamba, RWKV) and for the sparse-attention caches (DeepSeek V3.2 and V4), `/compact` said "No KV cache available" with the error 500. The README promises 501 with the reason, and every other cache that the gate refuses got that. A client takes a 500 for a fault of the server and tries again. The reason is `no_kv_cache`, the name that `/metrics` already had. `test_compact_slots.py` checks it with a real request.
 
 ---
 
@@ -989,12 +1100,12 @@ We verified compatibility with 6 upstream KV cache changes before shipping:
 
 | Upstream Issue | Status | Verification |
 |---------------|--------|-------------|
-| [#10873](https://github.com/ggml-org/llama.cpp/issues/10873) KV cache defrag corruption | Safe — defrag removed upstream, no compaction code calls defrag |
-| [#12695](https://github.com/ggml-org/llama.cpp/issues/12695) KV guard refactor | Compatible — fork uses current post-refactor API |
-| [#13194](https://github.com/ggml-org/llama.cpp/issues/13194) SWA KV cache support | Compatible — SWA correctly rejected at runtime |
-| [#17450](https://github.com/ggml-org/llama.cpp/issues/17450) Unified KV buffer | Compatible — all tests use `kv_unified=true` |
-| [#12253](https://github.com/ggml-org/llama.cpp/issues/12253) Shift/defrag correctness | Safe — shift guard prevents interaction |
-| [#11213](https://github.com/ggml-org/llama.cpp/issues/11213) KV cells unified | N/A — decomposed into #12695 and #13194 |
+| [#10873](https://github.com/ggml-org/llama.cpp/issues/10873) KV cache defrag corruption | Safe | defrag removed upstream, no compaction code calls defrag |
+| [#12695](https://github.com/ggml-org/llama.cpp/issues/12695) KV guard refactor | Compatible | fork uses current post-refactor API |
+| [#13194](https://github.com/ggml-org/llama.cpp/issues/13194) SWA KV cache support | Compatible | SWA correctly rejected at runtime |
+| [#17450](https://github.com/ggml-org/llama.cpp/issues/17450) Unified KV buffer | Compatible | all tests use `kv_unified=true` |
+| [#12253](https://github.com/ggml-org/llama.cpp/issues/12253) Shift/defrag correctness | Safe | shift guard prevents interaction |
+| [#11213](https://github.com/ggml-org/llama.cpp/issues/11213) KV cells unified | N/A | decomposed into #12695 and #13194 |
 
 ---
 
