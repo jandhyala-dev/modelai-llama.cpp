@@ -923,6 +923,40 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (can_shift) {
+        // If all tokens of a sequence move by the same distance, nothing changes for the next one. YaRN gives a K a magnitude
+        // together with its rotation, and a shift must not give it a second time
+        for (const bool yarn : { false, true }) {
+            auto moved_by = [&](llama_pos shift, bool compaction, std::vector<float> & out) {
+                ctx_ptr c; c.ctx = make_ctx(1, true, [&](llama_context_params & cparams) {
+                    if (yarn) {
+                        cparams.rope_scaling_type = LLAMA_ROPE_SCALING_TYPE_YARN;
+                        cparams.rope_freq_scale   = 0.25f;
+                    }
+                });
+                auto * kv = kv_of(c.ctx);
+                if (kv == nullptr || !decode_seq(c.ctx, text_a, 0, 0, false) || (compaction && !compact(c.ctx, kv, 0)) ||
+                    !probe(c.ctx, 0, n_prompt, out)) {
+                    return false;
+                }
+                for (int i = 1; i <= 3; ++i) {
+                    llama_memory_seq_add(llama_get_memory(c.ctx), 0, 0, -1, shift);
+                    if (!probe(c.ctx, 0, n_prompt + i*(shift + 1), out)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            for (const bool compaction : { false, true }) {
+                std::vector<float> l_there, l_moved;
+                const bool ok = moved_by(0, compaction, l_there) && moved_by(8, compaction, l_moved);
+                const auto d = compare(l_moved, l_there);
+                check(ok && same(d), std::string("three shifts of the whole sequence change nothing") + (yarn ? ", with YaRN" : "") +
+                                     (compaction ? ", compacted (" : " (") + fmt(d) + ")");
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     std::printf("\n=== Compaction while an update of the cache is pending ===\n");
     {

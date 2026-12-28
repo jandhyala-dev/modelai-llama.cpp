@@ -1096,7 +1096,9 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
 
 static std::string get_tmp_gguf_path() {
     static size_t id = 0;
-    return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
+    // fork (modelai): several instances can run at the same time
+    static const std::string run = std::to_string(std::random_device{}());
+    return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + run + "-" + std::to_string(++id) + ".gguf")).string();
 }
 
 static llama_model_ptr get_model(

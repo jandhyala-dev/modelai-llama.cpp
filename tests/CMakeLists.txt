@@ -241,6 +241,8 @@ endif()
 llama_build(test-llama-archs.cpp)
 # fork (modelai): PLM on every device, with flash attention in the default mode
 llama_test(test-llama-archs NAME test-llama-archs-plm LABEL "main behavior backend" ARGS -a plm -s 1)
+# fork (modelai): upstream runs this one only from a workflow. The shift of compacted tokens uses the same code
+llama_test(test-llama-archs NAME test-llama-archs-kv-shift LABEL "main behavior backend" ARGS --kv-shift -s 1)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
