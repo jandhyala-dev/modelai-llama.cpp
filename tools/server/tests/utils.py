@@ -3,6 +3,7 @@
 
 # type: ignore[reportUnusedImport]
 
+import errno
 import signal
 import subprocess
 import os
@@ -403,6 +404,10 @@ class ServerProcess:
         # all servers of a worker use the same port
         stop_shared_server()
 
+        # fork (modelai): a server that another run left on the port would answer in place of this one, which cannot bind it
+        if self._is_port_taken():
+            raise OSError(errno.EADDRINUSE, f"Port {self.server_port} is in use by another process")
+
         print(f"tests: starting server with: {' '.join(args)}")
 
         flags = 0
@@ -485,6 +490,15 @@ class ServerProcess:
             pass
         self.process = None
         return False
+
+    def _is_port_taken(self) -> bool:
+        host = self.server_host.split(",")[0].strip()
+        host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+        try:
+            socket.create_connection((host, self.server_port), timeout=1).close()
+            return True
+        except OSError:
+            return False
 
     def make_url(self, path: str, host: str | None = None) -> str:
         if host is None:
