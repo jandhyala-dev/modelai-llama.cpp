@@ -6,6 +6,8 @@
 //   2. no permission: a file or a directory that cannot be written
 //   3. what the file was before stays: its permissions and its group, a symbolic link to it, a device
 //   4. several writers and a reader at the same time: every load gets one complete version
+//   5. a program has the file open while it is replaced: it keeps the old version. On Windows it can also stand in the way, then
+//      the save waits for a while
 //
 // usage: test-state-file <model>
 
@@ -16,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,12 +26,20 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <sddl.h>
+#else
 #include <csignal>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -403,20 +414,20 @@ void test_concurrent(const model_info & m, const api & a) {
     check(list(dir.path) == std::vector<std::string> { "chat.bin" }, std::string(a.name) + ": something is left behind");
 }
 
+bool throws(const std::function<void()> & f) {
+    try {
+        f();
+    } catch (const std::runtime_error &) {
+        return true;
+    }
+    return false;
+}
+
 // the part that the server uses for a file of several parts
 void test_replace() {
     temp_dir dir;
     const fs::path file = dir.path / "slot.bin";
     write_file(file, "old version");
-
-    const auto throws = [](const std::function<void()> & f) {
-        try {
-            f();
-        } catch (const std::runtime_error &) {
-            return true;
-        }
-        return false;
-    };
 
     {
         llama_file_replace out(file.u8string());
@@ -443,7 +454,135 @@ void test_replace() {
         fs::remove(fs::u8path(out.path()));
         check(throws([&]() { out.commit(0); }) && read_file(file) == "a later version", "a new version that is gone");
     }
+
+    // a program that reads the file while it is replaced
+    {
+        const auto reader = llama_file_open_shared(file.u8string());
+        std::setvbuf(reader.get(), nullptr, _IONBF, 0);
+        char buf[32];
+        check(std::fread(buf, 1, 2, reader.get()) == 2, "the first bytes of the file");
+
+        llama_file_replace out(file.u8string());
+        write_file(fs::u8path(out.path()), "new version");
+        out.commit(11);
+        check(read_file(file) == "new version", "the name belongs to the new version while the old one is open");
+
+        const size_t n = std::fread(buf + 2, 1, sizeof(buf) - 2, reader.get());
+        check(std::string(buf, 2 + n) == "a later version", "a program that has the file open gets another version");
+    }
+    check(read_file(file) == "new version" && list(dir.path).size() == 1, "the old version is gone when nobody has it open");
+
+    check(throws([&]() { llama_file_open_shared((dir.path / "none.bin").u8string()); }), "a file that does not exist was opened");
 }
+
+#ifdef _WIN32
+// another program has the file open so that nobody can replace it, as fopen() does
+void test_file_in_use() {
+    temp_dir dir;
+    const fs::path file = dir.path / "slot.bin";
+
+    struct user {
+        FILE *      fp;
+        std::thread thread;
+
+        user(const fs::path & path, int ms) : fp(ggml_fopen(path.u8string().c_str(), "rb")) {
+            GGML_ASSERT(fp != nullptr);
+            thread = std::thread([this, ms]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                std::fclose(fp);
+            });
+        }
+        ~user() { thread.join(); }
+    };
+
+    for (const bool at_commit : { false, true }) {
+        const std::string what = at_commit ? "in use at commit(): " : "in use from the start: ";
+        const auto save = [&](const std::string & data, int ms) {
+            std::unique_ptr<user> other;
+            if (!at_commit) {
+                other = std::make_unique<user>(file, ms);
+            }
+            return !throws([&]() {
+                llama_file_replace out(file.u8string());
+                write_file(fs::u8path(out.path()), data);
+                if (at_commit) {
+                    other = std::make_unique<user>(file, ms);
+                }
+                out.commit(data.size());
+            });
+        };
+
+        write_file(file, "old version");
+        check(save("new version", 300) && read_file(file) == "new version", what + "a save does not wait for a program that is done soon");
+        check(!save("newer version", 6000) && read_file(file) == "new version", what + "a program that is not done: the save should fail");
+        check(list(dir.path) == std::vector<std::string> { "slot.bin" }, what + "something is left behind");
+        check(save("newer version", 0) && read_file(file) == "newer version", what + "the save after it");
+    }
+}
+
+// the access list of a file as a text
+std::string access_list(const fs::path & path) {
+    DWORD size = 0;
+    GetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, nullptr, 0, &size);
+    std::vector<uint64_t> data(size/sizeof(uint64_t) + 1);
+    GGML_ASSERT(GetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, data.data(), size, &size));
+    char * text = nullptr;
+    GGML_ASSERT(ConvertSecurityDescriptorToStringSecurityDescriptorA(data.data(), SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &text, nullptr));
+    const std::string res = text;
+    LocalFree(text);
+    return res;
+}
+
+void test_access_list() {
+    temp_dir dir;
+    const fs::path file = dir.path / "slot.bin";
+
+    const auto save = [&](const std::string & data) {
+        return !throws([&]() {
+            llama_file_replace out(file.u8string());
+            write_file(fs::u8path(out.path()), data);
+            out.commit(data.size());
+        });
+    };
+    const auto icacls = [&](const std::string & args) {
+        GGML_ASSERT(std::system(("icacls \"" + file.string() + "\" " + args + " > NUL").c_str()) == 0);
+    };
+
+    // a new file has the access list that every new file has
+    check(save("1"), "a new file");
+    write_file(dir.path / "other", "x");
+    check(access_list(file) == access_list(dir.path / "other"), "the access list of a new file: " + access_list(file));
+    fs::remove(dir.path / "other");
+
+    // what comes from the directory
+    const std::string inherited = access_list(file);
+    check(save("2") && access_list(file) == inherited, "the access list changed from " + inherited + " to " + access_list(file));
+
+    // one more entry, then only this one: the text of a chat stays private
+    icacls("/grant *S-1-5-32-545:R");
+    const std::string more = access_list(file);
+    check(more != inherited && save("3") && access_list(file) == more, "the access list changed from " + more + " to " + access_list(file));
+
+    icacls("/inheritance:r /grant:r *S-1-3-4:F *S-1-5-32-544:F");
+    icacls("/remove:g *S-1-5-32-545");
+    const std::string only = access_list(file);
+    check(only != more && save("4") && access_list(file) == only, "the access list changed from " + only + " to " + access_list(file));
+    check(read_file(file) == "4", "the file with an access list of its own");
+
+    // files that are protected
+    icacls("/deny *S-1-1-0:(WD)");
+    const std::string denied = access_list(file);
+    check(!save("5") && read_file(file) == "4" && access_list(file) == denied, "a file that nobody can write was replaced");
+    icacls("/remove:d *S-1-1-0");
+    check(save("6") && read_file(file) == "6", "the file can be written again");
+
+    GGML_ASSERT(SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_READONLY));
+    check(!save("7") && read_file(file) == "6", "a file that is read-only was replaced");
+    GGML_ASSERT(SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL));
+
+    check(list(dir.path) == std::vector<std::string> { "slot.bin" }, "something is left behind");
+}
+#endif
 
 } // namespace
 
@@ -467,6 +606,10 @@ int main(int argc, char ** argv) {
     const model_info m = { model.get(), llama_vocab_n_tokens(llama_model_get_vocab(model.get())) };
 
     test_replace();
+#ifdef _WIN32
+    test_file_in_use();
+    test_access_list();
+#endif
     for (const auto & a : apis) {
 #ifndef _WIN32
         test_full_disk  (m, a);

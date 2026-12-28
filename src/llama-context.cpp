@@ -4630,7 +4630,9 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 }
 
 bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
-    llama_file file(filepath, "rb");
+    // fork (modelai): a save can replace the file while it is read
+    const auto fp = llama_file_open_shared(filepath);
+    llama_file file(fp.get());
 
     // sanity checks
     {
@@ -4704,7 +4706,9 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
 }
 
 size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
-    llama_file file(filepath, "rb");
+    // fork (modelai): a save can replace the file while it is read
+    const auto fp = llama_file_open_shared(filepath);
+    llama_file file(fp.get());
 
     // version checks
     {
