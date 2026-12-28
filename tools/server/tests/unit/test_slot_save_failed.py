@@ -23,8 +23,10 @@ server = ServerPreset.tinyllama2()
 
 
 @pytest.fixture(autouse=True)
-def create_server(tmp_path):
+def create_server(tmp_path, monkeypatch):
     global server
+    # the limits for the size of a file would also stop the driver of a GPU, which writes caches of its own
+    monkeypatch.setenv("LLAMA_ARG_DEVICE", "none")
     server = ServerPreset.tinyllama2()
     server.slot_save_path = str(tmp_path)
     server.temperature = 0.0
@@ -221,8 +223,10 @@ def test_server_that_is_killed_during_a_save(monkeypatch, part, room):
 def test_first_save_that_fails_leaves_no_file(monkeypatch):
     start(monkeypatch, max_file_size=4096)
     complete(BASE)
-    assert slot_action("save").status_code == 500
-    assert os.listdir(server.slot_save_path) == []
+    # the new version is gone when the client gets the answer. If the server answers first, a try sees the file from time to time
+    for _ in range(20):
+        assert slot_action("save").status_code == 500
+        assert os.listdir(server.slot_save_path) == []
 
 
 @pytest.mark.skipif(os.name != "nt" and os.geteuid() == 0, reason="root can write everywhere")

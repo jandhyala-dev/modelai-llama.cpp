@@ -4131,7 +4131,9 @@ private:
                     size_t nwrite_dft  = 0;
 
                     // fork (modelai): the parts are written one after the other to a new version of the file, which replaces the
-                    // file when it has all of them. A save that fails at any point leaves the last good one
+                    // file when it has all of them. A save that fails at any point leaves the last good one, and the new version is
+                    // gone when the client hears of it
+                    std::string error;
                     try {
                         llama_file_replace out(filepath);
 
@@ -4139,23 +4141,19 @@ private:
                             ctx_tgt, out.path().c_str(), slot->id,
                             reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
                         if (nwrite == 0) {
-                            send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
-                            break;
+                            error = "Unable to save slot";
+                        } else if (!save_slot_checkpoints(out.path(), *slot, nwrite_ckpt)) {
+                            error = "Unable to save slot: incomplete context checkpoints";
+                        } else if (!save_slot_draft(out.path(), *slot, nwrite_dft)) {
+                            error = "Unable to save slot: incomplete draft state";
+                        } else {
+                            out.commit(nwrite + nwrite_ckpt + nwrite_dft);
                         }
-
-                        if (!save_slot_checkpoints(out.path(), *slot, nwrite_ckpt)) {
-                            send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
-                            break;
-                        }
-
-                        if (!save_slot_draft(out.path(), *slot, nwrite_dft)) {
-                            send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
-                            break;
-                        }
-
-                        out.commit(nwrite + nwrite_ckpt + nwrite_dft);
                     } catch (const std::exception & err) {
-                        send_error(task, std::string("Unable to save slot: ") + err.what(), ERROR_TYPE_SERVER);
+                        error = std::string("Unable to save slot: ") + err.what();
+                    }
+                    if (!error.empty()) {
+                        send_error(task, error, ERROR_TYPE_SERVER);
                         break;
                     }
                     SLT_INF(*slot, "saved the slot (%.3f MiB) to '%s'\n", (nwrite + nwrite_ckpt + nwrite_dft) / (1024.0 * 1024.0), filepath.c_str());
