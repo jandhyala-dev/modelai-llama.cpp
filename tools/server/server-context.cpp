@@ -2621,6 +2621,27 @@ private:
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
     }
 
+    // fork (modelai): return true if the text of a slot whose request has not started was dropped
+    // no token of that request is in the cache or in the batch yet. The slot only has the text of an earlier request, or the start
+    // of the prompt copied from another slot, to compute less: without it, the request computes its prompt from the beginning
+    bool try_clear_waiting_slots() {
+        if (!params_base.kv_unified) {
+            return false;
+        }
+
+        for (auto & slot : slots) {
+            if ((slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_WAIT_OTHER) && slot.prompt.n_tokens() > 0) {
+                SLT_WRN(slot, "KV cache is full and the request has not started, dropping %d tokens kept for reuse\n", slot.prompt.n_tokens());
+
+                slot.prompt_clear();
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     // return true if at least one slot has been cleared
     // TODO: improve logic
     //       - smarter decision which slot to clear (LRU or longest prompt?)
@@ -2631,6 +2652,17 @@ private:
 
         if (!params_base.kv_unified) {
             return res;
+        }
+
+        // fork (modelai): a child that waits goes on from the prompt of its parent, nobody reads the text in its slot again
+        for (auto & slot : slots) {
+            if (slot.state == SLOT_STATE_WAIT_OTHER && slot.task->is_child() && slot.prompt.n_tokens() > 0) {
+                SLT_WRN(slot, "purging %d tokens, the slot waits for the prompt of its parent\n", slot.prompt.n_tokens());
+
+                slot.prompt_clear();
+
+                return true;
+            }
         }
 
         for (auto & slot : slots) {
@@ -6146,6 +6178,11 @@ private:
                 if (try_clear_idle_slots() || preempt_slot(off)) {
                     return false; // retry, cells were freed
                 }
+            }
+
+            // fork (modelai): no request can be paused, for example because the only one that runs has several answers or an image
+            if (ret == 1 && (n_batch == 1 || spec) && (try_clear_idle_slots() || try_clear_waiting_slots())) {
+                return false; // retry, cells were freed
             }
 
             {
