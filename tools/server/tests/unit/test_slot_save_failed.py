@@ -1,14 +1,15 @@
 """A slot file is replaced when its new version is complete: the state, the context checkpoints and the draft state. A save that
-fails at any of them answers with an error and leaves the last good file. tests/test-state-file.cpp has the functions of the
-library."""
-import functools
+fails at any of them answers with an error and leaves the last good file, and so does a server that is killed in between.
+tests/test-state-file.cpp has the functions of the library."""
 import os
+import re
 import signal
 import struct
 import subprocess
 import threading
 
 import pytest
+import requests
 from utils import *
 
 if os.name == "nt":
@@ -45,15 +46,24 @@ def use_checkpoints_and_draft():
     server.spec_type = "draft-simple"
 
 
-def start(monkeypatch, max_file_size=None):
-    """max_file_size: every file that the server writes ends there, as on a full disk"""
+def start(monkeypatch, max_file_size=None, kill=False):
+    """max_file_size: every file that the server writes ends there, as on a full disk
+    kill: the system kills the server at the first write behind that point, instead of an error for the write"""
     def limit_file_size():
-        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        signal.signal(signal.SIGXFSZ, signal.SIG_DFL if kill else signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         resource.setrlimit(resource.RLIMIT_FSIZE, (max_file_size, max_file_size))
+
+    popen = subprocess.Popen
+
+    def limited_popen(*args, **kwargs):
+        if kill:
+            kwargs.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # the log can be a file too
+        return popen(*args, **kwargs, preexec_fn=limit_file_size)
 
     with monkeypatch.context() as m:
         if max_file_size is not None:
-            m.setattr(subprocess, "Popen", functools.partial(subprocess.Popen, preexec_fn=limit_file_size))
+            m.setattr(subprocess, "Popen", limited_popen)
         server.start()
 
 
@@ -77,16 +87,42 @@ def read_file():
         return f.read()
 
 
-def make_good_file(monkeypatch):
-    """The file of a first conversation, and how a server goes on after it restores it."""
+OTHER = BASE + "Another story, which must not replace the first one."
+
+files = {}  # the conversations are the same in all tests of a model, so each worker makes their files once
+
+
+def make_file(monkeypatch, prompt):
     start(monkeypatch)
-    complete(BASE + "The first story is a happy one.")
+    complete(prompt)
     res = slot_action("save")
     assert res.status_code == 200, res.body
-    good = read_file()
-    assert res.body["n_written"] == len(good)
+    data = read_file()
+    assert res.body["n_written"] == len(data)
     server.stop()
-    return good, restored(monkeypatch)
+    return data
+
+
+def make_good_file(monkeypatch):
+    """The file of a first conversation, and how a server goes on after it restores it."""
+    key = (server.model_hf_repo, "good")
+    if key not in files:
+        good = make_file(monkeypatch, BASE + "The first story is a happy one.")
+        files[key] = good, restored(monkeypatch)
+    with open(os.path.join(server.slot_save_path, FILE), "wb") as f:
+        f.write(files[key][0])
+    return files[key]
+
+
+def make_other_file(monkeypatch):
+    """The file that a complete save of the other conversation writes. The good one stays where it is."""
+    key = (server.model_hf_repo, "other")
+    if key not in files:
+        path = os.path.join(server.slot_save_path, FILE)
+        os.rename(path, path + ".good")
+        files[key] = make_file(monkeypatch, OTHER)
+        os.replace(path + ".good", path)
+    return files[key]
 
 
 def restored(monkeypatch):
@@ -102,12 +138,12 @@ def restored(monkeypatch):
 
 def check_failed_save(monkeypatch, good, want, limit, message):
     start(monkeypatch, max_file_size=limit)
-    complete(BASE + "Another story, which must not replace the first one.")
+    complete(OTHER)
     res = slot_action("save")
     assert res.status_code == 500, res.body
     assert message in res.body["error"]["message"]
     # the slot itself is as good as before
-    assert complete(BASE + "Another story, which must not replace the first one. It")["timings"]["cache_n"] > 0
+    assert complete(OTHER + " It")["timings"]["cache_n"] > 0
     server.stop()
 
     assert read_file() == good
@@ -118,18 +154,22 @@ def check_failed_save(monkeypatch, good, want, limit, message):
 @pytest.mark.parametrize("room", ["nothing", "4096 bytes", "all but the last byte"])
 def test_failed_save_keeps_the_last_good_file(monkeypatch, room):
     good, want = make_good_file(monkeypatch)
-
-    # the size of the other conversation
-    start(monkeypatch)
-    complete(BASE + "Another story, which must not replace the first one.")
-    os.rename(os.path.join(server.slot_save_path, FILE), os.path.join(server.slot_save_path, "good"))
-    size = slot_action("save").body["n_written"]
-    server.stop()
-    assert len(read_file()) == size
-    os.replace(os.path.join(server.slot_save_path, "good"), os.path.join(server.slot_save_path, FILE))
-
+    size = len(make_other_file(monkeypatch))
     limit = {"nothing": 0, "4096 bytes": 4096, "all but the last byte": size - 1}[room]
     check_failed_save(monkeypatch, good, want, limit, "Unable to save slot")
+
+
+def find_limit(monkeypatch, part, room):
+    """A size at which the file of the other conversation ends in the middle of one of its parts."""
+    other = make_other_file(monkeypatch)
+    offset = {
+        "checkpoints": other.find(struct.pack("<II", 0x504b4353, 1)),  # "SCKP"
+        "draft":       other.rfind(struct.pack("<II", 0x54464453, 1)), # "SDFT"
+    }
+    assert 0 < offset["checkpoints"] < offset["draft"], "the file does not have both parts"
+    if part == "state":
+        return offset["checkpoints"] // 2
+    return offset[part] + 20 if room == "its start" else len(other) - 1
 
 
 # the last bytes of an appendix are written when the file is closed
@@ -141,23 +181,41 @@ def test_failed_save_keeps_the_last_good_file(monkeypatch, room):
 def test_failed_append_keeps_the_last_good_file(monkeypatch, part, room, message):
     use_checkpoints_and_draft()
     good, want = make_good_file(monkeypatch)
+    check_failed_save(monkeypatch, good, want, find_limit(monkeypatch, part, room), message)
 
-    # where the parts of the other conversation are
-    os.rename(os.path.join(server.slot_save_path, FILE), os.path.join(server.slot_save_path, "good"))
-    start(monkeypatch)
-    complete(BASE + "Another story, which must not replace the first one.")
-    assert slot_action("save").status_code == 200
+
+@pytest.mark.parametrize("part,room", [
+    ("state",       "half of it"),
+    ("checkpoints", "its start"),
+    ("draft",       "its start"),
+    ("draft",       "all but the last byte"),
+])
+def test_server_that_is_killed_during_a_save(monkeypatch, part, room):
+    """The last good file is there, byte for byte, and a new server goes on from it. What was written has another name, does not
+    disturb anything, and can be deleted: one file, or two if the state itself was cut, which the library writes on its own."""
+    use_checkpoints_and_draft()
+    good, want = make_good_file(monkeypatch)
+    limit = find_limit(monkeypatch, part, room)
+
+    start(monkeypatch, max_file_size=limit, kill=True)
+    complete(OTHER)
+    process = server.process
+    with pytest.raises(requests.exceptions.ConnectionError):
+        slot_action("save")
+    assert process.wait(timeout=10) == -signal.SIGXFSZ
     server.stop()
-    other = read_file()
-    offset = {
-        "checkpoints": other.find(struct.pack("<II", 0x504b4353, 1)),  # "SCKP"
-        "draft":       other.rfind(struct.pack("<II", 0x54464453, 1)), # "SDFT"
-    }
-    assert 0 < offset["checkpoints"] < offset["draft"], "the file does not have both parts"
-    os.replace(os.path.join(server.slot_save_path, "good"), os.path.join(server.slot_save_path, FILE))
 
-    limit = offset[part] + 20 if room == "its start" else len(other) - 1
-    check_failed_save(monkeypatch, good, want, limit, message)
+    assert read_file() == good
+    names = sorted(os.listdir(server.slot_save_path))
+    assert names[-1] == FILE and len(names) == (3 if part == "state" else 2)
+    for name in names[:-1]:
+        assert re.fullmatch(r"llama-state-[0-9a-f]{16}\.tmp", name)
+        assert os.path.getsize(os.path.join(server.slot_save_path, name)) <= limit
+    assert restored(monkeypatch) == want
+
+    # the next save replaces the file
+    assert make_file(monkeypatch, OTHER) == make_other_file(monkeypatch)
+    assert sorted(os.listdir(server.slot_save_path)) == names
 
 
 def test_first_save_that_fails_leaves_no_file(monkeypatch):
@@ -171,7 +229,7 @@ def test_first_save_that_fails_leaves_no_file(monkeypatch):
 def test_save_into_a_read_only_directory(monkeypatch):
     good, want = make_good_file(monkeypatch)
     start(monkeypatch)
-    complete(BASE + "Another story, which must not replace the first one.")
+    complete(OTHER)
     os.chmod(server.slot_save_path, 0o555)
     try:
         res = slot_action("save")
