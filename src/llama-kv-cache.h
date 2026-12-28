@@ -221,6 +221,8 @@ public:
     // the cells that hold seq_id: the rows that it occupies in the cache, also those that its compacted prefix hides until a
     // reclaim. The compacted tokens themselves use no cells
     uint32_t seq_n_cells(llama_seq_id seq_id) const;
+    // does seq_id_other hold a cell of seq_id at position p0 or later? seq_add() and seq_div() move such a cell for both
+    bool seq_shares_cells(llama_seq_id seq_id, llama_seq_id seq_id_other, llama_pos p0) const;
     // frees the cells of seq_id that its compacted prefix replaces and moves the remaining cells of the
     // stream, of every sequence, to its front; the caller synchronizes the context first
     bool compacted_prefix_reclaim_live_kv(llama_seq_id seq_id);

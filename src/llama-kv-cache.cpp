@@ -1092,6 +1092,22 @@ uint32_t llama_kv_cache::seq_n_cells(llama_seq_id seq_id) const {
     return v_cells[seq_to_stream[seq_id]].seq_n_cells(seq_id);
 }
 
+bool llama_kv_cache::seq_shares_cells(llama_seq_id seq_id, llama_seq_id seq_id_other, llama_pos p0) const {
+    GGML_ASSERT(seq_id       >= 0 && (size_t) seq_id       < seq_to_stream.size());
+    GGML_ASSERT(seq_id_other >= 0 && (size_t) seq_id_other < seq_to_stream.size());
+
+    if (seq_id == seq_id_other) {
+        return false;
+    }
+
+    const auto & cells = v_cells[seq_to_stream[seq_id]]; // of one stream: a sequence of another stream has none of them
+    const auto & held  = cells.seq_pos_get(seq_id);      // by position
+
+    return std::any_of(held.lower_bound({ p0, 0 }), held.end(), [&](const auto & pos_cell) {
+        return cells.seq_has(pos_cell.second, seq_id_other);
+    });
+}
+
 void llama_kv_cache::compacted_prefix_pack_stream_tensors(
         uint32_t strm, const std::vector<uint32_t> & live_cell_idxs) {
     const uint32_t n_live = live_cell_idxs.size();

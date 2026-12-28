@@ -722,6 +722,10 @@ struct server_slot {
     // some cells of the sequence may belong to another slot too, they must not be shifted
     // set on both slots by copy_prefix_to(), stays until the sequence is removed
     bool shares_cells = false;
+
+    // fork (modelai): the context is full and has to shift, but another slot still reads cells that would move
+    bool wait_shift = false;
+
     // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
     // the checkpoints stay valid, the recompute makes the same tokens
     llama_tokens preempt_tokens;
@@ -1321,6 +1325,13 @@ struct server_slot {
     // fork (modelai): the start of the prompt is compacted, a lossy stand-in for its tokens
     bool is_compacted() const {
         return get_compacted_prefix_state(get_kv_cache_base(ctx_tgt), id) != nullptr;
+    }
+
+    // fork (modelai): does the other slot read cells of this one, from position p0 on? The answers to one request share the
+    // cells of their prompt (copy_state_to, copy_prompt_to), and the first of them can end and take a new request while the
+    // others still generate. A shift moves the cells for all of them
+    bool shares_cells_with(const server_slot & other, llama_pos p0) const {
+        return other.id != id && llama_memory_seq_shares_cells(llama_get_memory(ctx_tgt), id, other.id, p0);
     }
 
     // the other slot continues from the tokens processed so far
@@ -5067,6 +5078,7 @@ private:
                 // TTS and realtime conversation slots drive their own decode loop, never enter the shared batch
                 return;
             }
+            slot.wait_shift = false;
             if (slot.state == SLOT_STATE_GENERATING && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
                 if (!params_base.ctx_shift) {
                     // this check is redundant (for good)
@@ -5102,6 +5114,15 @@ private:
 
                 // ref: https://github.com/ggml-org/llama.cpp/pull/24786
                 n_discard = std::clamp(n_discard, 0, std::max(0, n_left - 1));
+
+                // fork (modelai): sit out while another answer reads the cells, it clears them when it ends (see release)
+                slot.wait_shift = std::any_of(slots.begin(), slots.end(), [&](const server_slot & other) {
+                    return other.is_processing() && slot.shares_cells_with(other, n_keep + n_discard);
+                });
+                if (slot.wait_shift) {
+                    SLT_DBG(slot, "%s", "the context shift waits for a slot that reads the same cells\n");
+                    return;
+                }
 
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
 
@@ -5147,6 +5168,10 @@ private:
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
+            }
+
+            if (slot.wait_shift) {
+                return; // no room for another token
             }
 
             if (slot.audio_stream && !slot_audio_step(slot)) {
@@ -5453,16 +5478,18 @@ private:
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
                                 // a shared cell cannot be shifted, it would move for the other slot too
+                                const bool is_shared = slot.shares_cells || (n_cache_reuse > 0 &&
+                                    std::any_of(slots.begin(), slots.end(), [&](const server_slot & other) { return slot.shares_cells_with(other, n_past); }));
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
                                     !llama_model_is_recurrent(model_tgt) &&
                                     !llama_model_is_hybrid(model_tgt) &&
                                     !slot.prompt.tokens.has_mtmd &&
-                                    !slot.shares_cells;
+                                    !is_shared;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
                                     SLT_WRN(slot, "cache reuse is not supported%s - ignoring n_cache_reuse = %d\n",
-                                            slot.shares_cells ? " for a prompt shared with another slot" : "", n_cache_reuse);
+                                            is_shared ? " for a prompt shared with another slot" : "", n_cache_reuse);
                                 }
 
                                 // reuse chunks from the cached prompt by shifting their KV cache in the new position

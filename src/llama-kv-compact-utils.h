@@ -6,7 +6,10 @@
 
 #include "llama-context.h"
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-dsa.h"
+#include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-kv-cache-msa.h"
 #include "llama-kv-compacted-prefix.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
@@ -24,6 +27,17 @@ static inline llama_kv_cache * llama_kv_compact_get_cache(llama_memory_i * mem) 
     if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem)) return hybrid->get_mem_attn();
     if (auto * hiswa = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) return hiswa->get_mem_attn()->get_base();
     return nullptr;
+}
+
+// Does seq_id_other hold a cell of seq_id at position p0 or later? llama_memory_seq_add() would move it for both.
+// For every memory with cells, also the ones that cannot be compacted. A recurrent state is not a cell of the text: it is
+// copied when one of its sequences goes on.
+static inline bool llama_memory_seq_shares_cells(llama_memory_i * mem, llama_seq_id seq_id, llama_seq_id seq_id_other, llama_pos p0) {
+    const llama_kv_cache * kv = llama_kv_compact_get_cache(mem);
+    if (auto * dsa      = dynamic_cast<llama_kv_cache_dsa      *>(mem)) kv = dsa->get_mla();
+    if (auto * dsa_iswa = dynamic_cast<llama_kv_cache_dsa_iswa *>(mem)) kv = dsa_iswa->get_dsa()->get_mla();
+    if (auto * msa      = dynamic_cast<llama_kv_cache_msa      *>(mem)) kv = msa->get_base();
+    return kv && kv->seq_shares_cells(seq_id, seq_id_other, p0);
 }
 
 // A compaction reads the KV cache from the host and can move its cells. This runs the updates that would wait for the next

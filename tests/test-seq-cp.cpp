@@ -9,6 +9,7 @@
 //      cells are added to those of the target.
 //   5. A sequence that was rolled back (its last tokens removed from a recurrent state) and not decoded since: its copy goes on
 //      like the sequence itself, and the rollback does not stay behind for the next text.
+//   6. llama_memory_seq_shares_cells() tells before a shift of one sequence whether it moves another one.
 //
 // "Nothing changes" is checked on the state of the whole context, on the positions, on the next token of both sequences against
 // a context without the copy, and on a state that is saved and loaded.
@@ -20,6 +21,7 @@
 #include "llama.h"
 #include "src/llama-context.h"
 #include "src/llama-kv-cache-dsv4.h"
+#include "src/llama-kv-compact-utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -293,6 +295,52 @@ void test_whole(const model_info & m) {
     }
 }
 
+// a shift of one sequence moves the other one if they share the cells, and only then
+void test_shared_cells(const model_info & m) {
+    constexpr int n = 100;
+
+    for (const bool unified : { true, false }) {
+        const std::string where = unified ? " (one stream)" : " (a stream per sequence)";
+
+        llama_context_ptr ctx = make_ctx(m, unified, 3);
+        auto * mem = llama_get_memory(ctx.get());
+        const auto shared = [&](llama_seq_id seq, llama_pos p0) { return llama_memory_seq_shares_cells(mem, seq, 1 - seq, p0); };
+
+        decode(m, ctx.get(), text(m, 0, n, 0, { 0 }));
+        check(!shared(0, 0) && !shared(1, 0), "cells are shared before the copy" + where);
+
+        // each of them goes on with a text of its own
+        llama_memory_seq_cp(mem, 0, 1, -1, -1);
+        decode(m, ctx.get(), text(m, 300, 3, n, { 0 }));
+        decode(m, ctx.get(), text(m, 400, 3, n, { 1 }));
+        check(shared(0, 0) == shared(1, 0) && shared(0, n - 1) == shared(0, 0), "the copy shares only a part of its cells" + where);
+        check(!shared(0, n) && !shared(1, n), "the cells behind the copy are shared" + where);
+        check(!llama_memory_seq_shares_cells(mem, 0, 0, 0) && !llama_memory_seq_shares_cells(mem, 0, 2, 0), "a sequence shares cells with itself or with an empty one" + where);
+
+        if (llama_memory_can_shift(mem)) {
+            const bool  expected = shared(0, 50);
+            const bytes before   = state_of(ctx.get(), 1);
+            llama_memory_seq_rm (mem, 0, 40, 50);
+            llama_memory_seq_add(mem, 0, 50, -1, -10);
+            const bytes after = state_of(ctx.get(), 1);
+
+            // a move changes at least the position of each of the 50 cells. A few bytes can change without one: the K of an
+            // indexer (DeepSeek V3.2) goes through a matrix and back in every row, and that can flip the last bit of a value
+            int n_diff = 0;
+            for (size_t i = 0; i < std::min(before.size(), after.size()); ++i) {
+                n_diff += before[i] != after[i];
+            }
+            const bool moved = before.size() != after.size() || n_diff >= 50;
+            check(moved == expected, std::string("a shift ") + (moved ? "moved" : "did not move") + " the other sequence, which " +
+                                     (expected ? "shares" : "does not share") + " the cells" + where);
+            check(moved == (ctx->get_cparams().kv_unified && !m.recurrent), "the cells of a copy are " + std::string(moved ? "" : "not ") + "shared" + where);
+        }
+
+        llama_memory_seq_rm(mem, 1, -1, -1);
+        check(!shared(0, 0), "the cells are still shared after the copy is gone" + where);
+    }
+}
+
 // a copy of everything from an empty sequence
 void test_empty_source(const model_info & m) {
     for (const bool unified : { true, false }) {
@@ -523,6 +571,7 @@ int main(int argc, char ** argv) {
         test_no_change   (m);
         test_whole       (m);
         test_empty_source(m);
+        test_shared_cells(m);
 
         const bool rolls_back = llama_n_rs_seq(make_ctx(m, true, 4, 4).get()) > 0;
         if (rolls_back) {
