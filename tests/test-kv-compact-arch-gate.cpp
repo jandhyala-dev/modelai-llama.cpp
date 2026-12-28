@@ -153,6 +153,8 @@ static int check_restore(const char * path, std::vector<ggml_backend_dev_t> devi
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx           = 256;
+    cparams.n_threads       = 2;
+    cparams.n_threads_batch = 2;
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
 
     llama_model_ptr   model(llama_model_load_from_file(path, mparams));

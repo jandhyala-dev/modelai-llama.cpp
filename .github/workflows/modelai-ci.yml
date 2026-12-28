@@ -43,36 +43,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  changes:
-    runs-on: ubuntu-latest
-    outputs:
-      backend: ${{ steps.filter.outputs.backend }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: Fetch upstream provenance branch
-        run: |
-          git fetch --no-tags origin refs/heads/upstream-master:refs/remotes/origin/upstream-master
-      - name: Detect backend-sensitive changes
-        id: filter
-        uses: dorny/paths-filter@v3
-        with:
-          filters: |
-            backend:
-              - 'ggml/**'
-              - 'src/llama-graph.cpp'
-              - 'src/llama-context.cpp'
-              - 'src/llama-kv-cache.cpp'
-              - 'src/llama-kv-cache.h'
-              - 'src/llama-kv-cells.h'
-              - '.github/workflows/modelai-ci.yml'
-
   build-macos-metal:
     name: build-macos-metal
     runs-on: macos-latest
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -99,11 +73,14 @@ jobs:
       - name: Test
         run: |
           # upstream moved many former main tests to "behavior"; model tests download models, python ones need torch/transformers/jinja2
-          ctest --test-dir build -L 'main|behavior' -LE 'model|python' -E "test-llama-archs" --output-on-failure --timeout 900
+          # the GPU of the hosted machines is a virtual one, and they have 3 CPUs: too slow for the tests of -E, Linux runs them
+          ctest --test-dir build -L 'main|behavior' -LE 'model|python' -E 'test-llama-archs|test-llama-context|test-mtmd-model' \
+            --output-on-failure --timeout 1800
 
   build-linux-cpu:
     name: build-linux-cpu
     runs-on: ubuntu-22.04
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -138,35 +115,3 @@ jobs:
       - name: Test
         run: |
           ctest --test-dir build -L 'main|behavior' -LE 'model|python' --output-on-failure --timeout 900
-
-  backend-ops-macos:
-    name: backend-ops-macos
-    needs: changes
-    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.backend == 'true' }}
-    runs-on: macos-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: Fetch upstream provenance branch
-        run: |
-          git fetch --no-tags origin refs/heads/upstream-master:refs/remotes/origin/upstream-master
-
-      - name: Configure
-        run: |
-          cmake -B build \
-            -DCMAKE_BUILD_RPATH="@loader_path" \
-            -DGGML_METAL=ON \
-            -DLLAMA_BUILD_TESTS=ON \
-            -DLLAMA_BUILD_EXAMPLES=ON \
-            -DLLAMA_FATAL_WARNINGS=ON
-
-      - name: Build backend op test target
-        run: |
-          cmake --build build --config Release -j $(sysctl -n hw.logicalcpu) --target test-backend-ops
-
-      - name: Run backend operator consistency tests
-        run: |
-          ./build/bin/test-backend-ops

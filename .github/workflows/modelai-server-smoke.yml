@@ -9,6 +9,7 @@ on:
       - feature/**
     paths:
       - '.github/workflows/modelai-server-smoke.yml'
+      - 'ggml/**'
       - 'src/**'
       - 'common/**'
       - 'include/**'
@@ -22,6 +23,7 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - '.github/workflows/modelai-server-smoke.yml'
+      - 'ggml/**'
       - 'src/**'
       - 'common/**'
       - 'include/**'
@@ -153,10 +155,10 @@ jobs:
           # 200 or 4xx are both acceptable (proves endpoint is registered and gated flag works)
           test "$HTTP_CODE" -lt 500
 
-  server-pytests-macos:
-    name: server-pytests-macos
-    runs-on: macos-latest
-    timeout-minutes: 30
+  server-pytests-linux:
+    name: server-pytests-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -167,30 +169,39 @@ jobs:
         run: |
           git fetch --no-tags origin refs/heads/upstream-master:refs/remotes/origin/upstream-master
 
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake libssl-dev
+
       - name: Configure
         run: |
-          cmake -B build \
-            -DCMAKE_BUILD_RPATH="@loader_path" \
-            -DGGML_METAL=ON \
-            -DLLAMA_BUILD_TESTS=ON \
-            -DLLAMA_BUILD_EXAMPLES=ON \
-            -DLLAMA_FATAL_WARNINGS=ON
+          cmake -B build -DLLAMA_FATAL_WARNINGS=ON
 
-      - name: Build llama-server
+      - name: Build
         run: |
-          cmake --build build --config Release -j $(sysctl -n hw.logicalcpu) --target llama-server
+          cmake --build build --config Release -j $(nproc) --target llama-server llama-app test-llama-archs
+
+      # without them, the tests of compaction on hybrid, recurrent and sliding-window models are skipped
+      - name: Generate small models
+        run: |
+          ctest --test-dir build -R '^test-generate-models$' --output-on-failure
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
 
       - name: Install test dependencies
         run: |
-          python3 -m venv .venv
-          source .venv/bin/activate
           pip install -r tools/server/tests/requirements.txt
 
-      - name: Run server pytests (fast)
-        env:
-          LLAMA_SERVER_BIN_PATH: ./build/bin/llama-server
-          N_GPU_LAYERS: 0
+      - name: Run the server tests
         run: |
-          source .venv/bin/activate
-          cd tools/server/tests
-          python3 -m pytest unit/ -v -x -m "not slow" --timeout=120 2>&1 | tail -60
+          ./tools/server/tests/tests.sh
+
+      - name: Run the server tests with sampling in the backend
+        env:
+          LLAMA_ARG_BACKEND_SAMPLING: 1
+        run: |
+          ./tools/server/tests/tests.sh

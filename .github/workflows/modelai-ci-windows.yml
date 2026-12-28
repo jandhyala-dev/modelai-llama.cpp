@@ -44,8 +44,13 @@ jobs:
   build-windows-cpu:
     name: build-windows-cpu
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
+      # test-unicode compares generated files with those of the repository
+      - name: Keep the line endings
+        run: |
+          git config --global core.autocrlf false
+
       - name: Checkout
         uses: actions/checkout@v6
         with:
@@ -57,9 +62,9 @@ jobs:
 
       - name: Configure
         run: |
-          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+          cmake -B build -A x64 `
             -DBUILD_SHARED_LIBS=OFF `
-            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_TESTS=ON `
             -DLLAMA_BUILD_EXAMPLES=ON `
             -DLLAMA_FATAL_WARNINGS=OFF
 
@@ -67,8 +72,6 @@ jobs:
         run: |
           cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
 
-      # Tests disabled: KV compaction tests require models not available in CI.
-      # Windows CI validates build-only. Full tests run on macOS/Linux.
-      # - name: Test
-      #   run: |
-      #     ctest --test-dir build -L main --output-on-failure --timeout 900
+      - name: Test
+        run: |
+          ctest --test-dir build -C Release -L "main|behavior" -LE "model|python" --output-on-failure --timeout 900

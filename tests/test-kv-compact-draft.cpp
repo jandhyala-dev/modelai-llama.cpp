@@ -1,7 +1,7 @@
 // Compaction of a target whose KV cells a draft context reads.
 //
 // The attention layers of gemma4-assistant have no K and V of their own, they read the cells of the last layers of the target.
-// This test checks, with and without shared compute buffers, that
+// This test checks, with and without shared compute buffers and flash attention, that
 //   1. a compaction of the target waits for a draft that still computes: a reclaim moves the cells that the draft reads;
 //   2. after it the draft sees the cells that are left, as if the others had been removed;
 //   3. the target decodes as it does without a draft;
@@ -34,8 +34,10 @@ namespace {
 
 constexpr int n_prompt  = 480; // tokens of the target
 constexpr int n_draft   = 64;  // tokens of the draft in one batch, enough to keep a GPU busy while the compaction starts
+constexpr int n_swa     = 80;  // the sliding window of the target. The draft has no cells of its own, so a token that is a window
+                               // away from the last cell sees nothing, and gets NaN without flash attention
 constexpr int n_target  = 100; // the compaction keeps this many tokens ...
-constexpr int n_suffix  = 100; // ... and this many live ones, more than the sliding window of the target
+constexpr int n_suffix  = 100; // ... and this many live ones, more than the window
 constexpr int n_shift   = 8;
 constexpr int n_repeats = 5;
 
@@ -161,7 +163,7 @@ struct result {
 
 class test {
 public:
-    test(const llama_model * target, const llama_model * draft) :
+    test(const llama_model * target, const llama_model * draft, bool flash) :
             n_vocab(llama_vocab_n_tokens(llama_model_get_vocab(target))), state(llama_model_n_embd(target), 0.01f) {
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx      = 1024;
@@ -169,6 +171,9 @@ public:
         cparams.n_ubatch   = 512;
         cparams.n_seq_max  = 1;
         cparams.kv_unified = true;
+        cparams.n_threads       = 2;
+        cparams.n_threads_batch = 2;
+        cparams.flash_attn_type = flash ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_DISABLED;
         ctx_tgt.reset(llama_init_from_model(const_cast<llama_model *>(target), cparams));
         GGML_ASSERT(ctx_tgt);
 
@@ -283,26 +288,36 @@ int main(int argc, char ** argv) {
         }
     }, nullptr);
 
-    llama_model_ptr target(llama_model_load_from_file(argv[1], llama_model_default_params()));
+    llama_model_kv_override overrides[2] = {};
+    overrides[0].tag     = LLAMA_KV_OVERRIDE_TYPE_INT;
+    overrides[0].val_i64 = n_swa;
+    std::snprintf(overrides[0].key, sizeof(overrides[0].key), "gemma4.attention.sliding_window");
+    llama_model_params mparams = llama_model_default_params();
+    mparams.kv_overrides = overrides;
+
+    llama_model_ptr target(llama_model_load_from_file(argv[1], mparams));
     llama_model_ptr draft(target ? make_draft_model(target.get(), /*vocab_only =*/ false) : nullptr);
     llama_model_ptr vocab(target ? make_draft_model(target.get(), /*vocab_only =*/ true)  : nullptr);
     if (!draft || !vocab) {
         std::fprintf(stderr, "failed to load the models\n");
         return 1;
     }
+    GGML_ASSERT(llama_model_n_swa(target.get()) == n_swa);
 
-    for (const bool shared : { true, false }) {
+    for (const int variant : { 0, 1, 2, 3 }) {
+        const bool shared = variant < 2;
+        const bool flash  = variant % 2 == 0;
         set_env("LLAMA_SHARE_COMPUTE_BUFFERS", shared ? "1" : "0");
 
         for (const bool shift : { false, true }) {
-            std::printf("%s compute buffers%s\n", shared ? "shared" : "own", shift ? ", with a pending K-shift" : "");
+            std::printf("%s compute buffers%s%s\n", shared ? "shared" : "own", flash ? "" : ", no flash attention", shift ? ", with a pending K-shift" : "");
 
-            auto run = [&](change c) { return test(target.get(), draft.get()).run(c, shift); };
+            auto run = [&](change c) { return test(target.get(), draft.get(), flash).run(c, shift); };
 
             const result ref    = run(change::COMPACT_WAIT);
             const result none   = run(change::NONE);
             const result remove = run(change::REMOVE);
-            const result alone  = test(target.get(), nullptr).run(change::COMPACT, shift);
+            const result alone  = test(target.get(), nullptr, flash).run(change::COMPACT, shift);
 
             double d_busy = 0.0, d_draft = 0.0, d_target = 0.0;
             for (int i = 0; i < n_repeats; ++i) {
@@ -325,7 +340,7 @@ int main(int argc, char ** argv) {
             check(d_alone < 1e-6, "the target decodes as it does without a draft (" + num(d_alone) + ")");
         }
 
-        test t(target.get(), draft.get());
+        test t(target.get(), draft.get(), flash);
         t.decode(t.ctx_tgt.get(), 0, n_prompt);
         const llama_kv_cache * kv = llama_kv_compact_get_cache(t.ctx_dft->get_memory());
         std::vector<llama_pos> cells;

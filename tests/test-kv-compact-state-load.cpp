@@ -83,6 +83,8 @@ llama_context_ptr make_ctx(llama_model * model, bool unified) {
     cparams.n_ubatch   = 32;
     cparams.n_seq_max  = 2;
     cparams.kv_unified = unified;
+    cparams.n_threads       = 2;
+    cparams.n_threads_batch = 2;
     llama_context_ptr ctx(llama_init_from_model(model, cparams));
     GGML_ASSERT(ctx != nullptr);
     return ctx;

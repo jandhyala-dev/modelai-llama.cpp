@@ -45,6 +45,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -675,20 +676,13 @@ static std::string pick_sec_filing(const std::string & dir, size_t min_tokens) {
     std::string largest_path;
     long largest_size = 0;
 
-    // Simple directory scan via popen (portable enough for test code).
-    std::string cmd = "ls -1 " + dir + "/*.txt 2>/dev/null";
-    FILE * p = popen(cmd.c_str(), "r");
-    if (!p) return "";
-    char buf[1024];
-    while (std::fgets(buf, sizeof(buf), p)) {
-        std::string path(buf);
-        while (!path.empty() && (path.back() == '\n' || path.back() == '\r'))
-            path.pop_back();
-        FILE * f = std::fopen(path.c_str(), "rb");
-        if (!f) continue;
-        std::fseek(f, 0, SEEK_END);
-        long sz = std::ftell(f);
-        std::fclose(f);
+    std::error_code ec;
+    for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string path = entry.path().string();
+        const long sz = (long) entry.file_size(ec);
+        if (ec || entry.path().extension() != ".txt") {
+            continue;
+        }
         if (sz > largest_size) { largest_size = sz; largest_path = path; }
         long approx_tokens = sz / 4;
         if (approx_tokens >= (long)min_tokens) {
@@ -698,7 +692,6 @@ static std::string pick_sec_filing(const std::string & dir, size_t min_tokens) {
             }
         }
     }
-    pclose(p);
     return best_path.empty() ? largest_path : best_path;
 }
 

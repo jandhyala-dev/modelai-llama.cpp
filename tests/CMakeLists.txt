@@ -323,16 +323,17 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # and recurrent
     llama_build(test-kv-compact-state-load.cpp)
     target_include_directories(test-kv-compact-state-load PRIVATE ${PROJECT_SOURCE_DIR})
-    llama_test(
-        test-kv-compact-state-load
-        LABEL main
-        ARGS "${MODEL_DIR}/llama-dense.gguf" "${MODEL_DIR}/gemma3-dense.gguf" "${MODEL_DIR}/qwen35-dense.gguf" "${MODEL_DIR}/lfm3-dense.gguf"
-             "${MODEL_DIR}/deepseek32-moe.gguf" "${MODEL_DIR}/dots3note-moe.gguf" "${MODEL_DIR}/minimax-m3-moe.gguf"
-             "${MODEL_DIR}/deepseek4-moe.gguf" "${MODEL_DIR}/qwen4exp-moe.gguf" "${MODEL_DIR}/mamba-dense.gguf"
-    )
-    set_tests_properties(test-kv-compact-state-load PROPERTIES
-        FIXTURES_REQUIRED generate-models
-    )
+    foreach(model llama-dense gemma3-dense qwen35-dense lfm3-dense deepseek32-moe dots3note-moe minimax-m3-moe deepseek4-moe qwen4exp-moe mamba-dense)
+        llama_test(
+            test-kv-compact-state-load
+            NAME test-kv-compact-state-load-${model}
+            LABEL main
+            ARGS "${MODEL_DIR}/${model}.gguf"
+        )
+        set_tests_properties(test-kv-compact-state-load-${model} PROPERTIES
+            FIXTURES_REQUIRED generate-models
+        )
+    endforeach()
 
     # every token of a decode call with several ubatches attends to its whole sliding window
     llama_build(test-kv-cache-ubatches.cpp)
