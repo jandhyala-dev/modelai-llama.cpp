@@ -263,6 +263,30 @@ def test_a_request_that_fails_at_its_start_gets_a_new_name():
         assert_refused(act(action, 0, slot_revision=name))
 
 
+@pytest.mark.parametrize("n_cmpl", [1, 2])
+def test_a_request_that_fails_after_it_loaded_another_conversation(n_cmpl: int):
+    """The prompt cache gives the slot the conversation that fits the request, then the request fails. With two answers the second one
+    fails first, and the slot of the first one is never launched: only the load itself can give it a new name."""
+    global server
+    server.start()
+    first = talk(make_prompt(1), 0)
+    assert act("save", 0, filename="first.bin", slot_revision=first).status_code == 200
+    second = talk(make_prompt(2), 0)  # the first conversation is in the prompt cache now
+    assert act("save", 0, filename="second.bin", slot_revision=second).status_code == 200
+    assert read_file("first.bin") != read_file("second.bin")
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": make_prompt(1) + [7, 8, 9], "id_slot": 0, "n_cmpl": n_cmpl, "n_predict": 4, "grammar": "root ::= undefined-rule"})
+    assert res.status_code == 400, res.body
+    before = snapshot(0)
+    assert before[2] == read_file("first.bin"), "the slot does not hold the first conversation"
+
+    for action in ACTIONS:
+        for name in (first, second):
+            assert_refused(act(action, 0, slot_revision=name), before[0])
+    assert snapshot(0) == before
+
+
 def test_a_restart_makes_all_names_invalid():
     global server
     server.start()
