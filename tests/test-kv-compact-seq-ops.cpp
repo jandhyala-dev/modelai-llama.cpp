@@ -149,7 +149,7 @@ trio make_trio(llama_model * model, bool unified, bool plain, int ngl) {
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx           = unified ? n_cells : n_cells * n_seq;
         cparams.n_batch         = 512;
-        cparams.n_ubatch        = 64;
+        cparams.n_ubatch        = k == RECLAIMED ? 24 : 64; // fewer than compacted tokens, so that a K-shift takes them in parts
         cparams.n_seq_max       = n_seq;
         cparams.kv_unified      = unified;
         cparams.n_threads       = 2;

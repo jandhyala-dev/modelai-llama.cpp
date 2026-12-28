@@ -19,6 +19,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_kv_cache; // fork (modelai)
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -362,6 +363,17 @@ private:
     // wait until the parent and the other children, which share the compute buffers, are done with them
     void sched_sync_family();
 
+    // fork (modelai): the part of sched_reserve() for the compacted tokens that are in use. Throws if there is no memory
+    void sched_reserve_compacted();
+    // reserves the largest graphs that run the compacted tokens of seq_id (-1: the ones without compacted tokens) and saves their plans
+    bool sched_plan_add(llama_kv_cache & kv, llama_seq_id seq_id);
+    // the plan with room for the graph of a ubatch that runs the compacted tokens of seq_id, nullptr: there is none
+    ggml_backend_sched_plan_t sched_plan_find(const llama_kv_cache & kv, llama_seq_id seq_id, uint32_t n_ubatch, uint32_t n_outputs) const;
+    // before a new graph is allocated: makes the plan for this ubatch the one of the scheduler
+    void sched_plan_use(const llama_ubatch & ubatch);
+
+    uint32_t n_tokens_host() const;
+
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
 
@@ -388,6 +400,7 @@ private:
 
     // fork (modelai): runs the memory updates that wait for the next decode, before a state is saved or loaded
     void state_settle();
+    void state_reserve(llama_seq_id seq_id);
 
     //
     // members
@@ -484,6 +497,19 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+
+    // fork (modelai): the plans of the largest graphs, see sched_reserve_compacted()
+    struct sched_plan {
+        uint32_t          n_ubatch_min = 0; // the fewest tokens of a ubatch, fewer run on other devices
+        uint32_t          n_ubatch     = 0; // the most tokens of a ubatch that it has room for
+        uint32_t          n_outputs    = 0; // the most outputs
+        uint32_t          n_tokens     = 0; // the most compacted tokens
+        std::vector<bool> weights;         // the layers where they have weights, empty for the graphs without compacted tokens
+        std::unique_ptr<ggml_backend_sched_plan, decltype(&ggml_backend_sched_plan_free)> plan = { nullptr, ggml_backend_sched_plan_free };
+    };
+    // The first one with room for a ubatch is used, see sched_plan_add(). Empty: no compacted tokens were in use since the last
+    // sched_reserve()
+    std::vector<sched_plan> sched_plans;
 
     // the last result of resolve_act_type(), it is logged again only when it changes
     std::string act_type_msg;

@@ -271,7 +271,7 @@ static bench_result run_bench(
         }
 
         // Enable compacted prefix execution.
-        if (!kv->compacted_prefix_set_execution(seq_id, true)) {
+        if (!llama_kv_compact_put_into_use(ctx, kv, seq_id)) {
             LOG_ERR("failed to enable compacted prefix execution\n");
             result.ppl = -1.0;
             return result;

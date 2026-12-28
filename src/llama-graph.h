@@ -422,16 +422,19 @@ public:
     const llama_cparams cparams;
 };
 
+// fork (modelai): The compacted tokens that a ubatch attends to, in front of the cells. Their K, V and weights are tensors of the
+// cache (llama_kv_cache::compacted_prefix_layer), and only the mask is an input
+struct llm_compacted_prefix_input {
+    uint64_t      data_id = 0;       // which tokens they are, 0: there are none
+    ggml_tensor * kq_mask = nullptr; // F32 [n_compacted, n_batch/n_stream, 1, n_stream]
+
+    void build(ggml_context * ctx, const llama_kv_cache_context * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams);
+    void set_input(const llama_kv_cache_context * mctx, const llama_ubatch * ubatch, const llama_cparams & cparams) const;
+    bool can_reuse(const llama_kv_cache_context * mctx) const;
+};
+
 class llm_graph_input_attn_kv : public llm_graph_input_i {
 public:
-    struct compacted_prefix_layer_input {
-        int32_t il = -1;
-        ggml_tensor * k = nullptr;    // [n_embd_head_k, n_head_kv, n_prefix, 1]
-        ggml_tensor * v = nullptr;    // [n_embd_head_v, n_head_kv, n_prefix, 1]
-        ggml_tensor * kq_b = nullptr; // [n_prefix, n_tokens, n_head, 1]
-        bool layer_zero_beta = false; // Phase 7: per-layer zero-beta flag for flash eligibility
-    };
-
     llm_graph_input_attn_kv(
             const llama_hparams & hparams,
             const llama_cparams & cparams,
@@ -449,39 +452,12 @@ public:
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
     ggml_tensor * get_v_idxs() const { return self_v_idxs; }
 
-    ggml_tensor * get_compacted_kq_mask() const { return compacted_kq_mask; }
-
-    bool has_compacted_prefix() const { return compacted_prefix_active; }
-
-    // fork (modelai): uploads the compacted-prefix inputs through `attn`; a hybrid memory input
-    // owns this attention input and passes its own, current, attention context
-    void set_input_compacted_prefix(const llama_kv_cache_context * attn, const llama_ubatch * ubatch) const;
-
-    compacted_prefix_layer_input * ensure_compacted_prefix_layer(
-            ggml_context * ctx,
-            int32_t il,
-            ggml_type type_k,
-            ggml_type type_v,
-            int64_t n_embd_head_k,
-            int64_t n_embd_head_v,
-            int64_t n_tokens,
-            int64_t n_head,
-            int64_t n_head_kv,
-            bool layer_zero_beta = false);
-
-    const compacted_prefix_layer_input * get_compacted_prefix_layer(int32_t il) const;
-
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
     llm_attn_mask self_attn_mask;
 
-    bool compacted_prefix_active = false;
-    bool compacted_prefix_is_zero_beta = false;
-    uint32_t compacted_prefix_n_tokens = 0;
-
-    ggml_tensor * compacted_kq_mask = nullptr; // F32 [n_prefix, n_batch/n_stream, 1, n_stream]
-    std::vector<compacted_prefix_layer_input> compacted_prefix_layers;
+    llm_compacted_prefix_input compacted;
 
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
@@ -632,29 +608,6 @@ public:
     ggml_tensor * get_k_idxs_swa() const { return self_k_idxs_swa; }
     ggml_tensor * get_v_idxs_swa() const { return self_v_idxs_swa; }
 
-    bool has_compacted_prefix() const { return compacted_prefix_active; }
-    ggml_tensor * get_compacted_kq_mask() const { return compacted_kq_mask; }
-
-    // fork (modelai): as llm_graph_input_attn_kv::set_input_compacted_prefix, for the base cache of `attn`
-    void set_input_compacted_prefix(const llama_kv_cache_iswa_context * attn, const llama_ubatch * ubatch) const;
-
-    // Compacted prefix layer tensors for base (non-SWA) layers.
-    using compacted_prefix_layer_input = llm_graph_input_attn_kv::compacted_prefix_layer_input;
-
-    compacted_prefix_layer_input * ensure_compacted_prefix_layer(
-            ggml_context * ctx,
-            int32_t il,
-            ggml_type type_k,
-            ggml_type type_v,
-            int64_t n_embd_head_k,
-            int64_t n_embd_head_v,
-            int64_t n_tokens,
-            int64_t n_head,
-            int64_t n_head_kv,
-            bool layer_zero_beta = false);
-
-    const compacted_prefix_layer_input * get_compacted_prefix_layer(int32_t il) const;
-
     ggml_tensor * self_k_idxs     = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs     = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
@@ -663,12 +616,7 @@ public:
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
 
-    bool compacted_prefix_active = false;
-    bool compacted_prefix_is_zero_beta = false;
-    uint32_t compacted_prefix_n_tokens = 0;
-
-    ggml_tensor * compacted_kq_mask = nullptr;
-    std::vector<compacted_prefix_layer_input> compacted_prefix_layers;
+    llm_compacted_prefix_input compacted; // of the base layers
 
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
@@ -1472,7 +1420,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            ggml_tensor * kq_b_key = nullptr) const; // [n_kv, 1, n_head_q], fork (modelai): a bias of the keys, the same for every token
 
     void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
 

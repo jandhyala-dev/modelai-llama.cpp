@@ -191,6 +191,8 @@ bool rewrite_prefix(llama_kv_cache * kv, const llama_hparams & hparams, variant 
         layer.update_zero_beta_cache();
     }
 
+    store->data_changed(0);
+
     if (state->is_zero_beta()) {
         err = "rewritten prefix still reports zero beta";
         return false;

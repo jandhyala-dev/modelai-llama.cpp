@@ -1413,6 +1413,8 @@ The body can be empty.
 
 *(this fork)* Replaces a range of the conversation in a slot by fewer tokens, which frees cells of the KV cache. The model then reads the kept tokens in place of the range, so its answers can differ. The dropped tokens do not come back until the prompt is evaluated again, for example by a completion with `"cache_prompt": false`.
 
+The KV cache keeps its size, and the kept tokens need memory next to it: as much as a cell of the cache each, once in the memory of the device and once in that of the host, and larger compute buffers. All of it is allocated before a cell is freed.
+
 A compaction does not free positions: the whole conversation still counts against the context size of the slot. It also stops the slot from sharing its prompt while it is busy.
 
 The server needs the option `--endpoint-compact`. `GET /props` shows whether the route is there (`endpoint_compact`), and whether this model and its KV cache can be compacted (`modelai.capabilities.compacted_prefix.available`).
@@ -1507,7 +1509,7 @@ These options are for the methods that use queries. `-1` is the default for all 
 - `400`: A wrong option, a method that is not allowed, a slot without a prompt, or no room for the text of the method. Nothing is changed.
 - `409`: The slot is not in the state `slot_revision`. Nothing is changed.
 - `501`: Not supported, the message has the reason: for this KV cache (see the [support matrix](../../docs/kv-compaction-integration.md#architecture-support-matrix)), for a conversation with images or audio, or for `context_prefill` with an aLoRA. Nothing is changed.
-- `500`: The compaction failed. The conversation is as before, unless the message says that the slot lost its state: the next request then evaluates its whole prompt.
+- `500`: The compaction failed, for example because the memory for the kept tokens is missing. The conversation is as before, unless the message says that the slot lost its state: the next request then evaluates its whole prompt.
 
 If the slot is busy, the request waits until it is free. How the methods work: [docs/kv-compaction-algorithm.md](../../docs/kv-compaction-algorithm.md).
 

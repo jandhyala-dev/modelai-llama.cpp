@@ -781,8 +781,6 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 
     // fork (modelai): the target stream becomes a copy, also the cells that compacted tokens replace
     compacted_prefix.seq_assign(seq_id_src, seq_id_dst);
-    // the target can have held as many compacted tokens before: its cached tensors would look current
-    ++compacted_prefix_version_counter;
 
     // enqueue the copy operation - the buffer copy will be performed during the next update
     sc_info.ssrc.push_back(s0);
@@ -889,9 +887,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 
     // fork (modelai): cells are hidden by position, and a moved cell moves for all of its sequences
     compacted_prefix_free_hidden_cells_in_stream(seq_to_stream[seq_id]);
-    if (compacted_prefix.seq_add(seq_id, p0, p1, shift)) {
-        ++compacted_prefix_version_counter;
-    }
+    compacted_prefix.seq_add(seq_id, p0, p1, shift);
 
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (!cells.pos_in(i, p0, p1)) {
@@ -1007,9 +1003,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     }
 
 
-    // fork (modelai): the compacted prefix keeps its own K/V buffers
+    // fork (modelai): the compacted tokens have their own memory, in that of the host and in that of the cells
     for (const auto & [buft, size] : compacted_prefix.memory_breakdown()) {
         ret[buft] += size;
+    }
+    for (const auto & [_, tensors] : compacted_tensors) {
+        for (const auto & [ctx, buf] : tensors.bufs) {
+            ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
+        }
     }
 
     return ret;
@@ -1024,11 +1025,7 @@ bool llama_kv_cache::compacted_prefix_configure(
     const bool is_imrope = (hparams.rope_type == LLAMA_ROPE_TYPE_IMROPE);
     // the pipelines read a negative p0 as 0 (compacted_prefix_seq_positions), and so does the range
     range_pos0 = std::max<llama_pos>(range_pos0, 0);
-    const bool ok = compacted_prefix.configure_seq(seq_id, logical_token_count, logical_positions, live_suffix_pos0, is_imrope, range_pos0);
-    if (ok) {
-        ++compacted_prefix_version_counter;
-    }
-    return ok;
+    return compacted_prefix.configure_seq(seq_id, logical_token_count, logical_positions, live_suffix_pos0, is_imrope, range_pos0);
 }
 
 void llama_kv_cache::compacted_prefix_clear(llama_seq_id seq_id, bool data) {
@@ -1037,7 +1034,6 @@ void llama_kv_cache::compacted_prefix_clear(llama_seq_id seq_id, bool data) {
     } else {
         compacted_prefix.clear_seq(seq_id, data);
     }
-    ++compacted_prefix_version_counter;
 }
 
 bool llama_kv_cache::compacted_prefix_enabled(llama_seq_id seq_id) const {
@@ -1056,12 +1052,153 @@ bool llama_kv_cache::compacted_prefix_execution_enabled(llama_seq_id seq_id) con
     return compacted_prefix_runtime_supported() && compacted_prefix.execution_enabled(seq_id);
 }
 
-size_t llama_kv_cache::compacted_prefix_bytes(llama_seq_id seq_id) const {
-    if (seq_id < 0) {
-        return compacted_prefix.total_allocated_bytes();
+void llama_kv_cache::compacted_prefix_set_full(llama_seq_id seq_id) {
+    GGML_ASSERT(seq_id < (llama_seq_id) seq_to_stream.size());
+    compacted_prefix_full_seq = seq_id;
+}
+
+llama_seq_id llama_kv_cache::compacted_prefix_get_full() const {
+    return compacted_prefix_full_seq;
+}
+
+std::map<uint64_t, llama_seq_id> llama_kv_cache::compacted_prefix_in_use() const {
+    std::map<uint64_t, llama_seq_id> res;
+    for (llama_seq_id s = 0; compacted_prefix_runtime_supported() && s < (llama_seq_id) seq_to_stream.size(); ++s) {
+        if (compacted_prefix.execution_enabled(s)) {
+            res.emplace(compacted_prefix.get_seq(s)->data_id, s);
+        }
+    }
+    return res;
+}
+
+const std::vector<bool> & llama_kv_cache::compacted_prefix_weights(llama_seq_id seq_id) const {
+    return compacted_tensors.at(compacted_prefix.get_seq(seq_id)->data_id).weights;
+}
+
+bool llama_kv_cache::compacted_prefix_tensors_current() const {
+    const auto in_use = compacted_prefix_in_use();
+    return std::equal(in_use.begin(), in_use.end(), compacted_tensors.begin(), compacted_tensors.end(),
+            [](const auto & a, const auto & b) { return a.first == b.first; });
+}
+
+void llama_kv_cache::compacted_prefix_update_tensors() {
+    auto missing = compacted_prefix_in_use();
+
+    std::vector<compacted_prefix_tensors> old;
+    for (auto it = compacted_tensors.begin(); it != compacted_tensors.end();) {
+        if (missing.erase(it->first) == 0) {
+            old.push_back(std::move(it->second));
+            it = compacted_tensors.erase(it);
+        } else {
+            ++it;
+        }
     }
 
-    return compacted_prefix.seq_allocated_bytes(seq_id);
+    const auto weights = [&](llama_seq_id seq_id) {
+        std::vector<bool> res;
+        for (const auto & layer : compacted_prefix.get_seq(seq_id)->layers) {
+            res.push_back(!layer.is_zero_beta());
+        }
+        return res;
+    };
+
+    // as many tokens as before fit where the old ones were: a K-shift needs no other memory
+    for (auto it = missing.begin(); it != missing.end();) {
+        const auto & state = *compacted_prefix.get_seq(it->second);
+        const auto same = std::find_if(old.begin(), old.end(), [&](const auto & tensors) {
+            return tensors.n_tokens == state.compacted_token_count() && tensors.weights == weights(it->second);
+        });
+        if (same == old.end()) {
+            ++it;
+            continue;
+        }
+        compacted_prefix_fill_tensors(*same, state);
+        compacted_tensors.emplace(it->first, std::move(*same));
+        old.erase(same);
+        it = missing.erase(it);
+    }
+
+    // the others can need the memory of the ones that are left
+    old.clear();
+
+    for (const auto & [data_id, seq_id] : missing) {
+        const auto & state = *compacted_prefix.get_seq(seq_id);
+        auto tensors = compacted_prefix_alloc_tensors(state.compacted_token_count(), weights(seq_id));
+        compacted_prefix_fill_tensors(tensors, state);
+        compacted_tensors.emplace(data_id, std::move(tensors));
+    }
+}
+
+llama_kv_cache::compacted_prefix_tensors llama_kv_cache::compacted_prefix_alloc_tensors(uint32_t n_tokens, std::vector<bool> weights) const {
+    const auto & layouts = compacted_prefix.get_layouts();
+    GGML_ASSERT(layouts.size() == layers.size() && weights.size() == layers.size());
+
+    compacted_prefix_tensors res;
+    res.n_tokens = n_tokens;
+    res.weights  = std::move(weights);
+    res.layers.resize(layers.size());
+
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctxs;
+    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+        const auto & layer  = layers[ikv];
+        const auto & layout = layouts[ikv];
+
+        auto & ctx = ctxs[ggml_backend_buffer_get_type(layer.k->buffer)];
+        if (!ctx) {
+            ctx.reset(ggml_init({ /*.mem_size =*/ 3*layers.size()*ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true }));
+        }
+
+        auto & dst = res.layers[ikv];
+        dst.k = ggml_new_tensor_3d(ctx.get(), layout.type_k, layout.n_embd_head_k, layout.n_head_kv, n_tokens);
+        dst.v = ggml_new_tensor_3d(ctx.get(), layout.type_v, layout.n_embd_head_v, layout.n_head_kv, n_tokens);
+        ggml_format_name(dst.k, "cache_compacted_k_l%d", layer.il);
+        ggml_format_name(dst.v, "cache_compacted_v_l%d", layer.il);
+        if (res.weights[ikv]) {
+            dst.kq_b = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_tokens, 1, hparams.n_head(layer.il));
+            ggml_format_name(dst.kq_b, "cache_compacted_b_l%d", layer.il);
+        }
+    }
+
+    for (auto & [buft, ctx] : ctxs) {
+        auto buf = llama_memory_bufs::alloc_buf(ctx.get(), buft, /*no_alloc =*/ false, "the compacted tokens");
+        LLAMA_LOG_DEBUG("%s: %10s buffer size = %8.2f MiB for %u compacted tokens\n", __func__,
+                ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get())/1024.0/1024.0, n_tokens);
+        res.bufs.emplace_back(std::move(ctx), std::move(buf));
+    }
+
+    return res;
+}
+
+void llama_kv_cache::compacted_prefix_fill_tensors(
+        compacted_prefix_tensors & tensors, const llama_compacted_prefix_store::sequence_state & state) const {
+    std::vector<uint8_t> data;
+    const auto upload = [&](ggml_tensor * dst, const auto & write) {
+        data.resize(ggml_nbytes(dst));
+        ggml_tensor host = *dst;
+        host.data = data.data();
+        write(&host);
+        ggml_backend_tensor_set(dst, data.data(), 0, data.size());
+    };
+    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+        const auto & src = state.layers.at(ikv);
+        const auto & dst = tensors.layers.at(ikv);
+
+        upload(dst.k, [&](ggml_tensor * t) { llama_compacted_prefix_set_input_k(t, src); });
+        upload(dst.v, [&](ggml_tensor * t) { llama_compacted_prefix_set_input_v(t, src); });
+        if (dst.kq_b) {
+            upload(dst.kq_b, [&](ggml_tensor * t) { llama_compacted_prefix_set_input_beta(t, src, t->ne[2]); });
+        }
+    }
+}
+
+const llama_kv_cache::compacted_prefix_layer & llama_kv_cache::get_compacted_prefix_layer(llama_seq_id seq_id, int32_t il) const {
+    const auto * state = compacted_prefix.get_seq(seq_id);
+    GGML_ASSERT(state != nullptr);
+
+    const auto it = compacted_tensors.find(state->data_id);
+    GGML_ASSERT(it != compacted_tensors.end() && "the tensors of the compacted tokens are not current");
+
+    return it->second.layers.at(map_layer_ids.at(il));
 }
 
 uint32_t llama_kv_cache::compacted_prefix_active_n_kv(llama_seq_id seq_id) const {
@@ -1300,9 +1437,7 @@ void llama_kv_cache::compacted_prefix_seq_rm(llama_seq_id seq_id, const llama_po
         compacted_prefix_free_hidden_cells(seq_id);
     }
 
-    if (compacted_prefix.seq_rm(seq_id, positions)) {
-        ++compacted_prefix_version_counter;
-    }
+    compacted_prefix.seq_rm(seq_id, positions);
 }
 
 void llama_kv_cache::compacted_prefix_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -1336,8 +1471,6 @@ void llama_kv_cache::compacted_prefix_seq_cp(llama_seq_id seq_id_src, llama_seq_
     if (!compacted_prefix.seq_cp(seq_id_src, seq_id_dst, p0, p1)) {
         return;
     }
-    // the target can have held as many compacted tokens before: its cached tensors would look current
-    ++compacted_prefix_version_counter;
 
     if (!src->is_execution_enabled()) {
         return;
@@ -1856,22 +1989,6 @@ bool llama_kv_cache::compacted_prefix_forces_non_flash() const {
     return false;
 }
 
-bool llama_kv_cache::compacted_prefix_layer_zero_beta(llama_seq_id seq_id, int32_t il) const {
-    const auto * state = compacted_prefix.get_seq(seq_id);
-    if (!state || !state->is_execution_enabled()) {
-        return true;
-    }
-    auto it = map_layer_ids.find(il);
-    if (it == map_layer_ids.end()) {
-        return true;
-    }
-    const int32_t ikv = it->second;
-    if ((size_t)ikv >= state->layers.size()) {
-        return true;
-    }
-    return state->layers[ikv].is_zero_beta();
-}
-
 bool llama_kv_cache::compacted_prefix_has_scaled_kv() const {
     for (const auto & layer : layers) {
         if ((layer.k && layer.k->type == GGML_TYPE_F8_E4M3) ||
@@ -2287,9 +2404,9 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     return updated;
 }
 
-// build_rope_shift() works in place on a tensor of the cache. Give it one of the same type in the same kind of buffer
-// that holds the compacted tokens of a layer, and take the result back. One layer at a time: the memory stays small, and
-// a layer is done or still pending if a step fails
+// build_rope_shift() works in place on the K of the cells. The K of the compacted tokens go through it in the compute buffer, as many
+// at a time as a ubatch can have tokens: the graph of such a ubatch is larger, so this needs no memory that a decode does not.
+// Throws if a step fails. Then each layer is done or still pending
 bool llama_kv_cache::compacted_prefix_apply_k_shift(llama_context * lctx) {
     if (!compacted_prefix.has_k_shift()) {
         return false;
@@ -2298,6 +2415,57 @@ bool llama_kv_cache::compacted_prefix_apply_k_shift(llama_context * lctx) {
     LLAMA_LOG_DEBUG("%s: applying K-shift to compacted tokens\n", __func__);
 
     auto * sched = lctx->get_sched();
+
+    const auto shift_tokens = [&](const kv_layer & layer, ggml_tensor * dst, const llama_pos * shifts) {
+        // the previous graph can still read its inputs, which the new graph overwrites
+        llama_synchronize(lctx);
+        ggml_backend_sched_reset(sched);
+
+        auto * res = lctx->get_gf_res_reserve();
+        res->reset();
+
+        auto * ctx = res->get_ctx();
+        auto * gf  = res->get_gf();
+
+        ggml_tensor * k     = ggml_dup_tensor(ctx, dst);
+        ggml_tensor * shift = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, k->ne[2]);
+        ggml_set_input(k);
+        ggml_set_output(k);
+        ggml_set_input(shift);
+        ggml_build_forward_expand(gf, build_rope_shift(lctx->get_cparams(), ctx, k, shift, layer.k_rot, layer.il));
+
+        // where the scheduler rotates the K of the cells: the first backend that can read them and has the operations
+        std::vector<ggml_tensor *> in_place;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            if (ggml_graph_node(gf, i)->view_src == k) {
+                in_place.push_back(ggml_graph_node(gf, i));
+            }
+        }
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+            if (ggml_backend_supports_buft(backend, ggml_backend_buffer_get_type(layer.k->buffer)) &&
+                std::all_of(in_place.begin(), in_place.end(), [&](const ggml_tensor * op) { return ggml_backend_supports_op(backend, op); })) {
+                ggml_backend_sched_set_tensor_backend(sched, k, backend);
+                for (ggml_tensor * op : in_place) {
+                    ggml_backend_sched_set_tensor_backend(sched, op, backend);
+                }
+                break;
+            }
+        }
+
+        if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+            throw std::runtime_error("failed to allocate compute graph for the K-shift of the compacted tokens");
+        }
+        ggml_backend_tensor_set(k,     dst->data, 0, ggml_nbytes(k));
+        ggml_backend_tensor_set(shift, shifts,    0, ggml_nbytes(shift));
+
+        if (lctx->graph_compute(gf, false) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("failed to compute the K-shift of the compacted tokens");
+        }
+        llama_synchronize(lctx);
+
+        ggml_backend_tensor_get(k, dst->data, 0, ggml_nbytes(k));
+    };
 
     bool updated = false;
 
@@ -2319,53 +2487,27 @@ bool llama_kv_cache::compacted_prefix_apply_k_shift(llama_context * lctx) {
             const int64_t n_tokens = compacted.n_compacted_tokens;
             GGML_ASSERT((int64_t) compacted.k_shift.size() == n_tokens);
 
-            ggml_init_params params = { /*.mem_size =*/ ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
-            ggml_context_ptr ctx_k { ggml_init(params) };
-            ggml_tensor * k = ggml_new_tensor_3d(ctx_k.get(), layer.k->type,
+            ggml_init_params params = { /*.mem_size =*/ 2*ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+            ggml_context_ptr ctx_host { ggml_init(params) };
+            ggml_tensor * host = ggml_new_tensor_3d(ctx_host.get(), layer.k->type,
                     compacted.layout.n_embd_head_k, compacted.layout.n_head_kv, n_tokens);
-            ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx_k.get(), ggml_backend_buffer_get_type(layer.k->buffer)) };
-            if (!buf) {
-                LLAMA_LOG_ERROR("%s: failed to allocate the K of %d compacted tokens for the K-shift\n", __func__, (int) n_tokens);
-                return updated;
+            std::vector<uint8_t> data(ggml_nbytes(host));
+            host->data = data.data();
+            llama_compacted_prefix_set_input_k(host, compacted);
+
+            const int64_t n_max = lctx->get_cparams().n_ubatch;
+            for (int64_t i = 0; i < n_tokens; i += n_max) {
+                ggml_tensor part = *host;
+                part.ne[2] = std::min(n_max, n_tokens - i);
+                part.nb[3] = part.nb[2]*part.ne[2];
+                part.data  = data.data() + i*part.nb[2];
+                shift_tokens(layer, &part, compacted.k_shift.data() + i);
             }
 
-            std::vector<uint8_t> data(ggml_nbytes(k));
-            ggml_tensor host = *k;
-            host.data = data.data();
-            llama_compacted_prefix_set_input_k(&host, compacted);
-            ggml_backend_tensor_set(k, data.data(), 0, data.size());
-
-            // the previous graph can still read its inputs, which the new graph overwrites
-            llama_synchronize(lctx);
-            ggml_backend_sched_reset(sched);
-
-            auto * res = lctx->get_gf_res_reserve();
-            res->reset();
-
-            auto * ctx = res->get_ctx();
-            auto * gf  = res->get_gf();
-
-            ggml_tensor * shift = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
-            ggml_set_input(shift);
-            ggml_build_forward_expand(gf, build_rope_shift(lctx->get_cparams(), ctx, k, shift, layer.k_rot, layer.il));
-
-            if (!ggml_backend_sched_alloc_graph(sched, gf)) {
-                LLAMA_LOG_ERROR("%s: failed to allocate compute graph for the K-shift of the compacted tokens\n", __func__);
-                return updated;
-            }
-            ggml_backend_tensor_set(shift, compacted.k_shift.data(), 0, ggml_nbytes(shift));
-
-            if (lctx->graph_compute(gf, false) != GGML_STATUS_SUCCESS) {
-                LLAMA_LOG_ERROR("%s: failed to compute the K-shift of the compacted tokens\n", __func__);
-                return updated;
-            }
-            llama_synchronize(lctx);
-
-            ggml_backend_tensor_get(k, data.data(), 0, data.size());
-            llama_compacted_prefix_read_k(&host, compacted);
+            llama_compacted_prefix_read_k(host, compacted);
             compacted.k_shift.clear();
 
-            compacted_prefix_bump_version(); // the uploaded K is outdated
+            compacted_prefix.data_changed(seq_id);
             updated = true;
         }
     }
@@ -3446,119 +3588,6 @@ void llama_kv_cache::set_input_compacted_prefix_mask(
     llama_compacted_prefix_set_input_mask(dst, *state, *ubatch, hparams, causal_attn, seq_id);
 }
 
-// m-19b: Shared helper — ensure cp_cache structure is initialized for the
-// current compacted-prefix version and sequence.  Avoids triplicating the
-// init block across the K / V / beta set_input functions.
-//
-// Templated so the free function doesn't need to name the private nested type.
-template <typename Cache>
-static void cp_cache_ensure_init(
-        Cache & cache,
-        uint64_t ver,
-        llama_seq_id seq_id,
-        size_t n_layers) {
-    if (cache.version != ver || cache.seq_id != seq_id) {
-        cache.version  = ver;
-        cache.seq_id   = seq_id;
-        cache.k_bytes.clear();
-        cache.v_bytes.clear();
-        cache.beta_bytes.clear();
-        cache.k_bytes.resize(n_layers);
-        cache.v_bytes.resize(n_layers);
-        cache.beta_bytes.resize(n_layers);
-        cache.beta_n_tps.assign(n_layers, 0);
-    }
-}
-
-void llama_kv_cache::set_input_compacted_prefix_k(ggml_tensor * dst, int32_t il, llama_seq_id seq_id) const {
-    const auto * state = compacted_prefix.get_seq(seq_id);
-    if (state == nullptr || !state->enabled || !state->is_execution_enabled()) {
-        throw std::runtime_error("compacted-prefix K requested without an active execution state");
-    }
-
-    const int32_t ikv = map_layer_ids.at(il);
-    GGML_ASSERT((size_t) ikv < state->layers.size());
-
-    const uint64_t ver = compacted_prefix_version_counter;
-    const size_t nbytes = ggml_nbytes(dst);
-
-    cp_cache_ensure_init(cp_cache, ver, seq_id, state->layers.size());
-
-    // Cache hit: upload cached staging buffer to tensor (B5: backend-agnostic).
-    if (cp_cache.k_bytes[ikv].size() == nbytes) {
-        ggml_backend_tensor_set(dst, cp_cache.k_bytes[ikv].data(), 0, nbytes);
-        return;
-    }
-
-    // Cache miss: materialize into a staging-backed tensor copy, then upload.
-    // F-M-02: use a stack-local tensor copy instead of swapping dst->data.
-    cp_cache.k_bytes[ikv].resize(nbytes);
-    ggml_tensor tmp = *dst;
-    tmp.data = cp_cache.k_bytes[ikv].data();
-    llama_compacted_prefix_set_input_k(&tmp, state->layers[ikv]);
-    ggml_backend_tensor_set(dst, cp_cache.k_bytes[ikv].data(), 0, nbytes);
-}
-
-void llama_kv_cache::set_input_compacted_prefix_v(ggml_tensor * dst, int32_t il, llama_seq_id seq_id) const {
-    const auto * state = compacted_prefix.get_seq(seq_id);
-    if (state == nullptr || !state->enabled || !state->is_execution_enabled()) {
-        throw std::runtime_error("compacted-prefix V requested without an active execution state");
-    }
-
-    const int32_t ikv = map_layer_ids.at(il);
-    GGML_ASSERT((size_t) ikv < state->layers.size());
-
-    const uint64_t ver = compacted_prefix_version_counter;
-    const size_t nbytes = ggml_nbytes(dst);
-
-    cp_cache_ensure_init(cp_cache, ver, seq_id, state->layers.size());
-
-    // Cache hit: upload cached staging buffer to tensor (B5: backend-agnostic).
-    if (cp_cache.v_bytes[ikv].size() == nbytes) {
-        ggml_backend_tensor_set(dst, cp_cache.v_bytes[ikv].data(), 0, nbytes);
-        return;
-    }
-
-    // Cache miss: materialize into a staging-backed tensor copy, then upload.
-    // F-M-02: use a stack-local tensor copy instead of swapping dst->data.
-    cp_cache.v_bytes[ikv].resize(nbytes);
-    ggml_tensor tmp = *dst;
-    tmp.data = cp_cache.v_bytes[ikv].data();
-    llama_compacted_prefix_set_input_v(&tmp, state->layers[ikv]);
-    ggml_backend_tensor_set(dst, cp_cache.v_bytes[ikv].data(), 0, nbytes);
-}
-
-void llama_kv_cache::set_input_compacted_prefix_kq_b(ggml_tensor * dst, int32_t il, llama_seq_id seq_id) const {
-    const auto * state = compacted_prefix.get_seq(seq_id);
-    if (state == nullptr || !state->enabled || !state->is_execution_enabled()) {
-        throw std::runtime_error("compacted-prefix bias requested without an active execution state");
-    }
-
-    const int32_t ikv = map_layer_ids.at(il);
-    GGML_ASSERT((size_t) ikv < state->layers.size());
-
-    const uint64_t ver = compacted_prefix_version_counter;
-    const size_t nbytes = ggml_nbytes(dst);
-    const uint32_t n_tps = (uint32_t)dst->ne[1];
-
-    cp_cache_ensure_init(cp_cache, ver, seq_id, state->layers.size());
-
-    // Cache hit: upload cached staging buffer to tensor (B5: backend-agnostic).
-    if (cp_cache.beta_bytes[ikv].size() == nbytes && cp_cache.beta_n_tps[ikv] == n_tps) {
-        ggml_backend_tensor_set(dst, cp_cache.beta_bytes[ikv].data(), 0, nbytes);
-        return;
-    }
-
-    // Cache miss: materialize into a staging-backed tensor copy, then upload.
-    // F-M-02: use a stack-local tensor copy instead of swapping dst->data.
-    cp_cache.beta_bytes[ikv].resize(nbytes);
-    ggml_tensor tmp = *dst;
-    tmp.data = cp_cache.beta_bytes[ikv].data();
-    llama_compacted_prefix_set_input_beta(&tmp, state->layers[ikv], hparams.n_head(il), hparams.f_max_alibi_bias);
-    ggml_backend_tensor_set(dst, cp_cache.beta_bytes[ikv].data(), 0, nbytes);
-    cp_cache.beta_n_tps[ikv] = n_tps;
-}
-
 void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -4129,7 +4158,6 @@ const slot_info_vec_t *   sinfos_in) {
     }
 
     compacted_prefix.state_read(io, seq_id);
-    ++compacted_prefix_version_counter;
 
     // a reclaim has freed the cells that a compacted prefix replaces: without the prefix the sequence would lose them
     const std::string reason = compaction_unsupported_reason();
@@ -4747,7 +4775,14 @@ llama_kv_cache_context::llama_kv_cache_context(
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
 
-    const uint32_t n_stream = kv->get_n_stream();
+    // fork (modelai): a ubatch with compacted tokens has one stream (see init_batch). Which one makes no difference
+    const llama_seq_id seq_id_full = kv->compacted_prefix_get_full();
+    if (seq_id_full >= 0 && kv->compacted_prefix_execution_enabled(seq_id_full)) {
+        compacted_exec.seq_id   = seq_id_full;
+        compacted_exec.n_tokens = kv->get_compacted_prefix()->get_seq(seq_id_full)->compacted_token_count();
+    }
+
+    const uint32_t n_stream = seq_id_full >= 0 ? 1 : kv->get_n_stream();
 
     // create a dummy slot info - the actual data is irrelevant. we just need to build the graph
     sinfos.resize(1);
@@ -4915,28 +4950,16 @@ uint32_t llama_kv_cache_context::compacted_prefix_n_tokens() const {
     return compacted_exec.n_tokens;
 }
 
-bool llama_kv_cache_context::compacted_prefix_zero_beta() const {
-    return compacted_exec.zero_beta;
+uint64_t llama_kv_cache_context::compacted_prefix_data_id() const {
+    return compacted_prefix_active() ? kv->get_compacted_prefix()->get_seq(compacted_exec.seq_id)->data_id : 0;
 }
 
-bool llama_kv_cache_context::compacted_prefix_layer_zero_beta(int32_t il) const {
-    return kv->compacted_prefix_layer_zero_beta(compacted_exec.seq_id, il);
+llama_kv_cache::compacted_prefix_layer llama_kv_cache_context::get_compacted_prefix_layer(int32_t il) const {
+    return kv->get_compacted_prefix_layer(compacted_exec.seq_id, il);
 }
 
 void llama_kv_cache_context::set_input_compacted_prefix_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
     kv->set_input_compacted_prefix_mask(dst, ubatch, causal_attn, compacted_exec.seq_id);
-}
-
-void llama_kv_cache_context::set_input_compacted_prefix_k(ggml_tensor * dst, int32_t il) const {
-    kv->set_input_compacted_prefix_k(dst, il, compacted_exec.seq_id);
-}
-
-void llama_kv_cache_context::set_input_compacted_prefix_v(ggml_tensor * dst, int32_t il) const {
-    kv->set_input_compacted_prefix_v(dst, il, compacted_exec.seq_id);
-}
-
-void llama_kv_cache_context::set_input_compacted_prefix_kq_b(ggml_tensor * dst, int32_t il) const {
-    kv->set_input_compacted_prefix_kq_b(dst, il, compacted_exec.seq_id);
 }
 
 void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,

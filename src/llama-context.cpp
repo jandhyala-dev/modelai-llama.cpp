@@ -8,6 +8,7 @@
 #include "llama-io.h"
 #include "llama-file-replace.h"
 #include "llama-kv-cache.h"
+#include "llama-kv-compact-utils.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -1193,10 +1194,14 @@ void llama_context::sched_reserve() {
     sched_sync_family();
 
     if (!sched_need_reserve) {
+        sched_reserve_compacted();
         return;
     }
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
+
+    // fork (modelai): the buffers and the scheduler can be new ones
+    sched_plans.clear();
 
     synchronize();
 
@@ -1407,6 +1412,8 @@ void llama_context::sched_reserve() {
 
     // fork (modelai): not before all of it worked, a reserve that fails is tried again
     sched_need_reserve = false;
+
+    sched_reserve_compacted();
 }
 
 // fork (modelai): the graph that is reserved has all streams of the cache, and each of them has as many tokens. For a ubatch with a
@@ -1415,6 +1422,212 @@ void llama_context::sched_reserve() {
 uint32_t llama_context::n_tokens_all_streams(uint32_t n_tokens) const {
     const uint32_t n_stream = cparams.kv_unified ? 1 : cparams.n_seq_max;
     return (n_tokens + n_stream - 1)/n_stream*n_stream;
+}
+
+// Compacted tokens need memory for their tensors, and for graphs that are larger than the worst case of a full cache: they stand in
+// front of the cells, and weights need attention without flash attention. A decode that has to allocate this can fail. So it is
+// allocated when compacted tokens come into use, and a compaction frees the cells that it replaces only after that.
+//
+// The scheduler has the plan of one graph, which also holds the smaller graphs with the same nodes. Compacted tokens add nodes, so a
+// context that alternates between ubatches with and without them needs a new plan each time. The plan of a small graph can need more
+// memory than the one of the largest graph: the tensors that join the compacted tokens and the cells are large for any number of
+// tokens in the ubatch, and fit into other gaps. So the plan of the largest graph of each kind is saved here and used again.
+void llama_context::sched_reserve_compacted() {
+    llama_kv_cache * kv = llama_kv_compact_get_cache(memory.get());
+    if (kv == nullptr || model.no_alloc() || cparams.training) {
+        return;
+    }
+
+    if (!kv->compacted_prefix_tensors_current()) {
+        // a graph with tensors that go away is not used again, see llm_compacted_prefix_input::can_reuse()
+        synchronize();
+        kv->compacted_prefix_update_tensors();
+    }
+
+    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch); // of the largest ubatch
+
+    std::vector<llama_seq_id> seq_ids; // without a plan
+    for (const auto & [data_id, seq_id] : kv->compacted_prefix_in_use()) {
+        if (sched_plan_find(*kv, seq_id, n_tokens, n_tokens) == nullptr) {
+            seq_ids.push_back(seq_id);
+        }
+    }
+    if (seq_ids.empty()) {
+        return;
+    }
+    if (sched_plans.empty()) {
+        seq_ids.insert(seq_ids.begin(), -1);
+    }
+
+    synchronize();
+
+    // the graphs of the other plans still have to fit
+    ggml_backend_sched_set_keep_sizes(sched.get(), true);
+
+    for (const llama_seq_id seq_id : seq_ids) {
+        if (!sched_plan_add(*kv, seq_id)) {
+            // the buffers that could not grow are gone
+            sched_need_reserve = true;
+            throw std::runtime_error("failed to allocate the compute buffers for the compacted tokens");
+        }
+    }
+
+    bool grown = false;
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        const size_t size = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+        if (size != backend_buf_exp_size[i]) {
+            LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB with compacted tokens, %8.2f MiB before\n", __func__,
+                    ggml_backend_buft_name(backend_buft[i]), size / 1024.0 / 1024.0, backend_buf_exp_size[i] / 1024.0 / 1024.0);
+            backend_buf_exp_size[i] = size;
+            grown = true;
+        }
+    }
+    if (grown && moe_cache) {
+        moe_cache->borrow_invalidate(); // the new buffer does not hold the banks
+    }
+}
+
+bool llama_context::sched_plan_add(llama_kv_cache & kv, llama_seq_id seq_id) {
+    llama_kv_cache * kv_swa = llama_kv_compact_get_swa_cache(memory.get());
+
+    kv.compacted_prefix_set_full(seq_id);
+    if (kv_swa) {
+        kv_swa->compacted_prefix_set_full(seq_id);
+    }
+    const auto mctx = memory->init_full();
+    kv.compacted_prefix_set_full(-1);
+    if (kv_swa) {
+        kv_swa->compacted_prefix_set_full(-1);
+    }
+    if (!mctx) {
+        return false;
+    }
+
+    // the most sequences in a ubatch: with several streams, one with compacted tokens holds one sequence
+    const uint32_t n_seqs   = seq_id >= 0 && kv.get_n_stream() > 1 ? 1 : cparams.n_seq_max;
+    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t n_host   = n_tokens_host();
+
+    struct shape {
+        uint32_t n_ubatch_min;
+        uint32_t n_ubatch;
+        uint32_t n_seqs;
+        uint32_t n_outputs;
+    };
+    std::vector<shape> shapes;
+
+    // Small ubatches. The number of sequences shapes a graph too: recurrent layers have a state for each of them, and attention can
+    // have a list of cells for each. All of them have as many tokens, so more sequences can have fewer tokens in all. They come first:
+    // then the first plan with room for the tokens of a ubatch also has room for its sequences.
+    // The graphs of several streams are built for all of them, and there is no small one for more streams than n_host
+    const uint32_t n_seqs_min = seq_id >= 0 || kv.get_n_stream() == 1 ? 1 : n_seqs;
+    uint32_t n_most = 0;
+    for (uint32_t n = n_seqs; n >= n_seqs_min; --n) {
+        if (n_host/n*n > n_most) {
+            n_most = n_host/n*n;
+            shapes.push_back({ 1, n_most, n, n_host });
+        }
+    }
+
+    // Large ubatches. The last layer computes the outputs only, so one with few of them is a mix of both.
+    // Where a single sequence can need more memory than all of them [TAG_RESERVE_DIAG_DECAY], both are reserved. The plan is the one of
+    // the single sequence, and a ubatch with several gets a new one, for which there is room
+    const bool diag_decay = model.arch == LLM_ARCH_MINIMAX_01;
+    for (const uint32_t n_outputs : { n_host, n_tokens }) {
+        if (n_outputs > 0) {
+            shapes.push_back({ n_host + 1, n_tokens, n_seqs, n_outputs });
+            if (diag_decay && n_seqs > 1) {
+                shapes.push_back({ n_host + 1, n_tokens, 1, n_outputs }); // takes the place of the plan before it
+            }
+        }
+    }
+
+    for (const shape & cur : shapes) {
+        const uint32_t n_most_tokens = seq_id >= 0 ? cur.n_ubatch : n_tokens_all_streams(cur.n_ubatch); // with compacted tokens: one stream
+        if (!graph_reserve(n_most_tokens, cur.n_seqs, std::min({ cur.n_ubatch, cur.n_outputs, cparams.n_outputs_max }), mctx.get())) {
+            return false;
+        }
+
+        sched_plan res;
+        res.n_ubatch_min = cur.n_ubatch_min;
+        res.n_ubatch     = cur.n_ubatch;
+        res.n_outputs    = cur.n_outputs;
+        if (seq_id >= 0) {
+            res.n_tokens = kv.get_compacted_prefix()->get_seq(seq_id)->compacted_token_count();
+            res.weights  = kv.compacted_prefix_weights(seq_id);
+        }
+        res.plan.reset(ggml_backend_sched_plan_save(sched.get()));
+
+        // the graphs of fewer compacted tokens have the same nodes, if the weights are in the same layers
+        const auto same = std::find_if(sched_plans.begin(), sched_plans.end(), [&](const sched_plan & other) {
+            return other.n_ubatch == res.n_ubatch && other.n_outputs == res.n_outputs && other.weights == res.weights;
+        });
+        if (same != sched_plans.end()) {
+            *same = std::move(res);
+        } else {
+            sched_plans.push_back(std::move(res));
+        }
+    }
+    return true;
+}
+
+// With a part of the model on the CPU, the devices take over the operations with many rows only (op_offload). Returns the most rows
+// where they do not, or 0 if there is no such difference
+uint32_t llama_context::n_tokens_host() const {
+    if (model.n_gpu_layers() > llama_model_n_layer_offload(&model) && !model.has_tensor_overrides()) {
+        return 0;
+    }
+    const auto offloads = [&](uint32_t n_rows) {
+        ggml_tensor probe = {};
+        probe.op    = GGML_OP_MUL_MAT;
+        probe.type  = GGML_TYPE_F32;
+        probe.ne[0] = 1;
+        probe.ne[1] = n_rows;
+        probe.ne[2] = 1;
+        probe.ne[3] = 1;
+        return std::any_of(backend_ptrs.begin(), backend_ptrs.end(), [&](ggml_backend_t backend) {
+            return ggml_backend_offload_op(backend, &probe);
+        });
+    };
+    uint32_t res = cparams.n_ubatch;
+    if (!offloads(res)) {
+        return 0;
+    }
+    while (res > 0 && offloads(res)) {
+        res--;
+    }
+    return res;
+}
+
+ggml_backend_sched_plan_t llama_context::sched_plan_find(
+        const llama_kv_cache & kv, llama_seq_id seq_id, uint32_t n_ubatch, uint32_t n_outputs) const {
+    uint32_t          n_tokens = 0;
+    std::vector<bool> weights;
+    if (seq_id >= 0) {
+        n_tokens = kv.get_compacted_prefix()->get_seq(seq_id)->compacted_token_count();
+        weights  = kv.compacted_prefix_weights(seq_id);
+    }
+    for (const auto & entry : sched_plans) {
+        if (entry.n_ubatch_min <= n_ubatch && entry.n_ubatch >= n_ubatch && entry.n_outputs >= n_outputs &&
+            entry.n_tokens >= n_tokens && entry.weights == weights) {
+            return entry.plan.get();
+        }
+    }
+    return nullptr;
+}
+
+void llama_context::sched_plan_use(const llama_ubatch & ubatch) {
+    if (sched_plans.empty()) {
+        return;
+    }
+    const llama_kv_cache * kv = llama_kv_compact_get_cache(memory.get());
+
+    llama_compacted_prefix_exec_candidate exec;
+    kv->resolve_compacted_prefix_exec(ubatch, exec);
+
+    if (auto * plan = sched_plan_find(*kv, exec.n_tokens > 0 ? exec.seq_id : -1, ubatch.n_tokens, n_outputs)) {
+        ggml_backend_sched_plan_use(sched.get(), plan);
+    }
 }
 
 void llama_context::synchronize() {
@@ -1581,6 +1794,7 @@ bool llama_context::memory_update(bool optimize) {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
+            sched_plans.clear(); // fork (modelai): see process_ubatch()
         }
 
         // the memory module can raise its worst case with an update
@@ -1592,6 +1806,9 @@ bool llama_context::memory_update(bool optimize) {
                         ggml_backend_buft_name(backend_buft[i]), size / 1024.0 / 1024.0);
             }
         }
+
+        // fork (modelai): a K-shift changes the compacted tokens
+        sched_reserve_compacted();
     }
 
     return true;
@@ -2417,6 +2634,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = nullptr;
         res->reset();
 
+        // fork (modelai)
+        if (mctx) {
+            sched_plan_use(ubatch);
+        }
+
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
@@ -2443,6 +2665,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (moe_cache) {
                 moe_cache->borrow_invalidate();
             }
+            // fork (modelai): a smaller one does not have room for the saved plans, so the next decode reserves them again
+            sched_plans.clear();
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
@@ -4846,6 +5070,22 @@ void llama_context::state_settle() {
     synchronize();
 }
 
+// The compacted tokens of a state that was loaded need compute memory too (see sched_reserve_compacted). Without it the next decode
+// would fail. So the load fails, and what it brought is removed: seq_id, or everything (-1). A context checkpoint has no compacted
+// tokens, and all others have their memory since state_settle(), so this cannot fail for one
+void llama_context::state_reserve(llama_seq_id seq_id) {
+    try {
+        sched_reserve();
+    } catch (const std::exception &) {
+        if (seq_id < 0) {
+            memory->clear(true);
+        } else {
+            memory->seq_rm(seq_id, -1, -1);
+        }
+        throw;
+    }
+}
+
 size_t llama_context::state_read_data(llama_io_read_i & io) {
     LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
 
@@ -4868,6 +5108,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
         state_settle();
         memory->state_read(io);
+        state_reserve(-1);
     }
 
     return io.n_bytes();
@@ -4886,6 +5127,7 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     if (memory) {
         state_settle();
         memory->state_read(io, seq_id, flags);
+        state_reserve(seq_id);
     }
 
     return io.n_bytes();

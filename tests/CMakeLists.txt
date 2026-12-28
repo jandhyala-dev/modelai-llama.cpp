@@ -391,6 +391,28 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_REQUIRED generate-models
     )
 
+    # the memory of compacted tokens: KV cache, iSWA, hybrid, hybrid iSWA, ALiBi, and graphs that need the most memory for a single
+    # sequence (MiniMax-01). Also such a model that cannot be compacted (Kimi Linear), and an encode (LLaDA). Without a model: next to
+    # the MoE cache
+    llama_build(test-kv-compact-memory.cpp)
+    target_include_directories(test-kv-compact-memory PRIVATE ${PROJECT_SOURCE_DIR})
+    llama_test(
+        test-kv-compact-memory
+        NAME test-kv-compact-memory-moe-cache
+        LABEL main
+    )
+    foreach(arch llama-dense gemma3-dense qwen35-dense lfm3-dense bloom-dense minimax-01-moe kimi-linear-moe llada-dense)
+        llama_test(
+            test-kv-compact-memory
+            NAME test-kv-compact-memory-${arch}
+            LABEL main
+            ARGS "${MODEL_DIR}/${arch}.gguf"
+        )
+        set_tests_properties(test-kv-compact-memory-${arch} PROPERTIES
+            FIXTURES_REQUIRED generate-models
+        )
+    endforeach()
+
     # compaction of a target whose KV cells a draft context reads
     llama_build(test-kv-compact-draft.cpp)
     target_include_directories(test-kv-compact-draft PRIVATE ${PROJECT_SOURCE_DIR})

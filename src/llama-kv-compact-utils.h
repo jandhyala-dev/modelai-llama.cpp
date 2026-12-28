@@ -29,6 +29,13 @@ static inline llama_kv_cache * llama_kv_compact_get_cache(llama_memory_i * mem) 
     return nullptr;
 }
 
+// the cache of the layers with a sliding window, next to the one above. nullptr: there is none
+static inline llama_kv_cache * llama_kv_compact_get_swa_cache(llama_memory_i * mem) {
+    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) return iswa->get_swa();
+    if (auto * hiswa = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) return hiswa->get_mem_attn()->get_swa();
+    return nullptr;
+}
+
 // Does seq_id_other hold a cell of seq_id at position p0 or later? llama_memory_seq_add() would move it for both.
 // For every memory with cells, also the ones that cannot be compacted. A recurrent state is not a cell of the text: it is
 // copied when one of its sequences goes on.
@@ -59,6 +66,31 @@ static inline bool llama_kv_compact_settle_cache(llama_context * ctx, const llam
         return false;
     }
     return !kv->has_pending_update();
+}
+
+// Puts the compacted tokens of seq_id into use, the last step before a reclaim frees the cells that they replace. The graphs with
+// them need more compute memory than the ones without. It is reserved here: later, the decode that needs it would fail, and the
+// cells would be gone.
+// Returns false if that is not possible. The compacted tokens are removed then, and the sequence is as it was.
+static inline bool llama_kv_compact_put_into_use(llama_context * ctx, llama_kv_cache * kv, llama_seq_id seq_id) {
+    if (kv->compacted_prefix_set_execution(seq_id, true)) {
+        try {
+            ctx->sched_reserve();
+            return true;
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+        }
+    }
+
+    kv->compacted_prefix_clear(seq_id, true);
+    try {
+        // the buffers that could not grow are gone
+        ctx->sched_reserve();
+    } catch (const std::exception & e) {
+        // the next decode tries again
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+    }
+    return false;
 }
 
 struct llama_kv_compact_active_prefix_counts {

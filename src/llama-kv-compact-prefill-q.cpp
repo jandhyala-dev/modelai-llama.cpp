@@ -537,9 +537,8 @@ bool llama_kv_compact_refit_single_layer(
         }
     }
 
-    // Update zero-beta cache and invalidate tensor cache.
     dst_layer.update_zero_beta_cache();
-    kv.compacted_prefix_bump_version();
+    store->data_changed(seq_id);
 
     return true;
 }

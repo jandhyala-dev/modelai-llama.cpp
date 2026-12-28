@@ -123,7 +123,7 @@ void io_read_pos_set(llama_io_read_i & io, llama_pos_set & positions) {
 }
 
 // a beta is -inf (a masked entry) or a finite logit offset; real fits stay far below the bound, which
-// keeps beta finite after the ALiBi slope is divided out (llama_compacted_prefix_set_input_beta)
+// keeps beta finite when it is divided by the scale of the softmax (llm_graph_context::build_attn_mha)
 constexpr float compacted_beta_max = 1e4f;
 
 bool beta_valid(float b) {
@@ -322,6 +322,7 @@ void llama_compacted_prefix_store::sequence_state::clear(bool data) {
     live_suffix_pos0 = -1;
     range_pos0 = 0;
     logical_positions.clear();
+    data_id = 0;
 
     for (auto & layer : layers) {
         layer.clear(true);
@@ -497,6 +498,7 @@ bool llama_compacted_prefix_store::configure_seq(
         state.layers[i].layout = layouts[i];
         state.layers[i].configure(logical_positions.size());
     }
+    state.data_id = ++last_data_id;
 
     return true;
 }
@@ -614,6 +616,7 @@ bool llama_compacted_prefix_store::seq_rm(llama_seq_id seq_id, const llama_pos_s
         clear_seq(seq_id, false);
     } else {
         set_tokens(state, tokens);
+        state.data_id = ++last_data_id;
     }
     return true;
 }
@@ -664,8 +667,12 @@ bool llama_compacted_prefix_store::seq_cp(llama_seq_id seq_id_src, llama_seq_id 
         return positions;
     };
 
+    // with none of its own, the target has exactly the tokens of the source if that is their number
+    const bool is_whole = !dst_in_use && tokens.size() == src.logical_positions.size();
+
     set_tokens(dst, tokens);
 
+    dst.data_id             = is_whole ? src.data_id : ++last_data_id;
     dst.enabled             = true;
     dst.execution_enabled   = src_in_use; // the source has passed the checks of set_execution_enabled()
     dst.is_imrope           = src.is_imrope;
@@ -804,7 +811,19 @@ bool llama_compacted_prefix_store::set_execution(llama_seq_id seq_id, bool enabl
         return false;
     }
 
+    // a compaction writes the K, V and weights before this
+    if (enabled) {
+        data_changed(seq_id);
+    }
+
     return seq(seq_id).set_execution_enabled(enabled);
+}
+
+void llama_compacted_prefix_store::data_changed(llama_seq_id seq_id) {
+    auto & state = seq(seq_id);
+    if (state.enabled) {
+        state.data_id = ++last_data_id;
+    }
 }
 
 bool llama_compacted_prefix_store::execution_enabled(llama_seq_id seq_id) const {

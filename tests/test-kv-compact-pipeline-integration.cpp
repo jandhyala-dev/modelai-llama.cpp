@@ -459,7 +459,7 @@ int main(int argc, char ** argv) {
                 kv->compacted_prefix_set_execution(0, true);
                 kv->compacted_prefix_reclaim_live_kv(0);
 
-                // 3.1.1: Decode exercises B5 staging path (set_input_compacted_prefix_k/v/kq_b)
+                // 3.1.1: Decode reads the K, V and weights of the compacted tokens
                 const std::vector<float> logits1 =
                     decode_one_and_capture_logits(ctx, continuation, seed_tokens);
                 bool logits1_finite = true;

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -1071,6 +1072,167 @@ int test_negative_quantized_v_non_aligned() {
     return rc;
 }
 
+// The cache keeps the compacted tokens of a sequence in the memory of the device, and does not copy them again while they have the
+// same name. So a name has to stand for the same K, V and weights for ever, whatever the sequence operations do
+int test_data_names() {
+    int rc = 0;
+
+    llama_compacted_prefix_store store({
+        {
+            /* layer_id      = */ 0,
+            /* n_head_kv     = */ 2,
+            /* n_embd_head_k = */ 4,
+            /* n_embd_head_v = */ 8,
+            /* type_k        = */ GGML_TYPE_F16,
+            /* type_v        = */ GGML_TYPE_F16,
+        },
+        {
+            /* layer_id      = */ 3,
+            /* n_head_kv     = */ 1,
+            /* n_embd_head_k = */ 16,
+            /* n_embd_head_v = */ 0,
+            /* type_k        = */ GGML_TYPE_F16,
+            /* type_v        = */ GGML_TYPE_F16,
+        },
+    });
+
+    constexpr int n_seq = 4;
+    constexpr int n_pos = 12;
+
+    std::mt19937 rng(1);
+    const auto rnd = [&](int n) { return int(rng() % n); };
+
+    const auto fill = [&](std::vector<uint8_t> & data) {
+        for (size_t i = 0; i + sizeof(ggml_fp16_t) <= data.size(); i += sizeof(ggml_fp16_t)) {
+            const ggml_fp16_t value = ggml_fp32_to_fp16(float(rnd(1000)));
+            std::memcpy(data.data() + i, &value, sizeof(value));
+        }
+    };
+
+    using seq_data = std::vector<std::vector<uint8_t>>;
+
+    const auto name = [&](llama_seq_id seq_id) -> uint64_t {
+        const auto * state = store.get_seq(seq_id);
+        return state != nullptr ? state->data_id : 0;
+    };
+    const auto data = [&](llama_seq_id seq_id) {
+        seq_data res;
+        const auto * state = store.get_seq(seq_id);
+        if (state != nullptr && state->enabled) {
+            for (const auto & layer : state->layers) {
+                res.push_back(layer.k_data);
+                res.push_back(layer.v_data);
+                const auto * beta = reinterpret_cast<const uint8_t *>(layer.beta_data.data());
+                res.emplace_back(beta, beta + layer.beta_data.size()*sizeof(float));
+            }
+        }
+        return res;
+    };
+
+    std::map<uint64_t, seq_data> known;
+    std::map<std::string, int>   n_done; // operations that changed the data of a sequence
+
+    for (int i = 0; i < 20000; ++i) {
+        const llama_seq_id a = rnd(n_seq);
+        const llama_seq_id b = rnd(n_seq);
+        const llama_pos   p0 = rnd(n_pos);
+        const llama_pos   p1 = p0 + rnd(n_pos + 1 - p0);
+
+        std::vector<uint64_t> names;
+        std::vector<seq_data> datas;
+        for (llama_seq_id s = 0; s < n_seq; ++s) {
+            names.push_back(name(s));
+            datas.push_back(data(s));
+        }
+
+        std::string op;
+        bool may_rename = false; // also if the data stays as it is
+        switch (rnd(9)) {
+            case 0: {
+                op = "configure_seq";
+                may_rename = true;
+                std::vector<llama_pos> positions;
+                for (llama_pos pos = 0; pos < n_pos; ++pos) {
+                    if (rnd(2)) {
+                        positions.push_back(pos);
+                    }
+                }
+                if (positions.empty()) {
+                    continue;
+                }
+                if (!check(store.configure_seq(a, n_pos, positions, n_pos), "configure_seq should succeed", rc)) return rc;
+                if (!check(name(a) != 0 && known.count(name(a)) == 0, "a configured sequence should have a new name", rc)) return rc;
+                known[name(a)] = data(a);
+                for (auto & layer : store.get_seq(a)->layers) {
+                    fill(layer.k_data);
+                    fill(layer.v_data);
+                    std::fill(layer.beta_data.begin(), layer.beta_data.end(), float(rnd(3)));
+                }
+                if (!check(store.set_execution(a, rnd(4) > 0), "set_execution should succeed", rc)) return rc;
+                if (!store.execution_enabled(a)) {
+                    store.data_changed(a);
+                }
+            } break;
+            case 1: op = "seq_rm";   store.seq_rm(a, p0, p1);         break;
+            case 2: op = "seq_add";  store.seq_add(a, p0, p1, 1);     break;
+            case 3: op = "seq_div";  store.seq_div(a, p0, p1, 2);     break;
+            case 4: op = "seq_keep"; if (rnd(8) == 0) { store.seq_keep(a); } break;
+            case 5:
+                op = "seq_cp";
+                may_rename = true;
+                store.seq_cp(a, b, rnd(2) ? p0 : -1, rnd(2) ? p1 : -1);
+                break;
+            case 6:
+                op = "seq_assign";
+                may_rename = true;
+                store.seq_assign(a, b);
+                if (!check(name(a) == name(b), "a sequence that gets the tokens of another one should have their name", rc)) return rc;
+                break;
+            case 7: {
+                op = "state_read";
+                may_rename = true;
+                test_io_write_buffer writer;
+                store.state_write(writer, a);
+                test_io_read_buffer reader(writer.buf);
+                store.state_read(reader, b);
+                if (!check(name(b) == 0 || known.count(name(b)) == 0, "a loaded sequence should have a new name", rc)) return rc;
+            } break;
+            case 8:
+                op = "data_changed";
+                if (store.is_enabled(a)) {
+                    fill(store.get_seq(a)->layers[rnd(2)].k_data);
+                }
+                store.data_changed(a);
+                break;
+        }
+
+        for (llama_seq_id s = 0; s < n_seq; ++s) {
+            const auto now = data(s);
+            const auto what = op + ", step " + std::to_string(i) + ", sequence " + std::to_string(s) + ": ";
+            if (!check((name(s) != 0) == store.is_enabled(s), what + "a sequence should have a name if it has compacted tokens", rc)) return rc;
+            if (name(s) != 0) {
+                const auto it = known.emplace(name(s), now).first;
+                if (!check(it->second == now, what + "a name should always stand for the same data", rc)) return rc;
+            }
+            if (now == datas[s] && !may_rename && op != "data_changed") {
+                if (!check(name(s) == names[s], what + "the name should stay if the data does", rc)) return rc;
+            }
+            n_done[op] += now != datas[s];
+        }
+
+        // copies share the memory on the device
+        if (op == "seq_cp" && a != b && datas[b].empty() && data(b) == datas[a] && !datas[a].empty()) {
+            if (!check(name(b) == name(a), "a copy of all tokens should have the name of its source", rc)) return rc;
+            n_done["whole copy"]++;
+        }
+    }
+
+    for (const char * op : { "configure_seq", "seq_rm", "seq_keep", "seq_cp", "seq_assign", "state_read", "data_changed", "whole copy" }) {
+        if (!check(n_done[op] > 20, std::string(op) + " should have changed data often enough: " + std::to_string(n_done[op]), rc)) return rc;
+    }
+    return rc;
+}
+
 } // namespace
 
 // one sequence's compacted payload enters the attention of the others in a shared ubatch: a non-finite
@@ -1134,6 +1296,11 @@ int main() {
     if (const int rc = test_payload_validation()) {
         return rc;
     }
+    llama_log_set([](ggml_log_level, const char *, void *) {}, nullptr); // one line for each compaction
+    if (const int rc = test_data_names()) {
+        return rc;
+    }
+    llama_log_set(nullptr, nullptr);
     if (const int rc = test_range_and_bounds()) {
         return rc;
     }

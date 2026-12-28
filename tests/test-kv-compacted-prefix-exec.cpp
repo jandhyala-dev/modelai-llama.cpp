@@ -284,17 +284,6 @@ int test_materialization_and_mask() {
                "query head 3 should repeat KV-head 1 beta values",
                rc)) return rc;
 
-    // ALiBi (max_bias 8, 4 query heads): ggml_soft_max_ext scales the mask, and so this bias, by the
-    // head's slope (1/4, 1/16, 1/64, 1/256), which the materialization divides out
-    llama_compacted_prefix_set_input_beta(b, layer, 4, /* max_alibi_bias = */ 8.0f);
-    if (!check(tensor_f32_at(b, 1, 0, 0, 0) == 1.0f * 4.0f && tensor_f32_at(b, 1, 0, 1, 0) == 1.0f * 16.0f,
-               "ALiBi: query heads 0 and 1 should divide KV-head 0 beta by slopes 1/4 and 1/16",
-               rc)) return rc;
-    if (!check(tensor_f32_at(b, 0, 0, 2, 0) == 100.0f * 64.0f && tensor_f32_at(b, 1, 0, 3, 0) == 101.0f * 256.0f,
-               "ALiBi: query heads 2 and 3 should divide KV-head 1 beta by slopes 1/64 and 1/256",
-               rc)) return rc;
-    llama_compacted_prefix_set_input_beta(b, layer, 4); // restore for the checks below
-
     if (!check(tensor_f32_at(m, 0, 0, 0, 0) == 0.0f && tensor_f32_at(m, 1, 0, 0, 0) == 0.0f,
                "causal mask should allow prefix positions at or before query pos",
                rc)) return rc;
@@ -348,6 +337,12 @@ int test_type_and_shape_guards() {
     auto * wrong_shape = ggml_new_tensor_4d(tctx.ctx, GGML_TYPE_F32, 1, 1, 1, 1);
     if (!check(expect_throw([&]() { llama_compacted_prefix_set_input_beta(wrong_shape, seq->layers[0], 1); }),
                "beta materialization should reject mismatched tensor shapes",
+               rc)) return rc;
+
+    // the weights are the same for every token: a row for each of them would take gigabytes for a long prefix
+    auto * row_per_token = ggml_new_tensor_4d(tctx.ctx, GGML_TYPE_F32, 2, 8, 1, 1);
+    if (!check(expect_throw([&]() { llama_compacted_prefix_set_input_beta(row_per_token, seq->layers[0], 1); }),
+               "beta materialization should reject a row for each token",
                rc)) return rc;
 
     return rc;
@@ -519,8 +514,8 @@ int test_multi_stream_mask_and_beta() {
 
     // Mask: [n_prefix=2, n_tps=1, 1, n_stream=2]
     auto * m = ggml_new_tensor_4d(tctx.ctx, GGML_TYPE_F32, 2, 1, 1, 2);
-    // Beta: [n_prefix=2, n_tps=1, n_head=1, n_stream=2]
-    auto * b = ggml_new_tensor_4d(tctx.ctx, GGML_TYPE_F32, 2, 1, 1, 2);
+    // Beta: [n_prefix=2, 1, n_head=1], the same for every token and stream
+    auto * b = ggml_new_tensor_4d(tctx.ctx, GGML_TYPE_F32, 2, 1, 1, 1);
 
     llama_compacted_prefix_set_input_mask(m, *seq, ubatch, hparams, /* causal_attn = */ true);
     llama_compacted_prefix_set_input_beta(b, layer, 1);
@@ -541,11 +536,8 @@ int test_multi_stream_mask_and_beta() {
     if (!check(tensor_f32_at(m, 1, 0, 0, 1) == 0.0f,
                "ms: stream 1 prefix pos 2 unmasked (2 <= 3)", rc)) return rc;
 
-    // Beta should be identical across streams (broadcast, not stream-dependent)
-    if (!check(tensor_f32_at(b, 0, 0, 0, 0) == 10.0f, "ms: stream 0 beta[0]", rc)) return rc;
-    if (!check(tensor_f32_at(b, 1, 0, 0, 0) == 20.0f, "ms: stream 0 beta[1]", rc)) return rc;
-    if (!check(tensor_f32_at(b, 0, 0, 0, 1) == 10.0f, "ms: stream 1 beta[0]", rc)) return rc;
-    if (!check(tensor_f32_at(b, 1, 0, 0, 1) == 20.0f, "ms: stream 1 beta[1]", rc)) return rc;
+    if (!check(tensor_f32_at(b, 0, 0, 0, 0) == 10.0f, "ms: beta[0]", rc)) return rc;
+    if (!check(tensor_f32_at(b, 1, 0, 0, 0) == 20.0f, "ms: beta[1]", rc)) return rc;
 
     return rc;
 }

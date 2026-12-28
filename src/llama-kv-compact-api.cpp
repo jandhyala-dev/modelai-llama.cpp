@@ -188,9 +188,8 @@ int32_t llama_kv_cache_compact(
     }
 
     // Enable compacted prefix execution.
-    if (!kv->compacted_prefix_set_execution(seq_id, true)) {
+    if (!llama_kv_compact_put_into_use(ctx, kv, seq_id)) {
         LLAMA_LOG_ERROR("%s: failed to enable compacted prefix execution\n", __func__);
-        kv->compacted_prefix_clear(seq_id, true);
         return -1;
     }
     // a method can keep fewer tokens than the target (nonuniform)

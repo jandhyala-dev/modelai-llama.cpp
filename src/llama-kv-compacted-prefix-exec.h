@@ -53,10 +53,8 @@ void llama_compacted_prefix_set_input_v(
         ggml_tensor * dst,
         const llama_compacted_prefix_store::layer_storage & layer);
 
-// max_alibi_bias: the value passed to ggml_soft_max_ext; with ALiBi it multiplies the KQ mask, and
-// so this bias, by the head's slope, which is divided out here (beta enters the logits unscaled)
+// the weights of the compacted tokens as logits, [n_compacted_tokens, 1, n_head]: they are the same for every token of a ubatch
 void llama_compacted_prefix_set_input_beta(
         ggml_tensor * dst,
         const llama_compacted_prefix_store::layer_storage & layer,
-        uint32_t n_head,
-        float max_alibi_bias = 0.0f);
+        uint32_t n_head);

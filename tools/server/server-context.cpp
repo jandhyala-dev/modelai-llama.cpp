@@ -4667,10 +4667,10 @@ private:
                     }
 
                     // Enable execution and optionally reclaim live KV
-                    if (!kv->compacted_prefix_set_execution(seq_id, true)) {
-                        kv->compacted_prefix_clear(seq_id, true);
+                    if (!llama_kv_compact_put_into_use(ctx_tgt, kv, seq_id)) {
                         clear_pending();
-                        send_error(task, "Failed to enable compacted prefix execution", ERROR_TYPE_SERVER);
+                        send_error(task, "The compacted tokens could not be put into use, most likely the memory for their compute buffers is missing. "
+                                "The slot keeps its tokens, the server log has the details", ERROR_TYPE_SERVER);
                         break;
                     }
 

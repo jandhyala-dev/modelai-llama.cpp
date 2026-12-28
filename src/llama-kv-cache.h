@@ -10,6 +10,7 @@
 #include "llama-memory.h"
 
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <set>
 #include <unordered_map>
@@ -216,7 +217,32 @@ public:
     bool compacted_prefix_set_execution(llama_seq_id seq_id, bool enabled);
     bool compacted_prefix_execution_enabled(llama_seq_id seq_id) const;
 
-    size_t compacted_prefix_bytes(llama_seq_id seq_id = -1) const;
+    // init_full() gives the worst case without compacted tokens. After this it gives the one of a ubatch that runs those of seq_id:
+    // with several streams that is a ubatch of seq_id alone. seq_id = -1: without compacted tokens again
+    void compacted_prefix_set_full(llama_seq_id seq_id);
+    llama_seq_id compacted_prefix_get_full() const;
+
+    // The compacted tokens of a layer as the graphs read them. They are in the memory of the cells of that layer, next to the
+    // copy in the memory of the host that all changes are made to
+    struct compacted_prefix_layer {
+        ggml_tensor * k    = nullptr; // [n_embd_head_k, n_head_kv, n_tokens]
+        ggml_tensor * v    = nullptr; // [n_embd_head_v, n_head_kv, n_tokens]
+        ggml_tensor * kq_b = nullptr; // [n_tokens, 1, n_head], nullptr: no token has a weight in this layer
+    };
+
+    // false after a change of the compacted tokens that are in use: compacted_prefix_update_tensors() has to run before the
+    // next graph is built
+    bool compacted_prefix_tensors_current() const;
+    // makes the tensors of the changed tokens again, after it has freed the ones that nothing needs any more. The caller has
+    // synchronized the context. Throws if there is no memory
+    void compacted_prefix_update_tensors();
+    const compacted_prefix_layer & get_compacted_prefix_layer(llama_seq_id seq_id, int32_t il) const;
+
+    // the compacted tokens that are in use: their data_id and a sequence that has them
+    std::map<uint64_t, llama_seq_id> compacted_prefix_in_use() const;
+    // the layers (in the order of the cache) where the compacted tokens of seq_id have weights. The tensors have to be current
+    const std::vector<bool> & compacted_prefix_weights(llama_seq_id seq_id) const;
+
     uint32_t compacted_prefix_active_n_kv(llama_seq_id seq_id) const;
     // the cells that hold seq_id: the rows that it occupies in the cache, also those that its compacted prefix hides until a
     // reclaim. The compacted tokens themselves use no cells
@@ -337,10 +363,6 @@ public:
     bool has_compacted_prefix() const;
     const std::string & compacted_prefix_method() const;
     bool compacted_prefix_forces_non_flash() const;
-
-    // Per-layer zero-beta query for flash attention eligibility (Phase 7).
-    // Returns true if the specified layer has all-zero betas (flash-eligible).
-    bool compacted_prefix_layer_zero_beta(llama_seq_id seq_id, int32_t il) const;
 #endif // LLAMA_KV_COMPACTION
 
     ggml_type type_k() const;
@@ -439,16 +461,6 @@ public:
             llama_compacted_prefix_exec_candidate & out) const;
 
     void set_input_compacted_prefix_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, llama_seq_id seq_id) const;
-    void set_input_compacted_prefix_k   (ggml_tensor * dst, int32_t il, llama_seq_id seq_id) const;
-    void set_input_compacted_prefix_v   (ggml_tensor * dst, int32_t il, llama_seq_id seq_id) const;
-    void set_input_compacted_prefix_kq_b(ggml_tensor * dst, int32_t il, llama_seq_id seq_id) const;
-
-    uint64_t compacted_prefix_state_version() const { return compacted_prefix_version_counter; }
-
-    // Phase 8: Invalidate tensor cache after single-layer refit modifies layer
-    // data in place.  Forces re-materialization of cached K/V/beta tensors on
-    // the next decode.
-    void compacted_prefix_bump_version() { ++compacted_prefix_version_counter; cp_cache.invalidate(); }
 #endif // LLAMA_KV_COMPACTION
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
@@ -478,94 +490,23 @@ public:
 private:
 #ifdef LLAMA_KV_COMPACTION
     std::string compacted_prefix_last_method = "none";
+
+    llama_seq_id compacted_prefix_full_seq = -1; // see compacted_prefix_set_full()
+
     const char * compacted_prefix_refused = nullptr; // the reason, see compacted_prefix_refuse()
 
-    // Version counter for tensor caching — bumped when the K, V or beta of a compacted prefix change: configure, clear,
-    // state_read, seq_cp, seq_rm that removes compacted tokens, K-shift.
-    uint64_t compacted_prefix_version_counter = 0;
-
-    // Tensor cache: stores materialized K/V/beta bytes per layer to avoid
-    // repeated strided copies during decode. Mask is NOT cached (depends on
-    // ubatch.pos which changes every decode). Invalidated by version bump.
-    //
-    // Zero-copy optimization: cache buffers are 64-byte aligned so that
-    // dst->data can point directly at the cached memory, eliminating the
-    // per-decode memcpy for K/V/beta tensors.
-    struct aligned_byte_buffer {
-        void * ptr = nullptr;
-        size_t len = 0;
-
-        aligned_byte_buffer() = default;
-        ~aligned_byte_buffer() { clear(); }
-
-        // Non-copyable, movable.
-        aligned_byte_buffer(const aligned_byte_buffer &) = delete;
-        aligned_byte_buffer & operator=(const aligned_byte_buffer &) = delete;
-        aligned_byte_buffer(aligned_byte_buffer && o) noexcept : ptr(o.ptr), len(o.len) {
-            o.ptr = nullptr;
-            o.len = 0;
-        }
-        aligned_byte_buffer & operator=(aligned_byte_buffer && o) noexcept {
-            if (this != &o) {
-                clear();
-                ptr = o.ptr;
-                len = o.len;
-                o.ptr = nullptr;
-                o.len = 0;
-            }
-            return *this;
-        }
-
-        void resize(size_t n) {
-            if (n == len && ptr) {
-                return;
-            }
-            clear();
-            if (n > 0) {
-#ifdef _WIN32
-                ptr = _aligned_malloc(n, 64);
-                GGML_ASSERT(ptr && "aligned_byte_buffer: allocation failed");
-#else
-                int ret = posix_memalign(&ptr, 64, n);
-                GGML_ASSERT(ret == 0 && ptr && "aligned_byte_buffer: allocation failed");
-#endif
-                len = n;
-            }
-        }
-        void clear() {
-            if (ptr) {
-#ifdef _WIN32
-                _aligned_free(ptr);
-#else
-                free(ptr);
-#endif
-                ptr = nullptr;
-            }
-            len = 0;
-        }
-        uint8_t *       data()       { return (uint8_t *)ptr; }
-        const uint8_t * data() const { return (const uint8_t *)ptr; }
-        size_t          size() const { return len; }
-        bool           empty() const { return len == 0; }
+    // see compacted_prefix_layer
+    struct compacted_prefix_tensors {
+        uint32_t n_tokens = 0;
+        std::vector<bool> weights;                  // the layers that have them
+        std::vector<compacted_prefix_layer> layers; // one for each of the cache
+        std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
     };
+    // by llama_compacted_prefix_store::sequence_state::data_id: a sequence and its copies share them
+    std::map<uint64_t, compacted_prefix_tensors> compacted_tensors;
 
-    struct cp_tensor_cache_t {
-        uint64_t    version = 0;
-        llama_seq_id seq_id = -1;
-
-        // Per-layer cached bytes (indexed by KV layer id, not model layer id).
-        // Aligned to 64 bytes for zero-copy pointer swap into ggml tensors.
-        std::vector<aligned_byte_buffer> k_bytes;
-        std::vector<aligned_byte_buffer> v_bytes;
-        std::vector<aligned_byte_buffer> beta_bytes;
-        std::vector<uint32_t> beta_n_tps; // per layer: the tokens of the ubatch that beta_bytes is for
-
-        bool valid(llama_seq_id sid, uint64_t ver) const {
-            return seq_id == sid && version == ver && version > 0;
-        }
-        void invalidate() { version = 0; }
-    };
-    mutable cp_tensor_cache_t cp_cache;
+    compacted_prefix_tensors compacted_prefix_alloc_tensors(uint32_t n_tokens, std::vector<bool> weights) const;
+    void compacted_prefix_fill_tensors(compacted_prefix_tensors & tensors, const llama_compacted_prefix_store::sequence_state & state) const;
 
     bool compacted_prefix_runtime_supported() const;
     // true if any layer stores K or V in a scaled type (FP8); K-only (MLA) layers have no V tensor
@@ -801,13 +742,12 @@ public:
     bool compacted_prefix_active() const;
     llama_seq_id compacted_prefix_seq_id() const;
     uint32_t compacted_prefix_n_tokens() const;
-    bool compacted_prefix_zero_beta() const;
-    bool compacted_prefix_layer_zero_beta(int32_t il) const;
+    // names the compacted tokens, 0: none (llama_compacted_prefix_store::sequence_state::data_id)
+    uint64_t compacted_prefix_data_id() const;
+    // kq_b = nullptr: no weights in this layer
+    llama_kv_cache::compacted_prefix_layer get_compacted_prefix_layer(int32_t il) const;
 
     void set_input_compacted_prefix_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
-    void set_input_compacted_prefix_k   (ggml_tensor * dst, int32_t il) const;
-    void set_input_compacted_prefix_v   (ggml_tensor * dst, int32_t il) const;
-    void set_input_compacted_prefix_kq_b(ggml_tensor * dst, int32_t il) const;
 #endif // LLAMA_KV_COMPACTION
 
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,

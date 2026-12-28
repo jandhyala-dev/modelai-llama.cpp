@@ -115,6 +115,11 @@ public:
         std::vector<llama_pos> logical_positions;
         std::vector<layer_storage> layers;
 
+        // Names the K, V and weights of the tokens: the store gives them a new name after every change, and never uses one twice.
+        // A copy of all the tokens has the name of its source. 0: there are none.
+        // The cache keeps the tokens in the memory of the device too, and knows by the name if it has the current ones.
+        uint64_t data_id = 0;
+
         void clear(bool data);
 
         uint32_t compacted_token_count() const;
@@ -192,6 +197,9 @@ public:
     bool set_execution(llama_seq_id seq_id, bool enabled);
     bool execution_enabled(llama_seq_id seq_id) const;
 
+    // call it after a direct change of the K, V or weights of a sequence that is in use
+    void data_changed(llama_seq_id seq_id);
+
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1) const;
     // the format of state_write(), without the state: part of llama_state_seq_compat_id()
     void state_write_layout(llama_io_write_i & io) const;
@@ -221,4 +229,6 @@ private:
 
     std::vector<llama_compacted_prefix_layer_layout> layouts;
     std::vector<sequence_state> seq_states;
+
+    uint64_t last_data_id = 0;
 };

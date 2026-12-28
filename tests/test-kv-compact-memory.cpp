@@ -1,0 +1,1237 @@
+// The memory of compacted tokens.
+//
+// Their K, V and weights are in the memory of the device next to the cells, and the graphs with them are larger than the ones
+// without: they stand in front of the cells, and weights need attention without flash attention. A compaction frees the cells that
+// it replaces, so a decode that finds out that there is no memory comes too late. This test checks for each kind of attention input
+// that
+//   1. a compaction allocates all of this memory, and no decode after it allocates anything or needs another plan for its graph,
+//      whatever is in it, also after a K-shift and for a copy of the sequence, which shares the memory. In a plan of its own, the
+//      graph of a few tokens can need more memory than the one of a whole ubatch, so all sizes take turns with and without
+//      compacted tokens. The memory of the compacted tokens is free again when they are gone;
+//   2. a compaction without enough memory fails, and leaves the sequence as it was;
+//   3. so does the load of a state, which leaves the other sequences as they were;
+//   4. a decode or encode without enough memory returns an error and changes nothing, and works as soon as there is enough;
+//   5. after each of these failures, all memory that was lost comes back at once, and not in a later decode. So it does after a decode
+//      or a reservation that failed because its graph is larger than the reserved ones;
+//   6. the weights take one row for each layer, and not one for each token of a ubatch.
+//
+// For 2 to 4, a device with memory of its own runs the same thing again and again, and each time another allocation fails: only that
+// one, or all from that one on. For 1, it also runs with buffers of a limited size, and with some layers of the model on the CPU.
+//
+// Without a model, it checks the MoE cache, which keeps experts in the part of the compute buffer that only large ubatches use: small
+// ubatches with compacted tokens need more of it than the ones without.
+//
+// usage: test-kv-compact-memory [<model>...]
+
+#include "common.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
+#include "../ggml/src/ggml-backend-impl.h"
+#include "llama-cpp.h"
+#include "llama.h"
+#include "src/llama-context.h"
+#include "src/llama-ext.h"
+#include "src/llama-kv-cache.h"
+#include "src/llama-kv-compact-utils.h"
+#include "src/llama-model.h"
+
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using bytes  = std::vector<uint8_t>;
+using logits = std::vector<float>;
+using sizes  = std::map<ggml_backend_buffer_type_t, size_t>;
+
+constexpr int n_ubatch  = 256;
+constexpr int n_seq_max = 4;   // sequence 2 is for copies. Of 31 tokens, 4 sequences can only have 28, 3 have 30 and one has all
+constexpr int n_prompt  = 600;
+constexpr int n_other   = 300; // tokens of sequence 1
+constexpr int n_live    = 8;
+constexpr int n_target  = 200; // a compaction keeps this many tokens
+constexpr int n_small   = 31;  // tokens of the largest ubatch that does not go to the device, for layers on the CPU
+
+int n_failed = 0;
+int n_checks = 0;
+
+bool check(bool cond, const std::string & msg) {
+    n_checks++;
+    if (!cond) {
+        n_failed++;
+        std::printf("  FAIL: %s\n", msg.c_str());
+    }
+    return cond;
+}
+
+// the allocations of the test device: the next n_alloc_ok work, then n_alloc_failing fail, then all work again
+int n_alloc_ok      = INT_MAX;
+int n_alloc_failing = 0;
+int n_alloc_failed  = 0; // since the last fail_alloc()
+
+size_t n_bytes      = 0; // that are allocated on the test device
+size_t n_bytes_peak = 0;
+
+size_t max_buffer_size = SIZE_MAX; // of the contexts that are created, a larger compute buffer has several parts
+
+void fail_alloc(int n_ok, int n_failing) {
+    n_alloc_ok      = n_ok;
+    n_alloc_failing = n_failing;
+    n_alloc_failed  = 0;
+}
+
+ggml_backend_buffer_t test_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    if (n_alloc_ok > 0) {
+        n_alloc_ok--;
+    } else if (n_alloc_failing > 0) {
+        n_alloc_failing--;
+        n_alloc_failed++;
+        return nullptr;
+    }
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    if (buf != nullptr) {
+        static const auto free_buffer = buf->iface.free_buffer;
+        buf->buft              = buft;
+        buf->iface.free_buffer = [](ggml_backend_buffer_t buf) {
+            n_bytes -= buf->size;
+            free_buffer(buf);
+        };
+        n_bytes += buf->size;
+        n_bytes_peak = std::max(n_bytes_peak, n_bytes);
+    }
+    return buf;
+}
+
+// The CPU as a GPU with memory of its own, which the other backends cannot read
+ggml_backend_dev_t test_device() {
+    static ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+
+    static ggml_backend_buffer_type buft = *ggml_backend_cpu_buffer_type();
+    static ggml_backend_reg         reg  = *ggml_backend_dev_backend_reg(cpu);
+    static ggml_backend_device      dev  = *cpu;
+
+    buft.device             = &dev;
+    buft.iface.get_name     = [](ggml_backend_buffer_type_t) { return "TEST"; };
+    buft.iface.alloc_buffer = test_alloc_buffer;
+    buft.iface.get_max_size = [](ggml_backend_buffer_type_t) { return max_buffer_size; };
+    buft.iface.is_host      = [](ggml_backend_buffer_type_t) { return false; };
+
+    // without the other kinds of memory that the CPU has for weights
+    reg.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) {
+        return std::string(name) == "ggml_backend_set_n_threads" ? ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cpu), name) : nullptr;
+    };
+
+    dev.reg                        = &reg;
+    dev.iface.get_name             = [](ggml_backend_dev_t) { return "TEST0"; };
+    dev.iface.get_type             = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+    dev.iface.get_props            = [](ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
+        cpu->iface.get_props(cpu, props);
+        props->name = ggml_backend_dev_name(dev);
+        props->type = GGML_BACKEND_DEVICE_TYPE_GPU;
+        props->caps = {};
+    };
+    dev.iface.init_backend         = [](ggml_backend_dev_t dev, const char *) {
+        ggml_backend_t backend = ggml_backend_dev_init(cpu, nullptr);
+        backend->device = dev;
+        return backend;
+    };
+    dev.iface.get_buffer_type      = [](ggml_backend_dev_t) { return &buft; };
+    dev.iface.get_host_buffer_type = nullptr;
+    dev.iface.buffer_from_host_ptr = nullptr;
+    dev.iface.supports_buft        = [](ggml_backend_dev_t, ggml_backend_buffer_type_t other) { return other == &buft; };
+    // of the layers on the CPU, it computes the large ubatches, as GPUs do
+    dev.iface.offload_op           = [](ggml_backend_dev_t, const ggml_tensor * op) {
+        return (op->op == GGML_OP_MUL_MAT && op->ne[1] > n_small) || (op->op == GGML_OP_MUL_MAT_ID && op->ne[2] > n_small);
+    };
+
+    return &dev;
+}
+
+// a sampler for the backend. It needs 32 MiB in each of the next *n_large graphs with outputs of its sequence
+llama_sampler_ptr make_sampler(int * n_large) {
+    static llama_sampler_i iface = {
+        /* .name              = */ [](const llama_sampler *) { return "large"; },
+        /* .accept            = */ nullptr,
+        /* .apply             = */ [](llama_sampler *, llama_token_data_array *) {},
+        /* .reset             = */ nullptr,
+        /* .clone             = */ nullptr,
+        /* .free              = */ nullptr,
+        /* .backend_init      = */ [](llama_sampler *, ggml_backend_buffer_type_t, uint32_t) { return true; },
+        /* .backend_accept    = */ nullptr,
+        /* .backend_apply     = */ [](llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, llama_sampler_data * data) {
+            ggml_tensor * first = ggml_view_1d(ctx, data->logits, 1, 0);
+            int * n_large = static_cast<int *>(smpl->ctx);
+            ggml_build_forward_expand(gf, ggml_repeat_4d(ctx, first, *n_large > 0 ? 1 << 20 : 1, 8, 1, 1));
+            *n_large -= *n_large > 0;
+        },
+        /* .backend_set_input = */ nullptr,
+        /* .backend_reset     = */ nullptr,
+        /* .copy_state        = */ nullptr,
+    };
+    llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init(&iface, n_large));
+    return chain;
+}
+
+llama_sampler_ptr make_sampler(bool large) {
+    static int n_large[] = { 0, INT_MAX };
+    return make_sampler(&n_large[large]);
+}
+
+void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+struct setup {
+    bool unified;
+    bool flash;
+    bool weights;
+    bool reclaim;
+
+    ggml_type type_k       = GGML_TYPE_F16;
+    int       n_ubatch     = ::n_ubatch;
+    int       n_seq_max    = ::n_seq_max;
+    bool      parts        = false; // a compute buffer has several parts
+    int       n_gpu_layers = -1;    // the last ones and the output, -1: all layers are on the device
+    size_t    moe_cache    = 0;     // bytes
+
+    std::string name() const {
+        return std::string(unified ? "one stream" : "one stream per sequence") + (flash ? ", flash attention" : ", no flash attention") +
+               (weights ? ", weights" : ", no weights") + (reclaim ? "" : ", no reclaim") + (parts ? ", buffers in parts" : "") +
+               (n_gpu_layers < 0 ? "" : ", " + std::to_string(n_gpu_layers) + " of the layers on the device") +
+               (n_ubatch == ::n_ubatch ? "" : ", ubatches of " + std::to_string(n_ubatch)) + (n_seq_max == ::n_seq_max ? "" : ", " + std::to_string(n_seq_max) + " sequences");
+    }
+};
+
+struct context {
+    llama_context_ptr ctx;
+
+    context(llama_model * model, const setup & s) {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = s.unified ? 2048 : s.n_seq_max == n_seq_max ? n_seq_max*2048 : s.n_seq_max*1024;
+        cparams.n_batch         = 2048;
+        cparams.n_ubatch        = s.n_ubatch;
+        cparams.n_seq_max       = s.n_seq_max;
+        cparams.type_k          = s.type_k;
+        cparams.moe_cache_size  = s.moe_cache;
+        cparams.kv_unified      = s.unified;
+        cparams.flash_attn_type = s.flash ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        cparams.no_perf         = false;
+        cparams.n_threads       = 2;
+        cparams.n_threads_batch = 2;
+        max_buffer_size = s.parts ? 4*1024*1024 : SIZE_MAX;
+        ctx.reset(llama_init_from_model(model, cparams));
+        max_buffer_size = SIZE_MAX;
+        GGML_ASSERT(ctx != nullptr);
+    }
+
+    llama_memory_t   mem() const { return llama_get_memory(ctx.get()); }
+    llama_kv_cache * kv () const { return llama_kv_compact_get_cache(ctx->get_memory()); }
+
+    sizes compute(bool host = true) const {
+        sizes res;
+        for (const auto & [buft, data] : llama_get_memory_breakdown(ctx.get())) {
+            if (host || !ggml_backend_buft_is_host(buft)) {
+                res[buft] = data.compute;
+            }
+        }
+        return res;
+    }
+
+    // of the cells and the compacted tokens, in the memory of the device or the host
+    size_t cache_size() const {
+        size_t res = 0;
+        for (const auto & [buft, data] : llama_get_memory_breakdown(ctx.get())) {
+            res += data.context;
+        }
+        return res;
+    }
+
+    // of the compacted tokens in the memory of the host
+    size_t store_size() const { return kv()->get_compacted_prefix()->total_allocated_bytes(); }
+
+    bytes save(llama_seq_id seq) const {
+        bytes res(llama_state_seq_get_size(ctx.get(), seq));
+        GGML_ASSERT(llama_state_seq_get_data(ctx.get(), res.data(), res.size(), seq) == res.size());
+        return res;
+    }
+
+    bool load(llama_seq_id seq, const bytes & state) const {
+        return llama_state_seq_set_data(ctx.get(), state.data(), state.size(), seq) == state.size();
+    }
+};
+
+// Counts the graphs that do not fit into the plan that they are given, from here on
+struct plan_counter {
+    int n = 0;
+
+    plan_counter(const context & c) {
+        ggml_backend_sched_set_realloc_callback(c.ctx->get_sched(), [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * data) {
+            static_cast<plan_counter *>(data)->n++;
+        }, this);
+    }
+    plan_counter(const plan_counter &) = delete;
+};
+
+struct part {
+    llama_seq_id seq;
+    llama_pos    pos;
+    int          n;
+    bool         all_outputs = false; // or only the last token has one
+};
+
+// the parts in one batch, returns the logits of the last token of each part
+int decode(const context & c, const std::vector<part> & parts, std::vector<logits> * res = nullptr) {
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(c.ctx.get())));
+    common_batch batch(c.ctx.get());
+    for (const part & p : parts) {
+        for (int i = 0; i < p.n; ++i) {
+            batch.add(5 + ((p.pos + i)*(7 + 2*p.seq) + 3*p.seq) % (n_vocab - 5), p.pos + i, p.seq, p.all_outputs || i == p.n - 1);
+        }
+    }
+    const int ret = llama_process(c.ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    if (ret == 0 && res != nullptr) {
+        res->clear();
+        int i_batch = -1;
+        for (const part & p : parts) {
+            i_batch += p.n;
+            const float * l = llama_get_logits_ith(c.ctx.get(), i_batch);
+            res->emplace_back(l, l + n_vocab);
+        }
+    }
+    return ret;
+}
+
+void fill(const context & c) {
+    GGML_ASSERT(decode(c, { { 0, 0, n_prompt } }) == 0);
+    GGML_ASSERT(decode(c, { { 1, 0, n_other  } }) == 0);
+}
+
+// Decodes more tokens of these sequences: nothing for that has to be allocated any more
+void check_fits(const context & c, const std::vector<llama_seq_id> & seqs, const std::string & what) {
+    fail_alloc(0, INT_MAX);
+    bool ok = true;
+    for (const llama_seq_id seq : seqs) {
+        for (const int n : { 1, 7, (int) c.ctx->n_ubatch(), 40, 1 }) {
+            ok = ok && decode(c, { { seq, llama_memory_seq_pos_max(c.mem(), seq) + 1, n } }) == 0;
+        }
+    }
+    check(ok && n_alloc_failed == 0, what + ": the decodes after it do not allocate");
+    fail_alloc(INT_MAX, 0);
+}
+
+int32_t compact(const context & c, const setup & s, llama_seq_id seq = 0, int target = n_target) {
+    llama_compact_params params = llama_compact_default_params();
+    params.method             = s.weights ? LLAMA_COMPACT_METHOD_SOLVER : LLAMA_COMPACT_METHOD_SELECT;
+    params.target_tokens      = target;
+    params.live_suffix_tokens = n_live;
+    params.reclaim            = s.reclaim;
+    return llama_kv_cache_compact(c.ctx.get(), seq, params);
+}
+
+float largest_diff = 0.0f;
+
+bool same(const std::vector<logits> & a, const std::vector<logits> & b) {
+    if (a.empty() || a.size() != b.size()) {
+        return false;
+    }
+    float diff = 0.0f, scale = 0.0f;
+    for (size_t k = 0; k < a.size(); ++k) {
+        for (size_t i = 0; i < a[k].size(); ++i) {
+            if (!std::isfinite(a[k][i]) || !std::isfinite(b[k][i])) {
+                return false;
+            }
+            diff  = std::max(diff, std::fabs(a[k][i] - b[k][i]));
+            scale = std::max(scale, std::fabs(b[k][i]));
+        }
+    }
+    largest_diff = std::max(largest_diff, diff/scale);
+    return scale > 0.0f && diff <= 3e-3f*scale;
+}
+
+size_t total(const sizes & s) {
+    size_t res = 0;
+    for (const auto & [buft, size] : s) {
+        res += size;
+    }
+    return res;
+}
+
+// Returns by how much a compaction makes the compute buffers larger.
+// On the test device, every allocation after the compaction fails
+size_t check_growth(llama_model * model, const setup & s) {
+    const std::string what = s.name();
+
+    // for this one, the memory is the one for a single sequence, and the graphs of several sequences have plans of their own
+    const bool one_seq = model->arch == LLM_ARCH_MINIMAX_01;
+
+    context c(model, s);
+    fill(c);
+
+    const sizes  size_plain  = c.compute();
+    const size_t cache_plain = c.cache_size();
+    if (!check(compact(c, s) == n_target, what + ": the compaction works")) {
+        return 0;
+    }
+    check(c.kv()->compacted_prefix_forces_non_flash() == s.weights, what + ": the weights are the ones that the method gives");
+
+    // next to the cells: the K and V of each token, and a weight for each head. The buffers are rounded up to pages
+    size_t size_device = 0;
+    for (const auto & layout : c.kv()->get_compacted_prefix()->get_layouts()) {
+        size_device += layout.n_head_kv*(ggml_row_size(layout.type_k, layout.n_embd_head_k) + ggml_row_size(layout.type_v, layout.n_embd_head_v));
+        size_device += s.weights ? sizeof(float)*model->hparams.n_head(layout.layer_id) : 0;
+    }
+    size_device *= n_target;
+    const size_t cache_more = c.cache_size() - cache_plain - c.store_size();
+    check(cache_more >= size_device && cache_more <= size_device + 128*1024, what + ": the compacted tokens take " + std::to_string(cache_more) +
+            " bytes on the device, and not " + std::to_string(size_device));
+
+    fail_alloc(0, INT_MAX);
+
+    const sizes size = c.compute();
+    plan_counter plans(c);
+    llama_pos pos0 = n_prompt, pos1 = n_other;
+
+    // the sequence alone: the plan of the compaction is good for all of this
+    bool ok = true;
+    for (const int n : { 1, 5, n_ubatch, n_ubatch + 40, 1, 1 }) {
+        ok = ok && decode(c, { { 0, pos0, n } }) == 0;
+        pos0 += n;
+    }
+    check(ok, what + ": the compacted sequence decodes");
+    check(c.compute() == size, what + ": the sequence alone does not make the buffers larger");
+    check(plans.n == 0,      what + ": the sequence alone needs no other plan");
+
+    // next to a sequence without compacted tokens
+    for (const int n : { 1, n_ubatch/2, 20, n_small/2, 1 }) {
+        ok = ok && decode(c, { { 1, pos1, n } }) == 0;
+        pos1 += n;
+        ok = ok && decode(c, { { 0, pos0, n }, { 1, pos1, n } }) == 0;
+        pos0 += n;
+        pos1 += n;
+    }
+    ok = ok && decode(c, { { 0, pos0, n_small - 11 }, { 1, pos1, 11 } }) == 0;
+    pos0 += n_small - 11;
+    pos1 += 11;
+    // taking turns
+    for (int n = 1; n <= 16; ++n) {
+        ok = ok && decode(c, { { 0, pos0, n } }) == 0 && decode(c, { { 1, pos1, n } }) == 0;
+        pos0 += n;
+        pos1 += n;
+    }
+    check(ok, what + ": both sequences decode");
+    check(c.compute() == size, what + ": another sequence does not make the buffers larger");
+    check(plans.n == 0 || one_seq, what + ": another sequence needs no other plan");
+
+    // with all sequences in one ubatch
+    static_assert(n_seq_max == 4);
+    llama_pos pos2 = 0;
+    for (const int n : { n_ubatch/4, n_small/4, 1 }) {
+        ok = ok && decode(c, { { 0, pos0, n }, { 1, pos1, n }, { 2, pos2, n }, { 3, pos2, n } }) == 0;
+        pos0 += n;
+        pos1 += n;
+        pos2 += n;
+    }
+    check(ok, what + ": all sequences decode together");
+    check(c.compute() == size, what + ": all sequences together do not make the buffers larger");
+    check(plans.n == 0 || one_seq, what + ": all sequences together need no other plan");
+    llama_memory_seq_rm(c.mem(), 2, -1, -1);
+    llama_memory_seq_rm(c.mem(), 3, -1, -1);
+
+    // other positions: the K of the compacted tokens is rotated, and needs no more room
+    if (llama_memory_can_shift(c.mem())) {
+        llama_memory_seq_add(c.mem(), 0, -1, -1, 3);
+        pos0 += 3;
+        ok = ok && decode(c, { { 0, pos0++, 1 } }) == 0;
+        check(ok, what + ": the sequence decodes after a K-shift");
+        check(c.cache_size() == cache_plain + c.store_size() + cache_more, what + ": a K-shift needs no more memory");
+    }
+
+    // a copy
+    llama_memory_seq_cp(c.mem(), 0, 2, -1, -1);
+    ok = ok && decode(c, { { 2, pos0, 1 } }) == 0 && decode(c, { { 0, pos0, 1 } }) == 0;
+    check(ok, what + ": the sequence and its copy decode");
+    check(c.cache_size() == cache_plain + c.store_size() + cache_more, what + ": a copy shares the memory on the device");
+    check(llama_memory_seq_rm(c.mem(), 0, -1, -1), what + ": the compacted sequence can be removed");
+    ok = ok && decode(c, { { 2, pos0 + 1, 1 } }) == 0;
+    check(ok, what + ": the copy decodes when the sequence is gone");
+    check(c.cache_size() == cache_plain + c.store_size() + cache_more, what + ": the copy keeps the memory");
+
+    // without the compacted tokens
+    const int n_plans = plans.n; // the graph of the K-shift has a plan too
+    check(llama_memory_seq_rm(c.mem(), 2, -1, -1), what + ": the copy can be removed");
+    for (const int n : { 1, 20, n_ubatch/2, 1 }) {
+        ok = ok && decode(c, { { 1, pos1, n } }) == 0;
+        pos1 += n;
+    }
+    check(ok, what + ": the other sequence decodes when the compacted ones are gone");
+    check(c.cache_size() == cache_plain, what + ": then the memory of the compacted tokens is free again");
+    check(c.compute() == size,             what + ": the buffers stay as large as they are");
+    check(plans.n == n_plans || one_seq, what + ": the graphs without compacted tokens still have a plan");
+    check(n_alloc_failed == 0,           what + ": nothing after the compaction allocates memory of the device");
+
+    fail_alloc(INT_MAX, 0);
+
+    return total(size) - total(size_plain);
+}
+
+// The graph joins the compacted tokens with all cells up to the last one in use, so it needs the most memory when the cache is full
+void check_full(llama_model * model, const setup & s) {
+    const std::string what = s.name() + ", until the cache is full";
+    context c(model, s);
+    fill(c);
+    GGML_ASSERT(compact(c, s) == n_target);
+
+    fail_alloc(0, INT_MAX);
+
+    const sizes size = c.compute();
+    plan_counter plans(c);
+    std::vector<std::vector<int>> turns = { { n_small, n_small + 1 }, { 1 } };
+    if (s.n_ubatch > n_small + 1) {
+        turns.insert(turns.begin(), { s.n_ubatch, s.n_ubatch });
+    }
+    int ret = 0;
+    for (const auto & ns : turns) {
+        size_t i = 0;
+        do {
+            // every other ubatch computes all of its outputs, and not only the last one
+            ret = decode(c, { { 0, llama_memory_seq_pos_max(c.mem(), 0) + 1, ns[i % ns.size()], i % 2 == 1 } });
+            i++;
+        } while (ret == 0);
+        check(i > ns.size(), what + ": there is room for ubatches of " + std::to_string(ns[0]));
+    }
+    check(ret == 1,            what + ": the compacted sequence decodes");
+    check(c.compute() == size, what + ": the buffers do not grow");
+    check(plans.n == 0,        what + ": no other plan is needed");
+    check(n_alloc_failed == 0, what + ": nothing allocates memory of the device");
+
+    fail_alloc(INT_MAX, 0);
+}
+
+// With more streams than n_small, there is no small graph for all of them, and no plan. The first small graphs without compacted tokens
+// get new ones, which are good for the next graphs
+void check_many_streams(llama_model * model, const setup & s) {
+    const std::string what = s.name();
+    context c(model, s);
+    fill(c);
+    check(compact(c, s) == n_target, what + ": the compaction works");
+
+    plan_counter plans(c);
+    bool ok = true;
+    for (int i = 0; i < 4; ++i) {
+        ok = ok && decode(c, { { 0, n_prompt + i, 1 } }) == 0;
+    }
+    check(ok && plans.n == 0, what + ": the compacted sequence needs no other plan");
+    int n_plans = 0;
+    for (int i = 0; i < 8; ++i) {
+        n_plans = i == 4 ? plans.n : n_plans;
+        ok = ok && decode(c, { { 1, n_other + i, 1 } }) == 0 && decode(c, { { 2, i, 1 } }) == 0;
+    }
+    check(ok && n_plans > 0 && plans.n == n_plans, what + ": the graphs of two other sequences need " + std::to_string(plans.n - n_plans) +
+            " new plans after " + std::to_string(n_plans));
+}
+
+// A ubatch with a single sequence can need the most memory (MiniMax-01, Kimi Linear), so the reserved graph is one of these. With one
+// stream per sequence it has all streams, and each of them has as many tokens: for 3 streams there have to be more than n_ubatch
+void check_three_streams(llama_model * model, bool flash) {
+    setup s = { /*.unified =*/ false, flash, /*.weights =*/ false, /*.reclaim =*/ true };
+    s.n_seq_max = 3;
+    const std::string what = s.name();
+    context c(model, s);
+
+    const auto alone = [&](llama_seq_id seq, const std::string & when) {
+        const sizes size = c.compute();
+        plan_counter plans(c);
+        bool ok = true;
+        for (const int n : { n_ubatch, 1 }) {
+            ok = ok && decode(c, { { seq, llama_memory_seq_pos_max(c.mem(), seq) + 1, n } }) == 0;
+        }
+        check(ok && plans.n == 0 && c.compute() == size, what + when + ": a sequence alone needs no other plan and no more memory");
+    };
+    alone(0, "");
+    alone(1, "");
+    if (!c.kv()->supports_compaction()) {
+        return;
+    }
+    check(decode(c, { { 0, n_ubatch + 1, n_prompt - n_ubatch - 1 } }) == 0 && compact(c, s) == n_target, what + ": the compaction works");
+    alone(0, ", after a compaction");
+    alone(1, ", after a compaction of another one");
+}
+
+// Two compacted sequences, with different numbers of tokens or weights in different layers: the graphs of both have memory
+void check_two(llama_model * model, const setup & s) {
+    struct { int target[2]; bool weights[2]; } cases[] = {
+        { { 100, 250 }, { false, false } },
+        { { 250, 100 }, { false, false } },
+        { { 100, 250 }, { true,  true  } },
+        { { 200, 200 }, { true,  false } },
+        { { 200, 200 }, { false, true  } },
+    };
+    for (const auto & t : cases) {
+        const std::string what = s.name() + ", " + std::to_string(t.target[0]) + (t.weights[0] ? " (weights)" : "") + " and " +
+                std::to_string(t.target[1]) + (t.weights[1] ? " (weights)" : "") + " compacted tokens";
+        context c(model, s);
+        fill(c);
+        for (const llama_seq_id seq : { 0, 1 }) {
+            setup s_seq = s;
+            s_seq.weights = t.weights[seq];
+            check(compact(c, s_seq, seq, t.target[seq]) == t.target[seq], what + ": the compactions work");
+        }
+
+        fail_alloc(0, INT_MAX);
+
+        const sizes size = c.compute();
+        plan_counter plans(c);
+        llama_pos pos[2] = { n_prompt, n_other };
+        bool ok = true;
+        for (const int n : { 1, 2, 3, 5, 8, 13, n_ubatch, 40, 1 }) {
+            for (const llama_seq_id seq : { 0, 1, 1, 0 }) {
+                ok = ok && decode(c, { { seq, pos[seq], n } }) == 0;
+                pos[seq] += n;
+            }
+            ok = ok && decode(c, { { 0, pos[0], 1 }, { 1, pos[1], 1 } }) == 0;
+            pos[0]++;
+            pos[1]++;
+        }
+        check(ok, what + ": both sequences decode");
+        check(c.compute() == size, what + ": they do not make the buffers larger");
+        check(plans.n == 0,        what + ": they need no other plan");
+        check(n_alloc_failed == 0, what + ": nothing after the compactions allocates memory of the device");
+
+        fail_alloc(INT_MAX, 0);
+    }
+}
+
+// A setting that changes the graphs gives the context a new scheduler, which has plans and memory for compacted tokens from the start
+void check_setting(llama_model * model, const setup & s) {
+    for (const bool sampler : { false, true }) {
+        const std::string what = s.name() + ": " + (sampler ? "a sampler for a compacted sequence" : "embeddings of compacted sequences");
+        llama_sampler_ptr smpl = make_sampler(/*large =*/ false); // more nodes, and no memory
+        context c(model, s);
+        fill(c);
+        for (const llama_seq_id seq : { 0, 1 }) {
+            GGML_ASSERT(compact(c, s, seq) == n_target);
+        }
+        if (sampler) {
+            GGML_ASSERT(llama_set_sampler(c.ctx.get(), 1, smpl.get()));
+        } else {
+            llama_set_embeddings(c.ctx.get(), true);
+        }
+
+        // the first decode reserves all graphs again
+        plan_counter plans(c);
+        check(decode(c, { { 1, llama_memory_seq_pos_max(c.mem(), 1) + 1, 1 } }) == 0, what + " work");
+        check_fits(c, { 1 }, what);
+        check(plans.n == 0, what + " need no other plan");
+        if (!sampler) {
+            check_fits(c, { 0 }, what);
+            check(plans.n == 0, what + " need no other plan for the first one either");
+        }
+    }
+}
+
+// The state of a sequence replaces another one with other compacted tokens: they can take the memory of the old ones, if that fits
+void check_replace(llama_model * model, const setup & s) {
+    struct kind {
+        int  target;
+        bool weights;
+
+        bytes               state = {};
+        std::vector<logits> ref   = {};
+    };
+    std::vector<kind> kinds = { { 250, false }, { 200, false }, { 200, true } };
+    const auto next = [](const context & c, std::vector<logits> * res) {
+        return decode(c, { { 0, llama_memory_seq_pos_max(c.mem(), 0) + 1, 3 } }, res) == 0;
+    };
+    for (kind & k : kinds) {
+        setup s_kind = s;
+        s_kind.weights = k.weights;
+        context c(model, s);
+        fill(c);
+        GGML_ASSERT(compact(c, s_kind, 0, k.target) == k.target);
+        k.state = c.save(0);
+        GGML_ASSERT(next(c, &k.ref));
+    }
+    for (const kind & from : kinds) {
+        for (const kind & to : kinds) {
+            const auto name = [](const kind & k) { return std::to_string(k.target) + " compacted tokens" + (k.weights ? " with weights" : ""); };
+            const std::string what = s.name() + ": a state with " + name(to) + " after one with " + name(from);
+
+            context c(model, s);
+            std::vector<logits> res;
+            check(c.load(0, from.state) && next(c, &res) && same(res, from.ref), what + ": the first one works");
+
+            n_bytes_peak = n_bytes;
+            const size_t n_bytes_before = n_bytes;
+            check(c.load(0, to.state) && next(c, &res) && same(res, to.ref), what + " works");
+            check(n_bytes_peak == n_bytes_before || to.target > from.target || to.weights > from.weights, what + " takes no more memory");
+        }
+    }
+}
+
+// A graph is used again as long as its compacted tokens are the same, and gives the logits of a new one
+void check_reuse(llama_model * model, const setup & s) {
+    const std::string what = s.name();
+
+    const auto run = [&](bool reuse, std::vector<logits> & out) {
+        set_env("LLAMA_GRAPH_REUSE_DISABLE", reuse ? "0" : "1");
+        context c(model, s);
+        set_env("LLAMA_GRAPH_REUSE_DISABLE", "0");
+        fill(c);
+        GGML_ASSERT(compact(c, s) == n_target);
+        llama_memory_seq_cp(c.mem(), 0, 2, -1, -1);
+
+        std::vector<logits> res;
+        const auto next = [&](llama_seq_id seq) {
+            GGML_ASSERT(decode(c, { { seq, llama_memory_seq_pos_max(c.mem(), seq) + 1, 1 } }, &res) == 0);
+            out.push_back(res[0]);
+        };
+        llama_perf_context_reset(c.ctx.get());
+        for (int i = 0; i < 6; ++i) {
+            next(0);
+        }
+        const int n_reused = llama_perf_context(c.ctx.get()).n_reused;
+
+        // the copy has other tokens after these, the third sequence has no compacted ones
+        for (const llama_seq_id seq : { 2, 2, 0, 2, 0, 0, 1, 1, 0, 1, 2 }) {
+            next(seq);
+        }
+        // other compacted tokens, as many as before
+        if (llama_memory_can_shift(c.mem())) {
+            llama_memory_seq_add(c.mem(), 0, -1, -1, 5);
+            next(0);
+            next(2);
+            next(0);
+        }
+        return n_reused;
+    };
+
+    std::vector<logits> with, without;
+    const int n_with    = run(true,  with);
+    const int n_without = run(false, without);
+    check(n_with >= 4 && n_without == 0, what + ": " + std::to_string(n_with) + " of 6 graphs were used again");
+    check(same(with, without), what + ": a graph that is used again gives other logits");
+}
+
+std::string failures; // how many allocations each kind of operation has
+
+// Runs op() in a new context for each of its allocations, which fails: only that one, or all from that one on. op() returns if it
+// worked. after() checks what a failure has left. In the second case the memory is still missing then, and after() gives it back
+void for_each_allocation(
+        llama_model * model, const setup & s, const std::string & what,
+        const std::function<void(const context &)> & before,
+        const std::function<bool(const context &)> & op,
+        const std::function<void(const context &, bool)> & after) {
+    int n = 0;
+    for (bool any = true; any && n < 100; ++n) {
+        for (const bool all : { false, true }) {
+            context c(model, s);
+            before(c);
+
+            fail_alloc(n, all ? INT_MAX : 1);
+            const bool ok = op(c);
+            any = n_alloc_failed > 0;
+            if (!any) {
+                check(ok, what + " works when no allocation fails");
+            } else if (check(!ok, what + " fails without its allocation " + std::to_string(n))) {
+                if (!all) {
+                    fail_alloc(INT_MAX, 0);
+                }
+                after(c, all);
+            }
+            fail_alloc(INT_MAX, 0);
+        }
+    }
+    check(n > 1 && n < 100, what + " allocates memory of the device");
+    failures += " " + std::to_string(n - 1);
+}
+
+// the next tokens of a sequence
+int next(const context & c, llama_seq_id seq, std::vector<logits> * res) {
+    return decode(c, { { seq, llama_memory_seq_pos_max(c.mem(), seq) + 1, 3 } }, res);
+}
+
+// as long as there is not enough memory, that works or changes nothing
+void decode_again(const context & c, llama_seq_id seq, const std::vector<logits> & ref, const std::string & name) {
+    std::vector<logits> res;
+    const llama_pos pos = llama_memory_seq_pos_max(c.mem(), seq);
+    const int ret = next(c, seq, &res);
+    fail_alloc(INT_MAX, 0);
+    if (ret != 0) {
+        check(ret < -1 && llama_memory_seq_pos_max(c.mem(), seq) == pos, name + ": a decode without memory returns an error and changes nothing");
+        check(next(c, seq, &res) == 0, name + ": the decode works when there is memory");
+    }
+    check(same(res, ref), name + ": the decode gives the logits of the reference");
+    check_fits(c, { 0, 1 }, name);
+}
+
+// a decode of sequence 0 that has to allocate
+void check_decode(llama_model * model, const setup & s, const std::string & name, const std::function<void(const context &)> & before) {
+    std::vector<logits> ref, res;
+    {
+        context c(model, s);
+        before(c);
+        GGML_ASSERT(next(c, 0, &ref) == 0);
+    }
+    llama_pos pos = -1;
+    const auto op = [&](const context & c) {
+        pos = llama_memory_seq_pos_max(c.mem(), 0);
+        return next(c, 0, &res) == 0;
+    };
+    for_each_allocation(model, s, name, before, op, [&](const context & c, bool) {
+        check(llama_memory_seq_pos_max(c.mem(), 0) == pos, name + " that fails changes nothing");
+        decode_again(c, 0, ref, name + " that fails");
+    });
+}
+
+void check_no_memory(llama_model * model, const setup & s) {
+    const std::string what = s.name();
+
+    const auto fill_and_compact = [&](const context & c) {
+        fill(c);
+        GGML_ASSERT(compact(c, s) == n_target);
+    };
+    constexpr llama_pos pos_cut = n_target/2; // behind it are compacted tokens and cells
+    const auto cut = [&](const context & c) {
+        fill_and_compact(c);
+        return llama_memory_seq_rm(c.mem(), 0, pos_cut, -1);
+    };
+
+    // the references
+    std::vector<logits> ref_plain, ref_other, ref_compacted;
+    bytes state_0, state_1, compacted, compacted_all;
+    bool can_cut = false;
+    {
+        context c(model, s);
+        fill(c);
+        state_0 = c.save(0);
+        state_1 = c.save(1);
+        GGML_ASSERT(next(c, 0, &ref_plain) == 0 && next(c, 1, &ref_other) == 0);
+    }
+    {
+        context c(model, s);
+        fill_and_compact(c);
+        compacted = c.save(0);
+        compacted_all.resize(llama_state_get_size(c.ctx.get()));
+        GGML_ASSERT(llama_state_get_data(c.ctx.get(), compacted_all.data(), compacted_all.size()) == compacted_all.size());
+        GGML_ASSERT(next(c, 0, &ref_compacted) == 0);
+    }
+    {
+        context c(model, s);
+        can_cut = cut(c); // a recurrent state cannot
+    }
+
+    {
+        const std::string name = what + ": a compaction";
+        for_each_allocation(model, s, name, fill, [&](const context & c) { return compact(c, s) == n_target; }, [&](const context & c, bool all) {
+            check(!c.kv()->compacted_prefix_enabled(0), name + " that fails leaves no compacted tokens");
+            if (all) {
+                decode_again(c, 0, ref_plain, name + " that fails");
+                return;
+            }
+            check_fits(c, { 2 }, name + " that fails");
+            GGML_ASSERT(llama_memory_seq_rm(c.mem(), 2, -1, -1));
+            check(c.save(0) == state_0 && c.save(1) == state_1, name + " that fails leaves the sequences as they were");
+            check(compact(c, s) == n_target, name + " works after one that failed");
+            decode_again(c, 0, ref_compacted, name + " after one that failed");
+        });
+    }
+    {
+        const std::string name = what + ": the load of a state";
+        for_each_allocation(model, s, name, fill, [&](const context & c) { return c.load(0, compacted); }, [&](const context & c, bool all) {
+            check(!c.kv()->compacted_prefix_enabled(0) && llama_memory_seq_pos_max(c.mem(), 0) == -1, name + " that fails leaves nothing of it");
+            if (all) {
+                decode_again(c, 1, ref_other, name + " that fails");
+                return;
+            }
+            check(c.save(1) == state_1, name + " that fails leaves the other sequence as it was");
+            check(c.load(0, compacted), name + " works after one that failed");
+            decode_again(c, 0, ref_compacted, name + " after one that failed");
+        });
+    }
+    {
+        const std::string name = what + ": the load of a context";
+        const auto load = [&](const context & c) {
+            return llama_state_set_data(c.ctx.get(), compacted_all.data(), compacted_all.size()) == compacted_all.size();
+        };
+        for_each_allocation(model, s, name, fill, load, [&](const context & c, bool) {
+            check(llama_memory_seq_pos_max(c.mem(), 0) == -1 && llama_memory_seq_pos_max(c.mem(), 1) == -1, name + " that fails leaves it empty");
+            fail_alloc(INT_MAX, 0);
+            check(load(c), name + " works after one that failed");
+            decode_again(c, 0, ref_compacted, name + " after one that failed");
+        });
+    }
+
+    // a decode that has to allocate: with larger graphs, and with other compacted tokens
+    std::vector<llama_sampler_ptr> samplers; // each one works for a single context
+    for (const bool compacted : { true, false }) {
+        check_decode(model, s, what + (compacted ? "" : ", no compacted tokens") + ": a decode after a new sampler", [&](const context & c) {
+            compacted ? fill_and_compact(c) : fill(c);
+            samplers.push_back(make_sampler(/*large =*/ true));
+            GGML_ASSERT(llama_set_sampler(c.ctx.get(), 2, samplers.back().get()));
+        });
+    }
+    if (can_cut) {
+        check_decode(model, s, what + ": a decode with fewer compacted tokens", [&](const context & c) { cut(c); });
+    }
+}
+
+// A decode that needs more memory than was reserved, and does not get it, leaves no compute buffer. The next graph gets one of its own
+// size, and the plans that were saved are for a larger one.
+// With a K-shift before the decode, the reservation after the shift needs the memory. If a second try works, so does the decode, and
+// there is a buffer for everything that follows. The decode alone does not reserve that much: it can be a small one
+void check_grow(llama_model * model, const setup & s) {
+    struct failure {
+        std::string what;
+        bool        shift;   // a K-shift before the decode
+        int         n_large; // graphs that need more memory
+        int         n_fail;  // allocations that fail
+        bool        ok;      // the decode works
+    };
+    const std::vector<failure> failures = {
+        { "no failure",                                                       false, 0,       0,       true  },
+        { "a decode fails once",                                              false, INT_MAX, 1,       false },
+        { "a decode fails",                                                   false, INT_MAX, INT_MAX, false },
+        { "a reservation after a K-shift fails",                              true,  INT_MAX, INT_MAX, false },
+        { "a reservation after a K-shift fails once",                         true,  INT_MAX, 1,       true  },
+        { "a reservation after a K-shift fails once, before a small decode",  true,  1,       1,       true  },
+    };
+
+    std::vector<std::vector<logits>> ref;
+    for (const failure & cur : failures) {
+        const std::string name = s.name() + ", more memory than was reserved, " + cur.what;
+
+        int n_large = 0;
+        llama_sampler_ptr smpl = make_sampler(&n_large);
+        context c(model, s);
+        if (cur.shift && !llama_memory_can_shift(c.mem())) {
+            continue;
+        }
+        fill(c);
+        GGML_ASSERT(compact(c, s) == n_target);
+        GGML_ASSERT(llama_set_sampler(c.ctx.get(), 1, smpl.get()));
+        GGML_ASSERT(next(c, 1, nullptr) == 0);
+
+        if (cur.n_fail > 0) {
+            const llama_pos pos = llama_memory_seq_pos_max(c.mem(), 0);
+            if (cur.shift) {
+                llama_memory_seq_add(c.mem(), 1, -1, -1, 7);
+            }
+            n_large = cur.n_large;
+            fail_alloc(0, cur.n_fail);
+            const int ret = decode(c, { { 1, llama_memory_seq_pos_max(c.mem(), 1) + 1, 1 } });
+            check(n_alloc_failed > 0,                          name + ": an allocation fails");
+            check(cur.ok ? ret == 0 : ret < -1,                name + ": the decode returns " + (cur.ok ? "0" : "an error"));
+            check(llama_memory_seq_pos_max(c.mem(), 0) == pos, name + ": the other sequence is as it was");
+            n_large = 0;
+        }
+
+        // after a decode that worked there is a buffer for all of them, else the next one makes it
+        fail_alloc(cur.ok ? 0 : INT_MAX, cur.ok ? INT_MAX : 0);
+
+        // the small graphs first, with and without compacted tokens
+        std::vector<std::vector<logits>> all;
+        bool ok = true;
+        for (const int n : { 1, s.n_ubatch, 40, 1 }) {
+            all.emplace_back();
+            ok = ok && decode(c, { { 0, llama_memory_seq_pos_max(c.mem(), 0) + 1, n } }, &all.back()) == 0;
+            // of sequence 2, which is empty: a recurrent state cannot go back after a decode that failed
+            ok = ok && decode(c, { { 2, llama_memory_seq_pos_max(c.mem(), 2) + 1, n } }) == 0;
+        }
+        check(ok && n_alloc_failed == 0, name + ": the next decodes work" + (cur.ok ? ", and do not allocate" : ""));
+        if (ref.empty()) {
+            ref = all;
+        }
+        bool ok_logits = ok;
+        for (size_t i = 0; ok_logits && i < all.size(); ++i) {
+            ok_logits = same(all[i], ref[i]);
+        }
+        check(ok_logits, name + ": the next decodes give the logits of the reference");
+        check_fits(c, { 0, 2 }, name);
+    }
+}
+
+// The K-shift of quantized cells needs their K in full precision. If it fails, a decode must not go on with the old positions
+void check_shift(llama_model * model, bool unified) {
+    setup s = { unified, /*.flash =*/ true, /*.weights =*/ false, /*.reclaim =*/ true };
+    s.type_k   = GGML_TYPE_Q8_0;
+    s.n_ubatch = 16; // small graphs
+    if (model->hparams.rope_type == LLAMA_ROPE_TYPE_NONE || !llama_memory_can_shift(context(model, s).mem())) {
+        return; // the K do not depend on the position, or stay where they are
+    }
+    const std::string name = s.name() + ", quantized K: a decode after a K-shift";
+    const auto shift = [&](const context & c) {
+        fill(c);
+        llama_memory_seq_add(c.mem(), 0, -1, -1, 7);
+    };
+    check_decode(model, s, name, shift);
+
+    // without its cells, the shift is not tried again
+    context c(model, s);
+    shift(c);
+    fail_alloc(0, 1);
+    check(decode(c, { { 0, n_prompt + 7, 1 } }) != 0, name + " fails without memory");
+    fail_alloc(INT_MAX, 0);
+    llama_memory_clear(c.mem(), true);
+    check(decode(c, { { 0, 0, 1 } }) == 0, name + " that fails, and a clear: a decode works");
+    check_fits(c, { 0, 1 }, name + " that fails, and a clear");
+}
+
+// A model with large experts, which are on the CPU
+llama_model_ptr make_moe_model(ggml_backend_dev_t * devices) {
+    gguf_context_ptr meta(gguf_init_empty());
+    const auto key = [](const char * name) { return std::string("qwen3moe.") + name; };
+    const auto u32 = [&](const char * name, uint32_t value) { gguf_set_val_u32(meta.get(), key(name).c_str(), value); };
+    gguf_set_val_str(meta.get(), "general.architecture", "qwen3moe");
+    gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "none");
+    u32("vocab_size",                 128);
+    u32("context_length",             4096);
+    u32("embedding_length",           128);
+    u32("feed_forward_length",        192);
+    u32("block_count",                4);
+    u32("attention.head_count",       8);
+    u32("attention.head_count_kv",    8);
+    u32("attention.key_length",       64);
+    u32("attention.value_length",     64);
+    u32("expert_feed_forward_length", 192);
+    u32("expert_count",               64);
+    u32("expert_used_count",          2);
+    gguf_set_val_f32(meta.get(), key("attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+
+    const auto set_data = [](ggml_tensor * t, void *) {
+        std::mt19937 rng(std::hash<std::string>{}(t->name));
+        std::normal_distribution<float> normal(0.0f, 0.1f);
+        std::vector<float> data(ggml_nelements(t));
+        for (float & x : data) {
+            x = normal(rng);
+        }
+        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+    };
+    const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
+    llama_model_params mparams = llama_model_default_params();
+    mparams.devices               = devices;
+    mparams.tensor_buft_overrides = overrides;
+    return llama_model_ptr(llama_model_init_from_user(meta.get(), set_data, nullptr, mparams));
+}
+
+int n_banks_moved = 0; // warnings of the MoE cache
+
+// The MoE cache takes what the small ubatches leave of the compute buffer. The large ones need most of it for the experts that they
+// copy to the device, so they do not need more with compacted tokens. The small ones do
+void check_moe_cache(llama_model * model, const setup & s) {
+    const std::string what = s.name() + ", MoE cache";
+    n_banks_moved = 0;
+
+    std::vector<logits> ref;
+    for (const bool cache : { false, true }) {
+        setup s_cache = s;
+        s_cache.moe_cache = cache ? 6*1024*1024 : 0; // 20 experts
+        context c(model, s_cache);
+        const auto info = llama_test_get_moe_cache_borrow_info(c.ctx.get(), test_device());
+        if (cache && !check(info.n_layers > 0 && info.n_tokens == n_small, what + " uses the compute buffer")) {
+            return;
+        }
+
+        fill(c);
+        std::vector<logits> all, res;
+        const auto next = [&](std::vector<llama_seq_id> seqs, int n) {
+            std::vector<part> parts;
+            for (const llama_seq_id seq : seqs) {
+                parts.push_back({ seq, llama_memory_seq_pos_max(c.mem(), seq) + 1, n });
+            }
+            if (decode(c, parts, &res) != 0) {
+                return false;
+            }
+            all.insert(all.end(), res.begin(), res.end());
+            return true;
+        };
+        bool ok = next({ 0 }, 1) && next({ 1 }, 3) && next({ 0 }, 2);
+        ok = ok && compact(c, s) == n_target;
+
+        fail_alloc(0, INT_MAX);
+        for (const int n : { 1, 1, 2, n_small/2, n_small, 1, s.n_ubatch, 1, n_small, 1 }) {
+            ok = ok && next({ 0 }, n) && next({ 1 }, n) && next({ 0 }, 1) && (n > n_small/2 || next({ 0, 1 }, n));
+        }
+        // the graph joins the compacted tokens with all cells up to the last one in use, so until the cache is full
+        for (const int n : { s.n_ubatch, n_small, 1 }) {
+            while (ok && next({ 0 }, n)) {}
+        }
+        check(ok && n_alloc_failed == 0, what + (cache ? "" : " off") + ": nothing after the compaction allocates memory of the device");
+        fail_alloc(INT_MAX, 0);
+
+        if (cache) {
+            check(same(all, ref), what + " changes no logits");
+            check(n_banks_moved == 0, what + ": the experts in the compute buffer moved, and no large ubatch or compaction was the reason");
+        } else {
+            ref = all;
+        }
+    }
+}
+
+// an encode that has to allocate
+void check_encode(llama_model * model) {
+    const setup s = { /*.unified =*/ true, /*.flash =*/ true, /*.weights =*/ false, /*.reclaim =*/ false };
+    context c(model, s);
+
+    const auto encode = [&](int n) {
+        common_batch batch(c.ctx.get());
+        for (int i = 0; i < n; ++i) {
+            batch.add(5 + i, i, 0, true);
+        }
+        return llama_process(c.ctx.get(), LLAMA_PROCESS_TYPE_ENCODE, batch.get());
+    };
+    check(encode(8) == 0, "an encode works");
+
+    llama_sampler_ptr sampler = make_sampler(/*large =*/ true);
+    GGML_ASSERT(llama_set_sampler(c.ctx.get(), 0, sampler.get()));
+    fail_alloc(0, INT_MAX);
+    check(encode(8) < -1 && n_alloc_failed > 0, "an encode without memory returns an error");
+    fail_alloc(INT_MAX, 0);
+    check(encode(8) == 0, "the encode works when there is memory");
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    llama_backend_init();
+    llama_log_set([](ggml_log_level, const char * text, void *) { // the failures log errors
+        n_banks_moved += std::string(text).find("the MoE cache banks moved") != std::string::npos;
+    }, nullptr);
+
+    ggml_backend_dev_t test_devices[] = { test_device(), nullptr };
+
+    // where a backend for BLAS takes the large ubatches of the layers on the CPU, they do not go to the device
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+            dev->iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor *) { return false; };
+        }
+    }
+
+    if (argc < 2) {
+        llama_model_ptr model = make_moe_model(test_devices);
+        GGML_ASSERT(model);
+        for (const bool unified : { true, false }) {
+            for (const bool flash : { true, false }) {
+                for (const bool weights : { false, true }) {
+                    check_moe_cache(model.get(), { unified, flash, weights, /*.reclaim =*/ true });
+                }
+            }
+        }
+        std::printf("  %d checks, %d failed\n", n_checks, n_failed);
+    }
+
+    for (int i = 1; i < argc; ++i) {
+        llama_model_params mparams = llama_model_default_params();
+        llama_model_ptr model(llama_model_load_from_file(argv[i], mparams));
+        mparams.devices = test_devices;
+        llama_model_ptr model_test(llama_model_load_from_file(argv[i], mparams));
+        // The devices take over large ubatches of the layers on the CPU, but not the outputs of the last layer if they are few
+        llama_model_ptr models_part[3]; // by n_gpu_layers
+        for (const int n : { 1, 2 }) {
+            mparams.n_gpu_layers = n;
+            models_part[n].reset(llama_model_load_from_file(argv[i], mparams));
+        }
+        if (!model || !model_test || !models_part[1] || !models_part[2]) {
+            std::fprintf(stderr, "failed to load %s\n", argv[i]);
+            return 1;
+        }
+        std::printf("%s\n", argv[i]);
+        n_checks = 0;
+        largest_diff = 0.0f;
+        failures.clear();
+        const int n_failed_before = n_failed;
+
+        if (!model->hparams.causal_attn) { // for encodes, it cannot be compacted
+            check_encode(model_test.get());
+            std::printf("  %d checks, %d failed\n", n_checks, n_failed - n_failed_before);
+            continue;
+        }
+        for (const bool flash : { true, false }) {
+            check_three_streams(model_test.get(), flash);
+            check_three_streams(model.get(),      flash); // can have operations that the test device lacks, for Kimi Linear a fused one
+        }
+        if (!context(model.get(), { true, true, false, true }).kv()->supports_compaction()) {
+            std::printf("  %d checks, %d failed, cannot be compacted\n", n_checks, n_failed - n_failed_before);
+            continue;
+        }
+
+        for (const bool unified : { true, false }) {
+            for (llama_model * m : { model.get(), model_test.get() }) {
+                size_t growth[2][2];
+                for (const bool flash : { true, false }) {
+                    for (const bool weights : { false, true }) {
+                        const setup s = { unified, flash, weights, /*.reclaim =*/ true };
+                        growth[flash][weights] = check_growth(m, s);
+                        check(growth[flash][weights] > 0, s.name() + ": the graphs with compacted tokens need more memory");
+                        check_reuse(m, s);
+                    }
+                }
+                // KQ has a row for each token and head, and the weights have one for each head
+                const size_t size_kq = sizeof(float)*n_target*n_ubatch*m->hparams.n_head();
+                std::printf("  %s, %s: %.2f MiB more after a compaction, %.2f MiB with weights, one row for each token would be %.2f MiB\n",
+                        unified ? "one stream" : "one stream per sequence", m == model.get() ? "default device" : "test device",
+                        growth[false][false]/1024.0/1024.0, growth[false][true]/1024.0/1024.0, size_kq/1024.0/1024.0);
+                // a GPU that can add but not compute a softmax gets the logits only to add the weights, which takes more memory
+                check(m == model.get() || growth[false][true] <= growth[false][false] + size_kq/4, "the weights take one row for each layer");
+            }
+            for (const bool flash : { true, false }) {
+                setup s = { unified, flash, /*.weights =*/ false, /*.reclaim =*/ true };
+                s.parts = flash == unified;
+                check_two(model_test.get(), s);
+                s.parts = true;
+                for (const bool weights : { false, true }) {
+                    s.weights = weights;
+                    check_growth(model_test.get(), s);
+                }
+                s.parts = false;
+                for (const bool weights : { false, true }) {
+                    s.weights = weights;
+                    check_setting(model_test.get(), s);
+                    check_full   (model_test.get(), s);
+                }
+                check_replace(model_test.get(), s);
+                check_grow   (model_test.get(), s);
+                // half of the combinations: every pair of two settings is there
+                for (const bool weights : { false, true }) {
+                    s.weights      = weights;
+                    s.n_gpu_layers = flash == weights ? 1 : 2;
+                    for (const int n_ubatch : { ::n_ubatch, n_small + 1 }) {
+                        s.n_ubatch = n_ubatch;
+                        check_growth(models_part[s.n_gpu_layers].get(), s);
+                        check_full  (models_part[s.n_gpu_layers].get(), s);
+                    }
+                }
+                check_no_memory(model_test.get(), { unified, flash, /*.weights =*/ flash == unified, /*.reclaim =*/ flash });
+                if (!unified) {
+                    setup s_many = { unified, flash, /*.weights =*/ flash, /*.reclaim =*/ true };
+                    s_many.n_gpu_layers = 1;
+                    s_many.n_seq_max    = n_small + 9;
+                    check_many_streams(models_part[1].get(), s_many);
+                }
+            }
+            check_shift(model_test.get(), unified);
+        }
+        std::printf("  allocations that failed, for each operation:%s\n", failures.c_str());
+        std::printf("  %d checks, %d failed, logits off by up to %.1e of the largest one\n", n_checks, n_failed - n_failed_before, largest_diff);
+    }
+
+    llama_backend_free();
+
+    std::printf("%s\n", n_failed == 0 ? "PASSED" : "FAILED");
+    return n_failed == 0 ? 0 : 1;
+}
