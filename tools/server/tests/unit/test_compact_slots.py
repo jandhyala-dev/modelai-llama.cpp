@@ -528,3 +528,21 @@ def test_decisions_and_compacted_slots():
                 n += 1
             assert chat.result()["tokens"] == reference
         assert n_compacted(0) > 0
+
+
+@pytest.mark.parametrize("model,reason", [("mamba2-dense", "no_kv_cache"), ("deepseek32-moe", "no_kv_cache"), ("deepseek2-moe", "k_only_cache")])
+def test_model_that_cannot_be_compacted(model: str, reason: str):
+    """It is no fault of the server (500, try again), the answer says that and why, and the conversation goes on."""
+    global server
+    server.model_hf_repo = server.model_hf_file = None
+    server.model_file = generated_model(f"{model}.gguf")
+    server.n_ctx, server.n_slots = 256, 1
+    server.start()
+    prompt = [5 + (i * 7) % 110 for i in range(100)]
+    complete(prompt, n_predict=1)
+    res = server.make_request("POST", "/compact", data={"id_slot": 0, "ratio": 2.0})
+    assert res.status_code == 501, res.body
+    assert res.body["error"]["type"] == "not_supported_error"
+    assert res.body["error"]["message"] == f"Compaction not supported: {reason}"
+    assert server.make_request("GET", "/props").body["modelai"]["capabilities"]["compacted_prefix"]["available"] is False
+    assert complete(prompt + [7] * 10, n_predict=1)["timings"]["cache_n"] >= len(prompt)

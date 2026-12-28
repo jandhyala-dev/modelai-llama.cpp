@@ -4302,7 +4302,8 @@ private:
                     auto * kv = get_kv_cache_base_mut(ctx_tgt);
                     if (kv == nullptr) {
                         clear_pending();
-                        send_error(task, "No KV cache available", ERROR_TYPE_SERVER);
+                        // a memory without attention, or one of the kinds that the compaction does not know
+                        send_error(task, "Compaction not supported: no_kv_cache", ERROR_TYPE_NOT_SUPPORTED);
                         break;
                     }
                     if (!kv->supports_compaction()) {
