@@ -14,7 +14,8 @@
     "truncated",
     "stop_type",
     "timings",
-    "tokens"
+    "tokens",
+    "modelai"
   ],
   "properties": {
     "content":          { "type": "string" },
@@ -42,6 +43,14 @@
       "properties": {
         "prompt_n":    { "type": "integer" },
         "predicted_n": { "type": "integer" }
+      }
+    },
+    "modelai": {
+      "type": "object",
+      "required": ["id_slot", "slot_revision"],
+      "properties": {
+        "id_slot":       { "type": "integer" },
+        "slot_revision": { "type": "string" }
       }
     }
   }

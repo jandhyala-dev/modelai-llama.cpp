@@ -222,8 +222,8 @@ def test_compact_negative_slot_returns_400():
 # ---------------------------------------------------------------------------
 
 def test_chat_completion_omits_id_slot():
-    """/v1/chat/completions keeps id_slot internal (m-18): it appears only in verbose output,
-    as in snapshots/chat_completion.json; /completion and /compact report it."""
+    """/v1/chat/completions has no id_slot of its own (m-18), only in the modelai block (and in verbose output), as in
+    snapshots/chat_completion.json; /completion and /compact report it."""
     global server
     server.start()
     res = server.make_request("POST", "/v1/chat/completions", data={
@@ -231,7 +231,8 @@ def test_chat_completion_omits_id_slot():
         "max_tokens": 4,
     })
     assert res.status_code == 200
-    assert "id_slot" not in res.body, "id_slot is internal to the OpenAI-compatible response"
+    assert "id_slot" not in res.body, "id_slot is not a field of the OpenAI-compatible response"
+    assert isinstance(res.body["modelai"]["id_slot"], int)
 
 
 def test_completion_contains_id_slot():

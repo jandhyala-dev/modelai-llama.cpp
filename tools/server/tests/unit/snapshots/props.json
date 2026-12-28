@@ -104,10 +104,11 @@
             },
             "features": {
               "type": "object",
-              "required": ["metrics_endpoint", "slots_endpoint"],
+              "required": ["metrics_endpoint", "slots_endpoint", "slot_revision"],
               "properties": {
                 "metrics_endpoint": { "type": "boolean" },
-                "slots_endpoint":   { "type": "boolean" }
+                "slots_endpoint":   { "type": "boolean" },
+                "slot_revision":    { "type": "boolean" }
               }
             }
           }

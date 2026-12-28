@@ -205,6 +205,7 @@ struct server_task {
         int id_slot;
         std::string filename;
         std::string filepath;
+        std::string slot_revision; // fork (modelai): see server_slot::revision, empty = act on any state
     };
     slot_action slot_action;
 
@@ -213,7 +214,8 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_COMPACT
     struct compact_action {
-        int         id_slot             = 0;
+        int         id_slot             = 0;        // -1: the slot that has slot_revision
+        std::string slot_revision;                  // see server_slot::revision, empty = act on any state
         std::string method              = "select"; // "select" | "solver" | "omp" | "self_study" | "chunked_self_study" | "nonuniform" | "chunked" | "on_policy" | "sequential_on_policy" | "context_prefill"
         int32_t     target_tokens       = -1;       // explicit target, or -1 to use ratio
         float       ratio               = 2.0f;     // compression ratio (used if target_tokens < 0)
@@ -450,6 +452,7 @@ struct server_task_result_cmpl_final : server_task_result {
     bool include_usage;
     server_slot_stats stats;
     std::string prompt;
+    std::string slot_revision; // fork (modelai): names the state that the task leaves in the slot
 
     bool truncated;
     int32_t n_decoded;
@@ -486,6 +489,14 @@ struct server_task_result_cmpl_final : server_task_result {
     }
 
     virtual json to_json() override;
+
+    // fork (modelai): what a client needs to act on this conversation later (/compact, /slots), in every format but the transcription
+    json modelai_to_json() const {
+        return json {
+            { "id_slot",       id_slot },
+            { "slot_revision", slot_revision },
+        };
+    }
 
     virtual void update(task_result_state & state) override {
         is_updated = true;
@@ -704,6 +715,7 @@ struct server_task_result_slots : server_task_result {
 
 struct server_task_result_compact : server_task_result {
     std::string method;
+    std::string slot_revision; // of the slot after the request, a new one if it changed the slot
     uint32_t    compacted_tokens     = 0;
     uint32_t    original_tokens      = 0;
     double      compression_ratio    = 0.0;
@@ -743,6 +755,7 @@ struct server_task_result_compact : server_task_result {
         json j = {
             { "success",             true },
             { "id_slot",             id_slot },
+            { "slot_revision",       slot_revision },
             { "method",              method },
             { "compacted_tokens",    compacted_tokens },
             { "original_tokens",     original_tokens },
@@ -783,6 +796,7 @@ struct server_task_result_compact : server_task_result {
 };
 
 struct server_task_result_slot_save_load : server_task_result {
+    std::string slot_revision; // fork (modelai)
     std::string filename;
     bool is_save; // true = save, false = load
 
@@ -794,6 +808,7 @@ struct server_task_result_slot_save_load : server_task_result {
 };
 
 struct server_task_result_slot_erase : server_task_result {
+    std::string slot_revision; // fork (modelai)
     size_t n_erased;
 
     virtual json to_json() override;

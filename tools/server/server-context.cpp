@@ -36,7 +36,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <chrono>
 #include <cinttypes>
+#include <climits>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -248,6 +250,8 @@ static json build_modelai_server_capabilities(const common_params & params, cons
             { "multimodal",        meta.has_mtmd },
             { "router_model_mgmt", is_router_server },
             { "slot_save_restore", params.endpoint_slots },
+            // results name the state of the slot, /compact and the slot actions take that name and refuse any other state
+            { "slot_revision",     true },
             { "metrics_endpoint",  params.endpoint_metrics },
             { "slots_endpoint",    params.endpoint_slots },
         } },
@@ -602,6 +606,21 @@ struct server_batch {
     }
 };
 
+// fork (modelai): a new name for the state of a slot. A name is never used again: the first part is random for each server
+// process, the second one counts through all slots, also across a sleep, which creates the slots again
+// call it on the thread that runs the tasks
+static std::string new_slot_revision() {
+    static const std::string id_process = [] {
+        std::random_device rd;
+        // the clock is for platforms whose random_device gives the same numbers in every process
+        const uint64_t id = ((uint64_t) rd() << 32 | rd()) ^ (uint64_t) std::chrono::system_clock::now().time_since_epoch().count();
+        return string_format("%016" PRIx64, id);
+    }();
+    static uint64_t n_revisions = 0;
+
+    return id_process + "-" + std::to_string(++n_revisions);
+}
+
 struct server_slot {
     int id;
 
@@ -686,6 +705,16 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // fork (modelai): names the state of the idle slot. The final result of a task has it, and a client sends it back to act on
+    // this state only: another conversation, another turn or another compaction has another name (see get_slot_for_action())
+    // everything that replaces the state of an idle slot must renew it. A task gets a new one when it starts, for the state that
+    // it leaves
+    std::string revision = new_slot_revision();
+
+    void renew_revision() {
+        revision = new_slot_revision();
+    }
+
     // the slot waits for the task of another slot to process the start of the prompt, then copies it
     int     id_slot_donor  = -1;
     int     id_task_donor  = -1;
@@ -738,6 +767,8 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+        renew_revision();
+
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
@@ -748,6 +779,8 @@ struct server_slot {
 
     void prompt_clear() {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
+
+        renew_revision();
 
         mem.seq_rm(id, -1, -1);
 
@@ -1232,6 +1265,7 @@ struct server_slot {
 
         res = {
             {"id",            id},
+            {"slot_revision", revision}, // fork (modelai): while the slot is processing, of the state that the task will leave
             {"n_ctx",         n_ctx},
             {"speculative",   can_speculate()},
             {"is_processing", is_processing()},
@@ -2517,6 +2551,36 @@ private:
         }
     }
 
+    // fork (modelai): the slot that a request (compact, save, restore, erase) acts on, nullptr if it was answered with an error
+    // with a revision, only a slot in the state that has this name will do. Call it before the task is deferred, because a task that
+    // runs has a name of its own already, and again when the deferred task runs: nothing else runs between that check and the action
+    server_slot * get_slot_for_action(const server_task & task, int id_slot, const std::string & revision) {
+        server_slot * res = nullptr;
+
+        if (id_slot == -1 && !revision.empty()) {
+            for (auto & slot : slots) {
+                if (slot.revision == revision) {
+                    res = &slot;
+                    break;
+                }
+            }
+        } else {
+            res = get_slot_by_id(id_slot);
+            if (res == nullptr) {
+                send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+                return nullptr;
+            }
+        }
+
+        // the answer does not tell the current name: with it, a client could go on with the state that it does not know
+        if (res == nullptr || (!revision.empty() && res->revision != revision)) {
+            send_error(task, "The slot is not in the state that slot_revision names. It was used or changed since then, nothing was done", ERROR_TYPE_SLOT_REVISION);
+            return nullptr;
+        }
+
+        return res;
+    }
+
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
     void cache_idle_slots(int32_t id_slot_keep = -1) {
         if (!params_base.cache_idle_slots) {
@@ -2622,6 +2686,8 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        slot.renew_revision(); // fork (modelai): also if the launch fails, it can leave the slot changed
+
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -3111,8 +3177,9 @@ private:
     void send_final_response(server_slot & slot) {
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
-        res->id      = slot.task->id;
-        res->id_slot = slot.id;
+        res->id            = slot.task->id;
+        res->id_slot       = slot.id;
+        res->slot_revision = slot.revision;
 
         res->index = slot.task->index;
 
@@ -3998,10 +4065,8 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SLOT_SAVE:
                 {
-                    const int id_slot = task.slot_action.id_slot;
-                    server_slot * slot = get_slot_by_id(id_slot);
+                    server_slot * slot = get_slot_for_action(task, task.slot_action.id_slot, task.slot_action.slot_revision);
                     if (slot == nullptr) {
-                        send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
                     if (slot->is_processing()) {
@@ -4065,7 +4130,8 @@ private:
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
-                    res->id_slot  = id_slot;
+                    res->id_slot  = slot->id;
+                    res->slot_revision = slot->revision;
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
@@ -4075,10 +4141,8 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SLOT_RESTORE:
                 {
-                    const int id_slot = task.slot_action.id_slot;
-                    server_slot * slot = get_slot_by_id(id_slot);
+                    server_slot * slot = get_slot_for_action(task, task.slot_action.id_slot, task.slot_action.slot_revision);
                     if (slot == nullptr) {
-                        send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
                     if (slot->is_processing()) {
@@ -4121,6 +4185,7 @@ private:
                             throw std::runtime_error("Invalid tokens in slot save file");
                         }
 
+                        slot->renew_revision();
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
                     } catch (const std::exception & err) {
@@ -4144,7 +4209,8 @@ private:
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
                     res->id       = task.id;
-                    res->id_slot  = id_slot;
+                    res->id_slot  = slot->id;
+                    res->slot_revision = slot->revision;
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
@@ -4154,10 +4220,8 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SLOT_ERASE:
                 {
-                    const int id_slot = task.slot_action.id_slot;
-                    server_slot * slot = get_slot_by_id(id_slot);
+                    server_slot * slot = get_slot_for_action(task, task.slot_action.id_slot, task.slot_action.slot_revision);
                     if (slot == nullptr) {
-                        send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
                     if (slot->is_processing()) {
@@ -4174,7 +4238,8 @@ private:
 
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
-                    res->id_slot  = id_slot;
+                    res->id_slot  = slot->id;
+                    res->slot_revision = slot->revision;
                     res->n_erased = n_erased;
                     queue_results.send(std::move(res));
                 } break;
@@ -4220,12 +4285,10 @@ private:
             case SERVER_TASK_TYPE_COMPACT:
                 {
                     auto cp = task.compact_params;  // mutable copy for auto-tuning
-                    const int id_slot = cp.id_slot;
 
                     // Validate slot
-                    server_slot * slot = get_slot_by_id(id_slot);
+                    server_slot * slot = get_slot_for_action(task, cp.id_slot, cp.slot_revision);
                     if (slot == nullptr) {
-                        send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
                     if (!check_slot_no_media(*slot, task.id)) break;
@@ -4369,7 +4432,8 @@ private:
                                                 uint32_t noop_original_tokens) {
                         auto res = std::make_unique<server_task_result_compact>();
                         res->id                  = task.id;
-                        res->id_slot             = id_slot;
+                        res->id_slot             = slot->id;
+                        res->slot_revision       = slot->revision;
                         res->method              = method;
                         res->applied             = false;
                         res->outcome             = outcome;
@@ -4435,6 +4499,9 @@ private:
                     // Run compaction
                     const int64_t t_start = ggml_time_us();
                     bool ok = false;
+
+                    // from here on the slot can change, also if the compaction fails
+                    slot->renew_revision();
 
                     if (method == "select") {
                         llama_kv_compact_pipeline_stats stats;
@@ -4562,7 +4629,8 @@ private:
 
                     auto res = std::make_unique<server_task_result_compact>();
                     res->id                = task.id;
-                    res->id_slot           = id_slot;
+                    res->id_slot           = slot->id;
+                    res->slot_revision     = slot->revision;
                     res->method            = method;
                     res->applied           = true;
                     res->outcome           = "applied";
@@ -7037,6 +7105,40 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     return res;
 }
 
+// fork (modelai): the optional slot_revision of a request that acts on a slot (see server_slot::revision), empty if there is none
+// a request that has the field asks for the check, so a value that cannot be a name is an error
+static std::string get_slot_revision(const json & data) {
+    // null is an empty body, an erase needs none. A name in a list or in a string would not be checked
+    if (!data.is_object() && !data.is_null()) {
+        throw std::invalid_argument("the request must be a JSON object");
+    }
+    if (!data.contains("slot_revision")) {
+        return "";
+    }
+    const json & value = data.at("slot_revision");
+    if (!value.is_string() || value.get<std::string>().empty()) {
+        throw std::invalid_argument("\"slot_revision\" must be a string that is not empty");
+    }
+    return value.get<std::string>();
+}
+
+// fork (modelai): the slot that /compact is meant for. A value that is not the number of a slot must not end up as the default
+// or as another number, this would compact the conversation of another client
+static int get_compact_id_slot(const json & data, int default_value) {
+    if (!data.is_object()) {
+        throw std::invalid_argument("the request must be a JSON object");
+    }
+    if (!data.contains("id_slot") || data.at("id_slot").is_null()) {
+        return default_value;
+    }
+    const json & value = data.at("id_slot");
+    if (!value.is_number_integer()) {
+        throw std::invalid_argument("\"id_slot\" must be an integer");
+    }
+    // a number that does not fit is not the number of a slot either. As a double, because 2^64 - 1 is -1 as an int64_t
+    return (int) std::clamp<double>(value.get<double>(), INT_MIN, INT_MAX);
+}
+
 std::unique_ptr<server_res_generator> server_routes::create_response(bool bypass_sleep) {
     return std::make_unique<server_res_generator>(queue_tasks, queue_results, params.sleep_idle_seconds, bypass_sleep);
 }
@@ -7374,6 +7476,10 @@ void server_routes::init_routes() {
 
         int id_slot;
         try {
+            // fork (modelai): std::stoi alone takes "0abc" and "0.9" as slot 0, which holds the conversation of somebody
+            if (id_slot_str.find_first_not_of("0123456789") != std::string::npos) {
+                throw std::invalid_argument(id_slot_str);
+            }
             id_slot = std::stoi(id_slot_str);
         } catch (const std::exception &) {
             res->error(format_error_response("Invalid slot ID", ERROR_TYPE_INVALID_REQUEST));
@@ -8211,7 +8317,7 @@ void server_routes::init_routes() {
         return res;
     };
 
-    // POST /compact — trigger KV cache compaction on a slot
+    // POST /compact — trigger KV cache compaction on a slot: the one of slot_revision, or id_slot in any state
     this->post_compact = [this](const server_http_req & req) {
         auto res = create_response();
 
@@ -8227,7 +8333,8 @@ void server_routes::init_routes() {
         task.id = res->rd.get_new_id();
 
         auto & cp = task.compact_params;
-        cp.id_slot             = json_value(data, "id_slot",             0);
+        cp.slot_revision       = get_slot_revision(data);
+        cp.id_slot             = get_compact_id_slot(data, cp.slot_revision.empty() ? 0 : -1);
         cp.method              = json_value(data, "method",              std::string("select"));
         cp.target_tokens       = json_value(data, "target_tokens",       -1);
         cp.ratio               = json_value(data, "ratio",               2.0f);
@@ -8278,6 +8385,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const ser
         task.slot_action.id_slot  = id_slot;
         task.slot_action.filename = filename;
         task.slot_action.filepath = filepath;
+        task.slot_action.slot_revision = get_slot_revision(request_data);
         rd.post_task(std::move(task));
     }
 
@@ -8314,6 +8422,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const 
         task.slot_action.id_slot  = id_slot;
         task.slot_action.filename = filename;
         task.slot_action.filepath = filepath;
+        task.slot_action.slot_revision = get_slot_revision(request_data);
         rd.post_task(std::move(task));
     }
 
@@ -8341,6 +8450,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_erase(const se
         server_task task(SERVER_TASK_TYPE_SLOT_ERASE);
         task.id = rd.get_new_id();
         task.slot_action.id_slot = id_slot;
+        if (!req.body.empty()) {
+            task.slot_action.slot_revision = get_slot_revision(json::parse(req.body));
+        }
         rd.post_task(std::move(task));
     }
 

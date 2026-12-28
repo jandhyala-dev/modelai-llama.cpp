@@ -357,6 +357,7 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
         {"stopping_word",       stopping_word},
         {"tokens_cached",       n_tokens_cached},
         {"timings",             stats.to_json()},
+        {"modelai",             modelai_to_json()},
     };
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
@@ -410,6 +411,7 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
     }
+    res["modelai"] = modelai_to_json();
 
     return res;
 }
@@ -459,6 +461,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
     }
+    res["modelai"] = modelai_to_json();
 
     return res;
 }
@@ -520,6 +523,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
     if (stats.is_set()) {
         deltas.back()["timings"] = stats.to_json();
     }
+    deltas.back()["modelai"] = modelai_to_json();
 
     // extra fields for debugging purposes
     if (verbose && !deltas.empty()) {
@@ -637,6 +641,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
             {"total_tokens",  n_decoded + n_prompt_tokens},
             {"input_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
         }},
+        {"modelai",            modelai_to_json()},
     };
 
     return res;
@@ -787,6 +792,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     if (stats.is_set()) {
         server_sent_events.back().at("data")["timings"] = stats.to_json();
     }
+    server_sent_events.back().at("data")["modelai"] = modelai_to_json();
 
     return server_sent_events;
 }
@@ -872,6 +878,7 @@ json server_task_result_cmpl_final::to_json_anthropic() {
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
     }
+    res["modelai"] = modelai_to_json();
 
     return res;
 }
@@ -1057,6 +1064,7 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
     if (stats.is_set()) {
         events.back().at("data")["timings"] = stats.to_json();
     }
+    events.back().at("data")["modelai"] = modelai_to_json();
 
     events.push_back({
         {"event", "message_stop"},
@@ -1868,6 +1876,7 @@ json server_task_result_slot_save_load::to_json() {
     if (is_save) {
         return json {
             { "id_slot",   id_slot },
+            { "slot_revision", slot_revision },
             { "filename",  filename },
             { "n_saved",   n_tokens },
             { "n_written", n_bytes },
@@ -1879,6 +1888,7 @@ json server_task_result_slot_save_load::to_json() {
 
     return json {
         { "id_slot",    id_slot },
+        { "slot_revision", slot_revision },
         { "filename",   filename },
         { "n_restored", n_tokens },
         { "n_read",     n_bytes },
@@ -1894,6 +1904,7 @@ json server_task_result_slot_save_load::to_json() {
 json server_task_result_slot_erase::to_json() {
     return json {
         { "id_slot",  id_slot },
+        { "slot_revision", slot_revision },
         { "n_erased", n_erased },
     };
 }

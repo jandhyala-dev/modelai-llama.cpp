@@ -1,7 +1,7 @@
 {
   "$comment": "Structural schema for /v1/chat/completions (non-streaming) response",
   "type": "object",
-  "required": ["id", "object", "created", "model", "choices", "usage"],
+  "required": ["id", "object", "created", "model", "choices", "usage", "modelai"],
   "properties": {
     "id":      { "type": "string" },
     "object":  { "type": "string" },
@@ -34,6 +34,14 @@
         "prompt_tokens":     { "type": "integer" },
         "completion_tokens": { "type": "integer" },
         "total_tokens":      { "type": "integer" }
+      }
+    },
+    "modelai": {
+      "type": "object",
+      "required": ["id_slot", "slot_revision"],
+      "properties": {
+        "id_slot":       { "type": "integer" },
+        "slot_revision": { "type": "string" }
       }
     }
   }

@@ -735,6 +735,7 @@ These words will not be included in the completion, so make sure to add them to 
 - `stopping_word`: The stopping word encountered which stopped the generation (or "" if not stopped due to a stopping word)
 - `timings`: Hash of timing information about the completion such as the number of tokens `predicted_per_second`
 - `tokens_cached`: Number of tokens from the prompt which could be re-used from previous completion
+- `modelai`: (this fork) `id_slot` and `slot_revision`, the name of the state that this completion leaves in its slot. The other completion formats have it too, see [`slot_revision`](#slot_revision-act-on-a-slot-only-if-it-still-holds-the-expected-state)
 - `tokens_evaluated`: Number of tokens evaluated in total from the prompt
 - `truncated`: Boolean indicating if the context size was exceeded during generation, i.e. the number of tokens provided in the prompt (`tokens_evaluated`) plus tokens generated (`tokens predicted`) exceeded the context size (`n_ctx`)
 
@@ -1171,6 +1172,7 @@ If query param `?fail_on_no_slot=1` is set, this endpoint will respond with stat
 [
   {
     "id": 0,
+    "slot_revision": "5be0c7e2a91d4f36-17",
     "id_task": 135,
     "n_ctx": 65536,
     "speculative": false,
@@ -1236,6 +1238,7 @@ If query param `?fail_on_no_slot=1` is set, this endpoint will respond with stat
   },
   {
     "id": 1,
+    "slot_revision": "5be0c7e2a91d4f36-20",
     "id_task": 0,
     "n_ctx": 65536,
     "speculative": false,
@@ -1346,11 +1349,14 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 
 `filename`: Name of the file to save the slot's prompt cache. The file will be saved in the directory specified by the `--slot-save-path` server parameter.
 
+`slot_revision`: (this fork, optional) Save only if the slot is in this state, see [below](#slot_revision-act-on-a-slot-only-if-it-still-holds-the-expected-state).
+
 **Response format**
 
 ```json
 {
     "id_slot": 0,
+    "slot_revision": "5be0c7e2a91d4f36-17",
     "filename": "slot_save_file.bin",
     "n_saved": 1745,
     "n_written": 14309796,
@@ -1366,11 +1372,14 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 
 `filename`: Name of the file to restore the slot's prompt cache from. The file should be located in the directory specified by the `--slot-save-path` server parameter.
 
+`slot_revision`: (this fork, optional) Restore only if the slot is in this state, see [below](#slot_revision-act-on-a-slot-only-if-it-still-holds-the-expected-state).
+
 **Response format**
 
 ```json
 {
     "id_slot": 0,
+    "slot_revision": "5be0c7e2a91d4f36-18",
     "filename": "slot_save_file.bin",
     "n_restored": 1745,
     "n_read": 14309796,
@@ -1382,14 +1391,44 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 
 ### POST `/slots/{id_slot}?action=erase`: Erase the prompt cache of the specified slot.
 
+*Options:*
+
+The body can be empty.
+
+`slot_revision`: (this fork, optional) Erase only if the slot is in this state, see [below](#slot_revision-act-on-a-slot-only-if-it-still-holds-the-expected-state).
+
 **Response format**
 
 ```json
 {
     "id_slot": 0,
+    "slot_revision": "5be0c7e2a91d4f36-19",
     "n_erased": 1745
 }
 ```
+
+### `slot_revision`: act on a slot only if it still holds the expected state
+
+*(this fork)* Between the end of a completion and a save, a restore, an erase or a `POST /compact`, a request of another client can get the slot. The number of the slot does not show that, the name of its state does. The final result of a completion has this name, in every format, and in the last event with content if the result is streamed:
+
+```json
+"modelai": { "id_slot": 0, "slot_revision": "5be0c7e2a91d4f36-17" }
+```
+
+Send it back with the request that acts on the slot:
+
+```sh
+curl -X POST "http://localhost:8080/slots/0?action=save" \
+    -d '{"filename": "chat.bin", "slot_revision": "5be0c7e2a91d4f36-17"}'
+```
+
+- If the slot is in exactly this state, the request does its work. Its result has the name of the state that it leaves: a new one after a compaction, a restore or an erase, the same one after a save.
+- If it is not, the answer is `409` with the type `slot_revision_mismatch_error`. Nothing is changed and no file is written. Skip the operation, or send the next turn of the conversation and use the name in its result.
+- A name is opaque and is never used again, also not after a restart. Every turn gets a new one, also with the same prompt.
+- `POST /compact` finds the slot by `slot_revision` alone. With an `id_slot`, both have to match.
+- With several completions for one prompt (`n`), only the first one stays in its slot.
+- Without `slot_revision`, the request acts on whatever the slot holds. A server without this check ignores the field, so look for `modelai.capabilities.features.slot_revision` in `GET /props` first.
+- `GET /slots` shows the current name of every slot. It tells what the slot holds now, not whose conversation that is.
 
 ### GET `/lora-adapters`: Get list of all LoRA adapters
 

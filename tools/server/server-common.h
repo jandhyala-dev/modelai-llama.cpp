@@ -67,6 +67,7 @@ enum error_type {
     ERROR_TYPE_UNAVAILABLE, // custom error
     ERROR_TYPE_NOT_SUPPORTED, // custom error
     ERROR_TYPE_EXCEED_CONTEXT_SIZE, // custom error
+    ERROR_TYPE_SLOT_REVISION, // fork (modelai): the slot is not in the state that the request names
 };
 
 // thin wrapper around common_grammar_trigger with (de)serialization functions
