@@ -1137,6 +1137,11 @@ bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph *graph) {
     return ggml_gallocr_reserve_n(galloc, graph, NULL, NULL);
 }
 
+// fork (modelai): a buffer that has only empty tensors is empty too, and has no address. So a tensor in it has its place without one
+static bool ggml_gallocr_is_in_empty_buffer(const struct ggml_tensor * tensor) {
+    return ggml_is_empty(tensor) && tensor->buffer != NULL && tensor->data == NULL;
+}
+
 static void ggml_gallocr_init_tensor(ggml_gallocr_t galloc, struct ggml_tensor * tensor, struct tensor_alloc * tensor_alloc) {
     int buffer_id = tensor_alloc->buffer_id;
     assert(tensor->data || tensor->view_src || ggml_backend_buft_get_alloc_size(galloc->bufts[buffer_id], tensor) <= tensor_alloc->size_max);
@@ -1148,9 +1153,16 @@ static void ggml_gallocr_init_tensor(ggml_gallocr_t galloc, struct ggml_tensor *
                 // this tensor was allocated without ggml-backend
                 return;
             }
+            if (ggml_gallocr_is_in_empty_buffer(tensor->view_src)) {
+                tensor->buffer = tensor->view_src->buffer;
+                return;
+            }
             ggml_backend_view_init(tensor);
         }
     } else {
+        if (ggml_gallocr_is_in_empty_buffer(tensor)) {
+            return;
+        }
         if (tensor->data == NULL) {
             assert(tensor_alloc->addr.offset != SIZE_MAX);
             assert(ggml_backend_buft_get_alloc_size(galloc->bufts[buffer_id], tensor) <= tensor_alloc->size_max);

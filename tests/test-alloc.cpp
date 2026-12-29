@@ -660,6 +660,51 @@ static void test_buffer_size_zero() {
     GGML_ASSERT(backend_b.context->allocated_total() == 0);
 }
 
+// fork (modelai): a ubatch without outputs has only empty tensors on a device that computes the output layer. The buffer for them is empty
+// and has no address, so an empty tensor in it looks as if it had no place yet. Two nodes read it here, and there is a view of it
+static void test_empty_tensors_in_empty_buffer() {
+    dummy_backend backend_a    = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend_b    = dummy_backend_init(SIZE_MAX);
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * x[6];
+    x[0] = make_input_with_size(ctx, 16);
+    x[1] = ggml_scale(ctx, x[0], 2.0f);
+    x[2] = make_input_with_size(ctx, 0);
+    x[3] = ggml_sqr(ctx, x[2]);
+    x[4] = ggml_add(ctx, x[3], x[2]);
+    x[5] = ggml_reshape_2d(ctx, x[4], 1, 0);
+    assign_names(ctx);
+
+    for (ggml_tensor * out : { x[1], x[5] }) {
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+    }
+    GGML_ASSERT(graph->n_leafs == 2 && graph->n_nodes == 4);
+
+    int leaf_buffer_ids[2];
+    int node_buffer_ids[4];
+    for (const int i : { 0, 1 }) {
+        leaf_buffer_ids[get_leaf_id(graph, i == 0 ? "x0" : "x2")] = i;
+    }
+    for (int i = 0; i < graph->n_nodes; i++) {
+        node_buffer_ids[i] = graph->nodes[i] == x[1] ? 0 : 1;
+    }
+
+    ggml_backend_buffer_type_t bufts[2] = { &backend_a.buffer_type, &backend_b.buffer_type };
+    ggml_gallocr_ptr           galloc   = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, 2));
+    GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, node_buffer_ids, leaf_buffer_ids));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+
+    GGML_ASSERT(backend_a.context->allocated_total() == 16);
+    GGML_ASSERT(backend_b.context->allocated_total() == 0);
+    for (int i = 0; i < 6; i++) {
+        GGML_ASSERT(x[i]->buffer != nullptr);
+        GGML_ASSERT(ggml_backend_buffer_get_type(x[i]->buffer) == bufts[i < 2 ? 0 : 1]);
+        GGML_ASSERT((x[i]->data != nullptr) == (i < 2));
+    }
+}
+
 // Test re-using gallocr for a different graph. The new graph has the same
 // total size, but one of the chunks is larger, so reallocation is required.
 static void test_reallocation() {
@@ -1940,6 +1985,7 @@ int main() {
     run("test_prefer_already_allocated_memory", test_prefer_already_allocated_memory);
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
+    run("test_empty_tensors_in_empty_buffer", test_empty_tensors_in_empty_buffer);
     run("test_reallocation", test_reallocation);
     run("test_reallocation_orphan_leaf", test_reallocation_orphan_leaf);
     run("test_reallocation_orphan_leaf_multi_buffer", test_reallocation_orphan_leaf_multi_buffer);
