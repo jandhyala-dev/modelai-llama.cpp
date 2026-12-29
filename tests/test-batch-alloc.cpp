@@ -637,6 +637,23 @@ static void test_split(testing & t) {
         t.assert_equal(4, out_ids[0]);
     });
 
+    t.test("split_equal_more_seqs_than_tokens", [&](testing & t) {
+        for (const bool sequential : { false, true }) {
+            batch_builder bb(2, nullptr, 16, 1);
+            for (int s = 0; s < 5; ++s) {
+                bb.add(0, {s}, true);
+            }
+
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+
+            for (const uint32_t n_tokens : { 2u, 2u, 1u, 0u }) {
+                t.assert_equal("at most n_ubatch tokens", n_tokens, ba.split_equal(2, sequential, 0).n_tokens);
+            }
+            t.assert_equal(5u, ba.get_n_used());
+        }
+    });
+
     t.test("split_reset_allows_resplit", [&](testing & t) {
         batch_builder bb;
         for (int i = 0; i < 3; ++i) {

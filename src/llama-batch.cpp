@@ -800,7 +800,8 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
             last_seq_id = batch.seq_id[i][0];
 
-            if (cur_seq_set.size() > n_ubatch) {
+            // each of them gets a token at least
+            if (cur_seq_set.size() >= n_ubatch) {
                 break;
             }
         }
