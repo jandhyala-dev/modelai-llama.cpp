@@ -52,15 +52,27 @@ Key architecture and implementation decisions in modelai-llama.cpp, with rationa
 
 ---
 
-## 6. `ggml_backend_tensor_set()` for GPU upload
+## 6. A second copy of the compacted tokens on the device
 
-**Decision:** Compacted prefix tensors are materialized into a host staging buffer, then uploaded via `ggml_backend_tensor_set()`.
+**Decision (2026-12-28):** The K, V and weights of a compacted prefix that is in use are tensors of the cache, in the memory where the cells are. They are uploaded once after a change, and the graphs read them there. The store in the memory of the host stays the copy that all operations change.
 
-**Why:** The original pattern used host pointer swap (`dst->data = staging_buffer`), which forced ggml to treat tensors as host-backed. When concatenated with GPU-backed live KV tensors, this caused 80+ Metal GPU↔CPU sync stalls per decode batch, making compacted decode 3.4x slower than baseline at 32K (BUG-I02). `ggml_backend_tensor_set()` routes to Metal/CUDA/CPU automatically.
+**Why:** The first version let the graph read the memory of the host (`dst->data = staging_buffer`), which made decode 3.4x slower than baseline at 32K (BUG-I02). The second one made them inputs of the graph, uploaded with `ggml_backend_tensor_set()` for every ubatch, and no graph could be used again. That still doubled the time of a token at 4,086 compacted tokens and four layers of the size of an 8B model (+104%). With tensors that stay, the same token takes 10% longer than before the compaction.
+
+**Trade-off:** The compacted tokens take memory twice, on the host and on the device: 128 KiB each per token for an 8B model in F16. Dropping the copy on the host would need every operation (copy, removal, state) to read the device. Putting the compacted tokens into the cells that a reclaim frees would need no second memory and no join in the graph, but a compacted token would then use a cell, which changes the numbers that the server reports.
 
 ---
 
-## 7. Per-layer flash attention eligibility
+## 7. All memory before the first freed cell, and one plan for each kind of graph
+
+**Decision (2026-12-28):** A compaction allocates the tensors and the compute memory of everything that a later decode needs before a reclaim frees a cell, and fails if it cannot. The context saves the allocation plan of the largest graph of each kind (with and without compacted tokens, with weights, for all chats and for a single one) and uses it for the smaller ones.
+
+**Why:** A decode that finds out that the memory is missing comes too late: the server ended all requests with "Compute error.", and the cells were gone. Reserving only the largest graph is not enough, because a small graph in a plan of its own can need more. Saved plans also mean that chats with and without compacted tokens can take turns without a new plan each time.
+
+**Trade-off:** A change of the fork in `ggml-alloc.c` and `ggml-backend.cpp` (about 140 lines with comments), which every upstream sync has to keep. The alternative is a scheduler for each kind of graph, all in the same compute buffers (`ggml_backend_sched_new_child()`). It needs no change in ggml, but every scheduler has tables for the largest graph, and each place of the context that uses the scheduler has to know which one has the current graph. Upstream's open pull request [#31156](https://github.com/ggml-org/llama.cpp/pull/31156) goes this way. If it is merged, it can probably replace the saved plans.
+
+---
+
+## 8. Per-layer flash attention eligibility
 
 **Decision:** Each layer independently decides flash vs standard attention based on whether its compacted prefix has zero beta.
 
@@ -68,7 +80,7 @@ Key architecture and implementation decisions in modelai-llama.cpp, with rationa
 
 ---
 
-## 8. M-RoPE blocked, IMROPE text-only allowed
+## 9. M-RoPE blocked, IMROPE text-only allowed
 
 **Decision:** Compaction is blocked on M-RoPE models (Qwen2-VL, GLM4) but allowed on IMROPE text-only models (Qwen3.5, Qwen3.5-MOE).
 
@@ -76,7 +88,7 @@ Key architecture and implementation decisions in modelai-llama.cpp, with rationa
 
 ---
 
-## 9. Quality gate for iterative on-policy
+## 10. Quality gate for iterative on-policy
 
 **Decision:** Iterative on-policy refinement stops when the solver residual doesn't improve by at least 0.5% between iterations.
 
@@ -84,7 +96,7 @@ Key architecture and implementation decisions in modelai-llama.cpp, with rationa
 
 ---
 
-## 10. State serialization with version bumps
+## 11. State serialization with version bumps
 
 **Decision:** Compacted prefix state has an explicit version number (currently version 2). New fields require a version bump.
 
@@ -92,7 +104,7 @@ Key architecture and implementation decisions in modelai-llama.cpp, with rationa
 
 ---
 
-## 11. One-shot guard for auto-compaction
+## 12. One-shot guard for auto-compaction
 
 **Decision:** Auto-compaction fires once when the threshold is crossed, then disables itself until the next reclaim cycle.
 
@@ -100,7 +112,7 @@ Key architecture and implementation decisions in modelai-llama.cpp, with rationa
 
 ---
 
-## 12. Merge-based history for `modelai-main`
+## 13. Merge-based history for `modelai-main`
 
 **Decision:** Upstream syncs use merge commits (not rebase) into `modelai-main`.
 
@@ -108,7 +120,7 @@ Key architecture and implementation decisions in modelai-llama.cpp, with rationa
 
 ---
 
-## 13. Adversarial review protocol for every merge
+## 14. Adversarial review protocol for every merge
 
 **Decision:** No code enters `modelai-main` without passing a 13-section adversarial review with concrete traces and a disprove-it pass.
 

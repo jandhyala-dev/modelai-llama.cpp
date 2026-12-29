@@ -4,7 +4,7 @@ This document tracks every bug discovered, investigated, and fixed in modelai-ll
 
 We believe transparency about bugs is a quality signal, not a weakness. Every entry below was found through adversarial testing, fixed with a root-cause analysis, and verified with regression tests.
 
-**Total: 101 entries: 50 Critical/Major and 26 Minor/Infra up to 2026-12-23, and 25 of every severity since then.**
+**Total: 119 entries: 50 Critical/Major and 26 Minor/Infra up to 2026-12-23, and 43 of every severity since then.**
 
 ---
 
@@ -99,6 +99,8 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 **What happened:** The compacted prefix `set_input_*` functions used host pointer swap (`dst->data = staging_buffer`) which forced ggml to treat tensors as host-backed. When concatenated with GPU-backed live KV tensors, this caused 80+ Metal GPU↔CPU sync stalls per decode batch. Decode throughput dropped from 6.8 to 2.0 tok/s at 32K.
 
 **Fix:** Added `ggml_backend_tensor_set()` upload after host-side materialization in all three `set_input_compacted_prefix_k/v/kq_b` functions. Tensors now route to Metal/CUDA/CPU automatically.
+
+**Later:** This upload ran for every ubatch, which was slow itself: see "Every Token After a Compaction Copied All Compacted Tokens" below. Since then the tensors stay on the device.
 
 ---
 
@@ -610,7 +612,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **What happened:** `seq_cp` copied the compacted tokens but not the flag that runs them. After a reclaim the replaced cells are gone, so the copy went on without that context, and nothing reported it. A copy that ended inside the replaced range also lost the end of that range, and its next decode was refused.
 
-**Fix:** The copy runs its compacted prefix when the source does, and a copy that ends inside the replaced range ends its own replaced range there. The version of the uploaded tensors moves on a copy as well: a target that had run a compacted prefix of the same size would otherwise have used its old tensors. `test-kv-compact-shared-cache` compares copies (whole, partial, to another stream, onto a used sequence) with their source; `test_n_cmpl_on_a_compacted_slot` covers the server.
+**Fix:** The copy runs its compacted prefix when the source does, and a copy that ends inside the replaced range ends its own replaced range there. The version of the uploaded tensors moves on a copy as well (since 2026-12-28 a name, `data_id`): a target that had run a compacted prefix of the same size would otherwise have used its old tensors. `test-kv-compact-shared-cache` compares copies (whole, partial, to another stream, onto a used sequence) with their source; `test_n_cmpl_on_a_compacted_slot` covers the server.
 
 ### The Server Ignored Beta After a Compaction With a Solver
 
@@ -701,7 +703,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 
 **What happened:** The beta that was uploaded for the last ubatch was used again if it had the right size. Beta has a value for each compacted token and each token of the ubatch, so 32 compacted tokens with a ubatch of 1 need as much space as 16 with a ubatch of 2. Only the first layer was updated then, because one guard served all layers. In a test over HTTP, 3 of 232 pairs of requests that should give the same answer did not.
 
-**Fix:** A `seq_rm` that removes compacted tokens moves the version of the uploaded tensors, and the guard is per layer. `test-kv-compact-shared-cache` cuts the compacted tokens from 32 to 16 between a ubatch of 1 and one of 2.
+**Fix:** A `seq_rm` that removes compacted tokens moves the version of the uploaded tensors, and the guard is per layer. `test-kv-compact-shared-cache` cuts the compacted tokens from 32 to 16 between a ubatch of 1 and one of 2. Since 2026-12-28 beta has one value for each compacted token and head, whatever the ubatch is.
 
 ### A Compaction Ran Pending Updates Without the Preparation of a Decode
 
@@ -907,7 +909,7 @@ What a client sees: while a stringified argument is generated nothing arrives, t
 - **A failed load of an iSWA or hybrid memory** left the parts that had loaded already next to those that had not. The sequence was removed from all of them (`llama_context::state_read_memory()`), which was wrong for a checkpoint: see "A Checkpoint That Failed to Load Removed the Whole Sequence" below.
 - **`llama_memory_seq_keep()`** kept the tokens of the other streams of a cache with one stream per sequence.
 - **A K-shift that the abort callback stopped** between two layers rotated the layers that were done once more on the next try (logits off by 0.38 on stories15M). A memory update no longer asks the callback; the decode after it does.
-- **`server_queue::start_loop()`** wrote the idle timer without the lock that every other writer holds.
+- **`server_queue::start_loop()`** wrote the idle timer without the lock that every other writer holds. **`server_response::add_waiting_task_id()`** and `remove_waiting_task_id()` read the number of waiting tasks for the debug log before they took their lock (fixed later, in `515f5e50c`; only with `--verbose`).
 - **A copy of nothing emptied its destination.** Where a stream or a recurrent state is copied as a whole, `llama_memory_seq_cp()` took an empty range for all of the sequence: with one stream per sequence, and in the recurrent part of a hybrid model. The last position of a compacted sequence went from 191 to -1. The reviewer's `ea623eec2` returns before the memory is asked, for every empty range. A part of a sequence that has no state (positions 150 to 180 of an empty sequence) still took the recurrent state from the destination of a hybrid model, next to the cells that its attention layers kept; `llama_memory_recurrent::seq_cp()` leaves the destination alone now. A copy of all of an empty sequence empties the destination as before, where a copy replaces it.
 - **`ggml_set` and `ggml_acc` on Metal** copied only the first 1024 values of every row of their first argument when they do not run in place: the kernel copies one value per thread and the dispatch had one threadgroup per row. Chameleon sets the logits of its image tokens that way, in rows of 65536 values.
 - **A reservation that fails to grow a buffer** (`ggml_gallocr_reserve_n()`) freed it and left the other buffer ids of the same buffer type with the freed pointer: `ggml_gallocr_get_buffer_size()` read it and `ggml_gallocr_free()` freed it again. BLAS and CPU are two such ids in a scheduler.
@@ -932,7 +934,7 @@ What is different for users: the directory must be writable and have room for bo
 
 One rule now holds for every memory, and it is decided before any part of a memory changes (integration guide, Copies of a whole): a range without a token of the source changes nothing, a recurrent state is copied if the range has the last token of its sequence, and a range that ends before it logs an error and changes nothing. The same rule replaced three assertions of upstream that stopped the process: a copy of nothing between two streams of a plain KV cache, `[0, n)` with all `n` tokens between two streams, and a range that ends early on DeepSeek V4 and on models with an indexer. `[n_ctx - 1, inf)` between two streams copied the whole sequence.
 
-`test-seq-cp` (new, main gate) checks 14 models, which cover all ten memory classes. All 14 fail on `996427333`, 13 of them with an abort.
+`test-seq-cp` (new, main gate) checks 16 models, which cover all ten memory classes. The first 14 all fail on `996427333`, 13 of them with an abort.
 
 ### A Copy Lost the Rollback of Its Source
 
@@ -1001,7 +1003,7 @@ The test of the pull request has one hybrid model and did not notice when the co
 
 ### Every Shift Made the Cached Keys Larger
 
-**Commits:** `c0280daf7`, tests `02b1e8b0e` | Upstream's defect (issue 35930), and upstream's fix (pull request 36012, not merged yet). Major: lower quality on models with a RoPE magnitude factor (YaRN, LongRoPE), after a context shift or cache reuse.
+**Commits:** `c0280daf7`, tests `02b1e8b0e` | Upstream's defect (issue 35930), and upstream's fix (pull request 36012, which upstream merged on 2026-12-28, after the last sync here). Major: lower quality on models with a RoPE magnitude factor (YaRN, LongRoPE), after a context shift or cache reuse.
 
 The cached keys already have the factor from their first rotation. The function that shifts them multiplied by it again, each time: 1.19 on Phi-3.5, 1.14 with a YaRN factor of 4. A shift goes over all cells, so the keys of the other conversations grew too, and so did the compacted ones, which use the same function.
 
@@ -1042,6 +1044,169 @@ The questions of a request share the start of their prompt: the first one comput
 ### `/compact` Answered 500 for a Model That Cannot Be Compacted
 
 **Commit:** `9f7bd62b2` | Minor. For a model without attention (Mamba, RWKV) and for the sparse-attention caches (DeepSeek V3.2 and V4), `/compact` said "No KV cache available" with the error 500. The README promises 501 with the reason, and every other cache that the gate refuses got that. A client takes a 500 for a fault of the server and tries again. The reason is `no_kv_cache`, the name that `/metrics` already had. `test_compact_slots.py` checks it with a real request.
+
+### Every Token After a Compaction Copied All Compacted Tokens
+
+**Commit:** `b547f7b3c` | Major: speed. Since the first version. Nobody had noticed: the versions were compared with each other, where the work for a token was the same (the independent review of `996427333` had asked about 9% less speed after a compaction than in an older version), and never a token after a compaction with one before it on a model with large attention.
+
+The K and V of the compacted tokens were inputs of the graph. For every ubatch, so for every generated token, the tokens of all layers were copied in the memory of the host and then to the device, and no graph could be used again. The time per token before and after a compaction, on a random model with four layers whose attention has the size of that of Llama 3 8B (M2 Pro, Metal, F16 cache, a machine in normal use):
+
+| Compaction | Tokens kept | Version before: ms per token, before → after | Now: ms per token, before → after |
+|---|---|---|---|
+| 2,048 tokens at ratio 2, context of 4,096 | 1,014 | 5.3 → 7.5 (+41%) | 5.2 → 5.6 (+7%) |
+| 8,192 tokens at ratio 2, context of 16,384 | 4,086 | 6.0 → 12.2 (+104%) | 6.0 → 6.7 (+10%) |
+| 8,192 tokens at ratio 8 | 1,022 | 6.0 → 7.6 (+26%) | 5.9 → 5.7 (−4%) |
+| 8,192 tokens at ratio 2, no flash attention | 4,086 | 8.2 → 14.8 (+81%) | 8.1 → 8.9 (+10%) |
+| 8,192 tokens at ratio 8, `solver` with weights | 1,022 | 5.9 → 8.2 (+40%) | 6.0 → 6.2 (+4%) |
+
+Medians of seven runs of each version, taken in turns, 40 tokens each.
+
+The compacted tokens in use are now tensors of the cache, in the memory where the cells are. They are uploaded once after a change, and a graph is used again as without a compaction (integration guide, The Compacted Tokens on the Device). A compaction takes longer than before, because it allocates and uploads them: 59 ms instead of 33 for 8,192 tokens at ratio 8, and 126 instead of 80 at ratio 2. They take memory twice, 128 KiB each on the host and on the device for a token of an 8B model.
+
+`test-kv-compact-memory` checks that graphs are used again, that they give the logits of new ones, that a copy shares the tensors, and that they are freed with the last sequence. `test-kv-compacted-prefix` checks that every operation gives the data a new name.
+
+### A Decode Could Run Out of Memory After a Compaction Had Freed the Cells
+
+**Commits:** `6e307369e` (saved plans), `b4b7fb343` (an error instead of an exception), `b547f7b3c`, `02ba69050` (a single chat) | Major: the error "Compute error." for every running request, with the replaced cells gone. Critical for the exception (last point), which can end the program. Found by reading what the compute buffers are reserved for.
+
+The context reserves its compute buffers for the largest graph. That one had no compacted tokens. With them every layer joins their K and V with those of the cells, so the first decode after a compaction needed larger buffers: 55 MiB instead of 20 on stories15M with 8,000 tokens. If the device could not give them, the decode failed, and the cells that the compaction had replaced were already freed. The weights of the methods with a solver were worse. They had a row for every token of the ubatch: 8.6 GB for 4,096 compacted tokens of an 8B model with 32 heads and 32 layers and a ubatch of 512, on the host and again on the device.
+
+- A compaction allocates the tensors and the compute buffers of everything that can follow before it frees a cell. If that fails, it answers with an error, and the sequence is as it was. A load of a compacted state does the same.
+- The weights are one row for each head and layer. They are added to the logits of the attention.
+- Reserving the largest graph is not enough. The allocator makes a new plan when the nodes of a graph change, and in a plan of its own a graph for one token can need more memory than the one for a whole ubatch. The plan of the largest graph of each kind is saved and used again. With a part of the model on the CPU there are more kinds, because small ubatches run on other devices (integration guide, Compute Memory).
+- A single chat can need more memory than all chats together. On Metal, flash attention copies the K and V of a chat if the ubatch has 20 or more tokens of it. With four chats and a ubatch of 32 the reserved graph had no copies, and the buffer grew in a decode of 12 generated models, most of them with a sliding window. Both graphs are reserved and have a plan. A sweep over all models on the GPU found this. The same sweep on the test device could not: that device made no copies, and now does.
+- A random test found five more models whose graphs did not fit the saved plans: MiniMax-01 with some of the chats, Beam with a ubatch without outputs, the hybrid models Jamba and PLaMo 2 by the tokens of each chat, and Metis 16 with its four rows for each token. The first version of the test had a list of models that may make new plans, with the note that these need no more memory. That was wrong: in 200 random contexts the buffers of MiniMax-01 and Beam grew. Gemma 4 had the same defect in its last layers. The list is gone, all of these have plans now, and the choice is a function of its own (`src/llama-kv-compact-plans.h`). The last sweep before publishing found one more mistake there, in a value that this function gets: the context counted the rows of the last layers of Gemma 4 as if every chat had its own part of the mask, which it does not have on a shared cache without flash attention. The graph and the context use the same function for this now (`graph_prunes_layers()`).
+- Then the test device got the rule of CUDA, SYCL and Vulkan, which take over every operation with many rows from the CPU, not only matrix multiplications as Metal does. The norms of Q and K have a row for each head and token, and the biases of experts one for each expert and token, so they change the device at other numbers of tokens. In 20 contexts for each model, the buffers of flint-moe, gpt-oss-moe and granite_swa-dense grew. There are plans for all these numbers now.
+- A failed reservation is tried again before the next decode, and a decode without memory returns an error: only the ubatches that it had finished stay. A decode after a changed setting (embeddings, samplers) could throw a C++ exception through the C API instead, which ended a program that does not catch it. Upstream has this too.
+
+`test-kv-compact-memory` (new, eight models and the MoE cache) runs on a test device whose allocations fail one after the other, and decodes random ubatches in random contexts, for six more models too. `test-kv-compact-plans` (new) tries 185 million ubatches, and found two gaps that random contexts had not: more than 31 chats in a ubatch without outputs, and one without outputs next to one with a single output in a model with more than 31 heads. On the version before, it reports 318 to 354 failures for each of the six models that can be compacted, and then the process stops: for Qwen3.5 with that exception, for the other five in the allocator (last point of the next entry). LLaDA, the encoder, stops with the exception too. The random test with 20 contexts for each generated model that can be compacted, and a sweep on the GPU until the cache was full, found no compute buffer that grew in a decode. The one exception is a limit on Metal (integration guide, Compute Memory).
+
+### Tensors Could Be Placed Behind the End of a Compute Buffer
+
+**Commits:** `6e307369e` (the size of the buffers), `49ba1bd56` (the inputs), `0b843421c` (empty tensors) | Three defects of upstream. The first and the last one are not reported yet. The second one is issue 35474, and the fork has the change of pull request 33921 (not merged yet). Critical where they happen: the process stops, or an input overwrites others. The first one was found in the fork's saved plans (above), by a review of that code before it was published, and then in upstream's shared buffers. The last one was found by running the new memory test on the published version.
+
+- The allocator frees a compute buffer before it makes a larger one. If there is no memory for the larger one, the next graph gets a buffer of its own size. Another context that shares the buffers, like a draft, or a saved plan still had its places in the old buffer and used them (`GGML_ASSERT` in `ggml_backend_tensor_alloc()`). The allocator now compares the size of its buffers with what a plan needs.
+- The allocator did not notice that an input had become larger if no operation reads it. The input kept its place, and writing it overwrote the ones after it. In a draft with Qwen4Exp these were the token ids.
+- A graph can have only empty tensors on a device: a ubatch without outputs, if the device computes only the output layer. The buffer for them is empty, unless there is a larger one from before, and it has no address. The allocator took an empty tensor in it for one that had no place yet. It placed the tensor again for the next operation that reads it, and stopped (`GGML_ASSERT(tensor->buffer == NULL)`). A decode came to this point when memory had been missing after a compaction. That memory is allocated before now, so the memory test does not come there any more, but any growth that fails could. An empty tensor has its place now when it has a buffer.
+
+`test-alloc` covers all three (`smaller_buffer_after_grow_fail`, `reallocation_orphan_leaf`, `empty_tensors_in_empty_buffer`), and stops without each of the changes. `test-kv-compact-memory` lets a compute buffer fail to grow while a sequence is compacted, and checks the decodes after it.
+
+### A Shift That Failed Left Keys of the Old Positions in the Cache
+
+**Commits:** `b4b7fb343` (the cells), `b547f7b3c` (the compacted tokens) | Major: wrong text without an error, when memory is short. For the cells it is upstream's defect.
+
+A context shift or a cache reuse rotates the cached keys with a graph before the next decode. If that graph could not be allocated or computed, the error was logged, and the decode went on: new positions with keys of the old ones. The function has no result, so nothing could find out. The same was true for the shift of compacted tokens, which ran in a graph for all of them at once, with memory that nobody had reserved.
+
+The update throws now. `llama_decode()` returns -2 and changes nothing, and the next decode tries the shift again. The compacted tokens are shifted in parts that fit into the reserved buffers. `test-kv-compact-memory` lets every allocation of a shift fail, for plain and compacted sequences, and compares the logits after the next decode with those of a shift that worked.
+
+### A Merged Compacted Sequence Could Be Saved but Not Loaded
+
+**Commit:** `4423afae8` | Major, only in the library: the server never copies a sequence onto a used one. Found by a random test of the store.
+
+`llama_memory_seq_cp()` adds the compacted tokens of its source to those that the destination has. If the two have other positions, the result can have more tokens than either of them stood for. The number of tokens that a compacted prefix stands for was the larger one of the two, and a load refuses a state that has more tokens than it stands for. So the merged sequence worked and could be saved, and the file could not be loaded. The number is now never smaller than the number of tokens. `test-kv-compacted-prefix` runs 20,000 random operations on the store, saves and loads among them.
+
+### A Save on Windows Failed While Another Program Had the Old File Open
+
+**Commit:** `c5ace479b` | Major, only on Windows: the rest of the fix for the save that destroyed the last good file (above). The old file stayed good, but the save failed.
+
+A save writes a new file and then puts it in the place of the old one. Windows refuses that while another program has the old file open without allowing its removal: a virus scanner, a backup, the search index, another server that loads it. Next to a program that read the file all the time, 115 of 120 saves failed on a hosted machine. No check could notice: the new code had never been compiled on Windows.
+
+The file is now replaced with the semantics of POSIX if the file system can do that, which works next to a reader that allows removal, and all loads of the library open their file that way. For the others, a save tries again for up to two seconds. The new file also gets the access list of the old one. `test-state-file` checks both kinds of readers, and the access list, on a hosted Windows machine.
+
+### The Answer to a Failed Save Came Before Its Temporary File Was Gone
+
+**Commit:** `22da3f2db` | Minor. Found by the server tests on a hosted Linux machine.
+
+The save of a slot sent its error while the unfinished new version of the file (`llama-state-*.tmp`) still existed, and removed it a moment later. A client that looked at the directory at once could find a file of a save that had ended. With a removal that takes 0.3 s, 5 of 5 answers came too early. The file is now removed before the answer is sent. `test_first_save_that_fails_leaves_no_file` looks after each of 20 failed saves.
+
+### `/compact` Could Not Be Reached Through `llama serve`
+
+**Commit:** `c13a852b5` | Minor. Found while the merge of `e87e6459b` was reviewed: upstream had just fixed the same gap for the directory of the downloaded models.
+
+`llama serve -m <model>` loads the model in a service that runs in the background, a router. The router had the route only if it was started with `--endpoint-compact` itself, so a request for a model with the option ended in a 404. The variables of `/compact` (`LLAMA_COMPACT_ALLOWED_METHODS`, `LLAMA_COMPACT_TIMEOUT_MS`) that the command had did not reach the server of the model either. A router now always forwards the request, and the server of the model decides. The variables are passed on. `test_llama_serve_compaction` covers both.
+
+### All Answers to One Request Began With the Same Token
+
+**Commit:** `2d4c18172` | Upstream's defect, not reported yet. Major: only with `--backend-sampling`, which is off by default. Found by running the server tests with it, as upstream does.
+
+With `n` or `n_cmpl` above 1, the answers share the evaluation of the prompt. Its last token was sampled once in the backend, with the sampler of the first answer, and every answer took this result as its first token. With 8 answers at a high temperature, all 8 began with the same token. A request with several answers now samples on the CPU, where each answer has its own sampler. `test_each_answer_samples_its_first_token` fails without the fix.
+
+### A Chat Got No Probabilities While Another One Sampled in the Backend
+
+**Commit:** `4b5896fbf` | Upstream's defect, not reported yet. Major: wrong values in the answer, only with `--backend-sampling`. Found on 2026-12-28 by a hosted run of the server tests with sampling in the backend.
+
+A request with `n_probs` or `logprobs` samples on the CPU. The server asked the context how many logits there are for each token. While any other chat samples in the backend, the answer is 0 for a chat that does not. In a stream these tokens had no probabilities. In an answer in one piece they had the log probability 0, which means certainty, and no alternatives. The text was right. The server now takes the logits of the whole vocabulary if the backend has none for the token.
+
+`test_n_probs_next_to_backend_sampling` fails without the fix. `test_shared_cells.py` had run next to the defect without seeing it: it compared two answers token by token up to the first difference, and a missing entry looked like one. It passed 8 times of 8. Now it also checks that every token has its probabilities.
+
+### Kimi Linear Stopped at Startup With 3 Slots and a Cache for Each
+
+**Commit:** `a92d9d45b` | Upstream's defect, not reported yet. Critical for this model with `--no-kv-unified` and 3, 5 or 6 slots: `GGML_ASSERT(ggml_can_repeat(b, a))` while the context is created. With 2, 4 or 8 slots it worked.
+
+The compute buffers of Kimi Linear and MiniMax-01 are reserved with a single sequence, because that needs the most memory there. With one stream for each sequence, the reserved graph has all streams, and each of them has as many tokens. The 512 tokens of a ubatch cannot be shared by 3 streams. MiniMax-01 did not stop, but had no room for the last token in the plan, so the first long prompt needed a new one. The tokens of the reserved graph are now a multiple of the streams.
+
+`test-seq-cp` creates both kinds of context for both models, and `test-kv-compact-memory` checks that one sequence of three fits into the plan, on every device.
+
+### CogVLM Gave the Logits of Other Tokens
+
+**Commit:** `c829f1063` | Upstream's defect, not reported yet. Major: wrong text. Found by the random test above, which compares the logits of a chat alone with those of the same chat next to others.
+
+A graph computes logits only for the tokens that have an output. The one of CogVLM computed them for every token, and the context reads the first rows. A prompt has an output for its last token only, so the first token of an answer came from the logits of the first token of the last ubatch. The last layer leaves out the other tokens now, as in all other models.
+
+`test-llama-context` has a new case (`multi_seq`) that decodes three chats in one ubatch with an output for the last token of each, and compares them with each chat alone with outputs for all tokens. Upstream's cases use one chat, or an output for every token. It runs with all 161 generated models.
+
+### PLaMo 2 Mixed Up Several Chats
+
+**Commit:** `6f608c415` | Upstream's defect, not reported yet. Critical: with two or more chats in a ubatch, each one read the input of the others, or the process stopped (`GGML_ASSERT` for a view behind the end of a tensor). Found by the same test.
+
+The recurrent layers swapped the tokens and the chats of their input before they split it into heads. For one chat that changes nothing. They also wrote the new states at the place of the first state times the number of chats: right for one chat and for the first ones, and otherwise the state of another chat, or a place behind the end. Both are fixed, and `multi_seq` covers them.
+
+### A Ubatch Could Get One Chat Too Many
+
+**Commit:** `7ad3802ba` | Upstream's defect. The open pull request 35230 makes the same change. Major, only with fewer tokens in a ubatch than chats (`-ub` smaller than `-np`): the compute buffers are reserved for `n_ubatch` tokens.
+
+`split_equal()` takes a token of each chat at least, and stopped only after it had one chat more than `n_ubatch`. So a ubatch had `n_ubatch + 1` tokens. `test-batch-alloc` covers it (`split_equal_more_seqs_than_tokens`).
+
+### Intel Processors with AMX Gave Wrong Numbers
+
+**Commits:** `b8de67cc7` (weights of a single block), `d533b1c24` (several matrices) | Two defects of upstream, only on processors with AMX (Intel Xeon since 2023). The first is in the code since its first version of October 2024 and is not reported. The second is issue 29670, closed without a fix; the fork has the change of pull request 29671 (not merged yet). Critical: it writes behind the end of a tensor. Found on 2026-12-28 by a hosted run of the server tests.
+
+A decision model with non-causal attention gave another value with every evaluation, and no number at all after a few of them, on the hosted machines with AMX only. `--no-repack` avoids the kernels for AMX, and with it all values were right.
+
+- **A single block.** The kernel for 32 tokens at once goes through a row of the weights block by block. The first block has to replace what the memory of the result had before, and the others add to it. If a row has one block only, this one was added too, so the result depended on the tensors that had used the memory earlier. A block of Q8_0, Q4_0 or Q4_1 has 32 values, so this takes weights with 32 inputs. The model of the test has an embedding length of 32. Larger models do not, but they can have a narrow projection.
+- **Several matrices.** If the input has several matrices, the kernels took the distance between two results, which is in bytes, for a number of floats. The second result and all after it were written four times as far behind the first one: behind the end of the tensor, over whatever was there. Their own places kept old data. With quantized weights the kernels also moved on in the weights for each matrix, although all matrices share them, and read behind their end. Hybrid models such as Qwen3.5 have this kind of multiplication when a ubatch has several chats.
+
+The second defect was found first, by reading the code, and fixed first. The new test passed with that fix, but the model still gave exactly the same wrong values: it does not have such a multiplication. The test had used weights with 512 inputs only.
+
+`test-cpu-buffer-types` (new) multiplies one to five matrices by weights in each special buffer type that the processor has, from a single block for each row up to 512 inputs, over a result that is filled with NaN before, and compares the results with those of normal buffers. With both fixes all 864 checks pass on 11 hosted machines with AMX (three types of Intel Xeon). With the code of upstream 594 of them fail, or the test stops with a segmentation fault after the first 31, depending on the type. Without the first fix 54 fail, without the second one 576 (or the test stops). The decision model gives the right value there with both, with 1, 2 and 4 threads. The hosted Linux jobs print the type of the processor now: only some of the machines have AMX.
+
+### Metal Stopped for Some Numbers of Experts
+
+**Commit:** `0e706c59e` | Upstream's defect. The general case is not reported; upstream adds a kernel when a new model needs one (18667 for 5 experts, 20411 for 22, 30610 for 9). Critical for the models that it hits: a segmentation fault. Found on 2026-12-29, when the generated model of gpt-oss got another number of experts for a test of something else.
+
+For a ubatch of 32 tokens or more, Metal sorts the tokens by their experts, with a kernel that is compiled for the number of experts that each token uses. There are kernels for 1, 2, 4, 5, 6, 8, 9, 10, 16 and 22. With any other number, for example with `--override-kv <arch>.expert_used_count=int:3`, there was no kernel, and the process stopped at the first long prompt.
+
+Metal now takes the kernels for shorter ubatches in this case. They work for every number and are slower. `test-backend-ops` has a multiplication for each number from 1 to 24.
+
+### The Hosted Checks Did Not Run What They Promised
+
+**Commit:** `e3eb5a7b4` | Infra. Found on 2026-12-28, in the first hosted runs after a long break.
+
+- The step for the server tests has never run a test since it was added on 2026-03-24. It used an option that the installed pytest does not know, and sent the output through `tail`, which hides the exit code. The check was green.
+- The Windows check stopped at the first step: it asked for a version of Visual Studio that the image no longer has. It would have built the library without its tests.
+- A second Mac job ran the operator tests, which the first one runs too, and waited for one of the few Mac machines.
+
+Now the server tests run on Linux with the generated models, once more with sampling in the backend, and the library tests run on Linux, Windows and the Mac. The first complete runs found the failed saves on Windows (above), and a graph that had no saved plan (Qwen3.5 with several chats and a part of the model on the CPU).
+
+### The Numbers of March 2026 Did Not Show What They Claimed
+
+**Commit:** `f8a27df69` | Docs. Found on 2026-12-28, when the speed after a compaction was measured again. The benchmark page, the highlights and the changelog had these three claims:
+
+- **Up to 63% more tokens per second after a compaction** (Qwen3-8B, 8K, ratio 8). The table compared 9.3 with 5.7 tokens per second. That baseline is a fifth of the speed of the same model at a short context, without flash attention in both columns, and with timers that stopped before the GPU had finished (above). The full run two days later (`bench-results/full-20260315-215722/compaction-quality.csv`, 16 models, ratios from 2 to 50) has a slower decode after a compaction in all of its 96 rows: 14.5 instead of 24.5 tokens per second for the same model at ratio 8. The first entry of this group is the reason.
+- **256K tokens of effective context from a cache of 64K, with all facts recalled.** `scripts/bench-256k-effective.py` starts a new conversation in each of its 49 to 57 cycles and adds up their lengths. None was longer than 7,055 tokens. The question for the ten facts has these facts in its own system prompt. So the test says nothing about a compaction or a long context. A slot ends at its context size, and a compacted sequence cannot be compacted again.
+- **50x compression with 10 of 10 facts recalled.** In the only test at that ratio (`scripts/bench-1m-iterative.py`), the question has the facts in its system prompt, too. The cosine of 0.9967 is that of the next token after 3,276 tokens of text.
+
+The claims are withdrawn. The benchmark page has a new measurement of the speed. The cosines of March are kept, with their date.
 
 ---
 

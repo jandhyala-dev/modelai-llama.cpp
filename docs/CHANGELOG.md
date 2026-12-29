@@ -152,7 +152,7 @@ Audited fork against arXiv:2602.16284 reference implementation. Identified 16 ga
 - **Single-layer refit** — Re-fit beta/V for one layer without re-selecting positions
 - **High-compression auto-tuning** — When ratio >= 10x, auto-apply stronger solver parameters
 - **Residual reporting** — Mean partition-sum relative error for quality gate decisions
-- **Tensor cache invalidation** — `bump_version()` after single-layer refit
+- **Tensor cache invalidation** — `bump_version()` after single-layer refit (since 2026-12-28 `data_changed()`)
 
 ### Benchmark Results
 - **50x compression** on Qwen3-30B-A3B: cosine 0.9967 for the next token
@@ -204,7 +204,7 @@ Audited fork against arXiv:2602.16284 reference implementation. Identified 16 ga
 ## Upstream Sync
 
 ### Process
-- Weekly CI sync of `ggml-org/llama.cpp:master` into `upstream-sync` branch (Saturday 2PM PDT)
+- Weekly CI sync of `ggml-org/llama.cpp:master` into `upstream-sync` branch (Saturday 2PM PDT). By hand since GitHub disabled the workflow for inactivity (`docs/UPSTREAM-SYNC.md`)
 - 3 long-lived branches: `modelai-main`, `upstream-master`, `upstream-sync`
 - Emergency same-day sync for security patches
 
@@ -237,6 +237,22 @@ Audited fork against arXiv:2602.16284 reference implementation. Identified 16 ga
 
 ---
 
+## Compacted Tokens on the Device, and Checks That Run (2026-12-28)
+
+Details and commits are in `docs/BUGS-AND-FIXES.md`.
+
+- A token after a compaction takes about as long as before it. The compacted tokens were copied to the device again for every token, for every layer, and no graph was used twice: with 4,086 kept tokens a token took twice as long. They are tensors of the cache now, uploaded once. `docs/benchmark-fork-vs-upstream.md` has the numbers
+- A compaction allocates all the memory that the kept tokens will need before it frees a cell, and fails without a change if there is none. Before, the next decode could fail, and with it every running request
+- The weights of the solver methods are one row for each head and layer. They had one for each token of a ubatch: 8.6 GB for 4,096 kept tokens of an 8B model
+- `llama_decode()` returns -2 when the memory for its graphs or for a pending K-shift is missing. It threw an exception, or went on with the keys of the old positions. Only ubatches that were finished before stay in the cache, and the next decode tries again
+- A compute buffer that could not grow no longer stops the process, neither at the next graph of a draft context nor at a ubatch without outputs. An input that no operation reads no longer overwrites others when it becomes larger. All three are defects of upstream
+- A compacted sequence that was merged from two can be saved and loaded (library only)
+- Windows: a save works while another program reads the old file. The new file keeps the access list of the old one
+- Defects of upstream, fixed by the fork: several answers to one request do not begin with the same token when the backend samples (`--backend-sampling`), a chat gets its probabilities while another one samples in the backend, Kimi Linear starts with `--no-kv-unified` and 3 slots, CogVLM begins its answer with the right token, PLaMo 2 keeps several chats apart, a ubatch has no token too many if there are more chats than tokens in it (upstream pull request 35230), Intel processors with AMX compute the right numbers for weights with 32 inputs and for several matrices in a tensor (the latter is upstream pull request 29671), and Metal no longer stops if a model uses 3, 7 or another number of experts that has no kernel
+- The hosted checks run what they promise: the server tests on Linux, also with sampling in the backend, and the library tests on Linux, Windows and a Mac. The step for the server tests had never run one
+- Three claims from March 2026 are withdrawn: +63% decode speed after a compaction, 256K of effective context from a cache of 64K, and 10 of 10 facts recalled at a compression of 50x
+- New test: `test-kv-compact-memory` (eight models and the MoE cache) runs on a device whose allocations fail one after the other, checks that a decode needs no memory that was not reserved, also with random ubatches in random contexts, and compares the logits. `test-kv-compact-plans` tries every small ubatch against the plans that a context saves. `test-cpu-buffer-types` compares the special kernels of the processor (AMX, repacked weights) with the normal ones. Extended: `test-alloc` (saved plans, buffers that could not grow, inputs that nothing reads), `test-seq-cp` (16 models), `test-llama-context` (several chats in a ubatch), `test-batch-alloc`, `test-kv-compacted-prefix` (20,000 random operations), `test-state-file` (Windows), `test-backend-ops` (each number of experts from 1 to 24), `test_shared_cells.py`
+
 ## The Right Conversation, and Compaction Methods That Decode (2026-12-28)
 
 Details and commits are in `docs/BUGS-AND-FIXES.md`.
@@ -251,7 +267,7 @@ Details and commits are in `docs/BUGS-AND-FIXES.md`.
 - A chat that is shorter than the sliding window of its model (Gemma 3 and 4 and others) goes on from what its slot holds. Every turn computed the last reply again (upstream pull request 35292)
 - A context checkpoint that fails to load leaves the rest of its sequence, so an older checkpoint still works. The fork removed the whole sequence since 2026-12-25; only programs that use the library could get there (upstream pull request 34974)
 - `/compact` answers 501 with the reason `no_kv_cache` for a model without attention and for the sparse-attention caches. It was a 500
-- Defects of upstream, fixed with the changes of open upstream pull requests: cache reuse is off for recurrent and hybrid models, where removed text came back in the answers (34757); a shift does not multiply the cached keys by the RoPE magnitude factor again (36012); a request with several answers does not end all others when a batch is decoded in parts (35577); several questions about an image do not stop a server with a non-causal decision model (35597)
+- Defects of upstream, fixed with the changes of open upstream pull requests: cache reuse is off for recurrent and hybrid models, where removed text came back in the answers (34757); a shift does not multiply the cached keys by the RoPE magnitude factor again (36012, which upstream has merged since); a request with several answers does not end all others when a batch is decoded in parts (35577); several questions about an image do not stop a server with a non-causal decision model (35597)
 - Defects of upstream, fixed by the fork: a context shift or cache reuse does not move the text of another answer to the same request, and the old text in slots that wait gives its cells to a request that needs them, instead of an error for every running request
 - New tests: `test_slot_revision.py`, `test_compact_decoding.py`, `test_prompt_reuse.py`, `test_shared_cells.py`, `test_many_requests.py` (8 clients on a cache that is too small for them), `test-kv-compact-archs --decoding`, `test-llama-archs --kv-shift` in the main gate, a server that is killed during a save, embeddings and decisions next to a compacted slot, checkpoints that are cut off on all ten kinds of memory. The harness of the server tests refuses a port that another server holds (`test_harness.py`)
 - 32 upstream commits, among them BF16 activations (`--act-type`), top-k straight from the logits, and a prompt cache that saves a conversation before another one takes its slot. `llama_context_params` has a new field (`type_act`), so programs that link the library must be compiled again. Clients of the server are not affected
@@ -302,13 +318,13 @@ After the independent review of `660f7c105` (FAIL, findings F1 to F4 and C1 to C
 | Metric | Value |
 |--------|-------|
 | Fork-specific commits | More than 370 without merges (2026-12-28), 114 of them with "fix" in the subject |
-| Bugs | 101 entries in `docs/BUGS-AND-FIXES.md` |
+| Bugs | 119 entries in `docs/BUGS-AND-FIXES.md` |
 | Models validated | 17 (15 pass quality gate) |
 | Architectures supported | 5 (standard, iSWA, hybrid, hybrid-iSWA, IMROPE) |
 | Compaction methods | 10 (`docs/kv-compaction-algorithm.md`) |
 | Best quality (cosine) | 0.999 (Qwen3-30B-A3B at 4K/2x) |
 | Decode speed after a compaction | 91 to 104% of the speed before it (2026-12-28, `docs/benchmark-fork-vs-upstream.md`) |
-| Tests (2026-12-28) | 104 in the main gate, 23 in the model gate, 3 with Python, and 50 files of server tests |
+| Tests (2026-12-28) | 126 in the main gate, 23 in the model gate, 3 with Python, and 50 files of server tests |
 | Engine test tiers | 8 (pytests → live dashboard) |
 | CI workflows | 9 in the tree, 6 active on GitHub (`docs/UPSTREAM-SYNC.md`) |
 | Adversarial review rounds | Every merge gated |
