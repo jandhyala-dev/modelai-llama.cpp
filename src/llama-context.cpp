@@ -1448,7 +1448,7 @@ void llama_context::sched_reserve_compacted() {
 
     std::vector<llama_seq_id> seq_ids; // without a plan
     for (const auto & [data_id, seq_id] : kv->compacted_prefix_in_use()) {
-        if (sched_plan_find(*kv, seq_id, n_tokens, n_tokens) == nullptr) {
+        if (sched_plan_find(*kv, seq_id, { n_tokens, /*.n_seq_tokens =*/ n_tokens, /*.n_slices =*/ 1, /*.n_rows =*/ n_tokens, /*.n_outputs =*/ n_tokens }) == nullptr) {
             seq_ids.push_back(seq_id);
         }
     }
@@ -1490,68 +1490,51 @@ void llama_context::sched_reserve_compacted() {
 bool llama_context::sched_plan_add(llama_kv_cache & kv, llama_seq_id seq_id) {
     llama_kv_cache * kv_swa = llama_kv_compact_get_swa_cache(memory.get());
 
-    kv.compacted_prefix_set_full(seq_id);
-    if (kv_swa) {
-        kv_swa->compacted_prefix_set_full(seq_id);
-    }
-    const auto mctx = memory->init_full();
-    kv.compacted_prefix_set_full(-1);
-    if (kv_swa) {
-        kv_swa->compacted_prefix_set_full(-1);
-    }
-    if (!mctx) {
-        return false;
-    }
-
-    // the most sequences in a ubatch: with several streams, one with compacted tokens holds one sequence
-    const uint32_t n_seqs   = seq_id >= 0 && kv.get_n_stream() > 1 ? 1 : cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
-    const uint32_t n_host   = n_tokens_host();
-
-    struct shape {
-        uint32_t n_ubatch_min;
-        uint32_t n_ubatch;
-        uint32_t n_seqs;
-        uint32_t n_outputs;
+    // a full cache for a ubatch of this many sequences, which have a stream each if there are several
+    const auto init_full = [&](uint32_t n_seqs) {
+        const uint32_t n_stream = kv.get_n_stream() > 1 ? n_seqs : 1;
+        kv.compacted_prefix_set_full(seq_id, n_stream);
+        if (kv_swa) {
+            kv_swa->compacted_prefix_set_full(seq_id, n_stream);
+        }
+        auto res = memory->init_full();
+        kv.compacted_prefix_set_full(-1, 0);
+        if (kv_swa) {
+            kv_swa->compacted_prefix_set_full(-1, 0);
+        }
+        return res;
     };
-    std::vector<shape> shapes;
 
-    // Small ubatches. The number of sequences shapes a graph too: recurrent layers have a state for each of them, and attention can
-    // have a list of cells for each. All of them have as many tokens, so more sequences can have fewer tokens in all. They come first:
-    // then the first plan with room for the tokens of a ubatch also has room for its sequences.
-    // The graphs of several streams are built for all of them, and there is no small one for more streams than n_host
-    const uint32_t n_seqs_min = seq_id >= 0 || kv.get_n_stream() == 1 ? 1 : n_seqs;
-    uint32_t n_most = 0;
-    for (uint32_t n = n_seqs; n >= n_seqs_min; --n) {
-        if (n_host/n*n > n_most) {
-            n_most = n_host/n*n;
-            shapes.push_back({ 1, n_most, n, n_host });
+    llama_kv_compact_plan_params params;
+    params.n_seqs         = seq_id >= 0 && kv.get_n_stream() > 1 ? 1 : cparams.n_seq_max; // with several streams, one with compacted tokens
+    params.n_tokens       = std::min(cparams.n_ctx, cparams.n_ubatch);
+    params.rows_per_token = graph_rows_per_token();
+    params.n_host         = 0;
+    if (model.n_gpu_layers() <= llama_model_n_layer_offload(&model) || model.has_tensor_overrides()) { // a part of the model is on the CPU
+        const uint32_t n_rows_max = params.n_tokens*params.rows_per_token.back();
+        while (params.n_host < n_rows_max && !takes_over(GGML_OP_MUL_MAT, params.n_host + 1)) {
+            params.n_host++;
         }
     }
+    params.seq_rows       = llama_model_is_hybrid(&model);
+    params.pads_outputs   = graph_pads_outputs(/*compacted =*/ seq_id >= 0);
+    params.no_outputs     = model.hparams.n_expert_groups > 1; // the last layer does not choose groups then
+    // where the sequences share a stream, on a device that copies the K and V of a sequence for flash attention, but only if the ubatch has
+    // enough tokens of it (Metal: 20)
+    params.one_seq        = kv.get_n_stream() == 1;
+    params.any_seqs       = model.arch == LLM_ARCH_MINIMAX_01; // a tensor has the square of the tokens of each [TAG_RESERVE_DIAG_DECAY]
 
-    // Large ubatches. The last layer computes the outputs only, so one with few of them is a mix of both.
-    // Where a single sequence can need more memory than all of them [TAG_RESERVE_DIAG_DECAY], both are reserved. The plan is the one of
-    // the single sequence, and a ubatch with several gets a new one, for which there is room
-    const bool diag_decay = model.arch == LLM_ARCH_MINIMAX_01;
-    for (const uint32_t n_outputs : { n_host, n_tokens }) {
-        if (n_outputs > 0) {
-            shapes.push_back({ n_host + 1, n_tokens, n_seqs, n_outputs });
-            if (diag_decay && n_seqs > 1) {
-                shapes.push_back({ n_host + 1, n_tokens, 1, n_outputs }); // takes the place of the plan before it
-            }
-        }
-    }
-
-    for (const shape & cur : shapes) {
-        const uint32_t n_most_tokens = seq_id >= 0 ? cur.n_ubatch : n_tokens_all_streams(cur.n_ubatch); // with compacted tokens: one stream
-        if (!graph_reserve(n_most_tokens, cur.n_seqs, std::min({ cur.n_ubatch, cur.n_outputs, cparams.n_outputs_max }), mctx.get())) {
+    for (const llama_kv_compact_plan_shape & shape : llama_kv_compact_plan_shapes(params)) {
+        const auto     mctx      = init_full(shape.n_slices);
+        const uint32_t n_outputs = std::min(shape.n_outputs, cparams.n_outputs_max);
+        // the layers that compute the outputs only have a row for each token that is marked as an output
+        const uint32_t n_per_seq = model.graph_prunes_layers(cparams) ? (shape.n_rows + shape.n_slices - 1)/shape.n_slices : 0;
+        if (!mctx || !graph_reserve(shape.n_ubatch, shape.n_slices, n_outputs, mctx.get(), /*split_only =*/ false, /*sizes =*/ nullptr, n_per_seq)) {
             return false;
         }
 
         sched_plan res;
-        res.n_ubatch_min = cur.n_ubatch_min;
-        res.n_ubatch     = cur.n_ubatch;
-        res.n_outputs    = cur.n_outputs;
+        static_cast<llama_kv_compact_plan_shape &>(res) = shape;
         if (seq_id >= 0) {
             res.n_tokens = kv.get_compacted_prefix()->get_seq(seq_id)->compacted_token_count();
             res.weights  = kv.compacted_prefix_weights(seq_id);
@@ -1560,7 +1543,7 @@ bool llama_context::sched_plan_add(llama_kv_cache & kv, llama_seq_id seq_id) {
 
         // the graphs of fewer compacted tokens have the same nodes, if the weights are in the same layers
         const auto same = std::find_if(sched_plans.begin(), sched_plans.end(), [&](const sched_plan & other) {
-            return other.n_ubatch == res.n_ubatch && other.n_outputs == res.n_outputs && other.weights == res.weights;
+            return other.has_room(res) && other.weights == res.weights;
         });
         if (same != sched_plans.end()) {
             *same = std::move(res);
@@ -1571,45 +1554,54 @@ bool llama_context::sched_plan_add(llama_kv_cache & kv, llama_seq_id seq_id) {
     return true;
 }
 
-// With a part of the model on the CPU, the devices take over the operations with many rows only (op_offload). Returns the most rows
-// where they do not, or 0 if there is no such difference
-uint32_t llama_context::n_tokens_host() const {
-    if (model.n_gpu_layers() > llama_model_n_layer_offload(&model) && !model.has_tensor_overrides()) {
-        return 0;
+// With a part of the model on the CPU, the devices take over the operations with many rows only (op_offload). Returns whether one of them
+// does so with this operation
+bool llama_context::takes_over(ggml_op op, uint32_t n_rows) const {
+    ggml_tensor probe = {};
+    probe.op    = op;
+    probe.type  = GGML_TYPE_F32;
+    probe.ne[0] = 1;
+    probe.ne[1] = n_rows;
+    probe.ne[2] = 1;
+    probe.ne[3] = 1;
+    return std::any_of(backend_ptrs.begin(), backend_ptrs.end(), [&](ggml_backend_t backend) {
+        return ggml_backend_offload_op(backend, &probe);
+    });
+}
+
+// The numbers of rows for each token that the operations have which a device can take over
+std::vector<uint32_t> llama_context::graph_rows_per_token() const {
+    std::vector<uint32_t> res = { 1, model.graph_rows_per_token() };
+    // Metal takes over matrix multiplications only. CUDA, SYCL and Vulkan take over every operation with weights: the norms of Q and K have
+    // a row for each head, and the biases of the experts have one for each expert
+    if (takes_over(GGML_OP_MUL, INT32_MAX)) {
+        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+            for (const uint32_t n : { model.hparams.n_head(il), model.hparams.n_head_kv(il), model.hparams.n_expert_used(il) }) {
+                res.push_back(std::max(n, 1u));
+            }
+        }
     }
-    const auto offloads = [&](uint32_t n_rows) {
-        ggml_tensor probe = {};
-        probe.op    = GGML_OP_MUL_MAT;
-        probe.type  = GGML_TYPE_F32;
-        probe.ne[0] = 1;
-        probe.ne[1] = n_rows;
-        probe.ne[2] = 1;
-        probe.ne[3] = 1;
-        return std::any_of(backend_ptrs.begin(), backend_ptrs.end(), [&](ggml_backend_t backend) {
-            return ggml_backend_offload_op(backend, &probe);
-        });
-    };
-    uint32_t res = cparams.n_ubatch;
-    if (!offloads(res)) {
-        return 0;
-    }
-    while (res > 0 && offloads(res)) {
-        res--;
-    }
+    std::sort(res.begin(), res.end());
+    res.erase(std::unique(res.begin(), res.end()), res.end());
     return res;
 }
 
-ggml_backend_sched_plan_t llama_context::sched_plan_find(
-        const llama_kv_cache & kv, llama_seq_id seq_id, uint32_t n_ubatch, uint32_t n_outputs) const {
+// Whether the layers that compute the outputs only have as many rows for each sequence as the one with the most outputs needs. They do where
+// the mask has a slice for each: a stream of the cache, or a list of its cells for flash attention, see build_attn_inp_attn_mask(). With
+// compacted tokens all layers compute all rows
+bool llama_context::graph_pads_outputs(bool compacted) const {
+    return !compacted && model.graph_prunes_layers(cparams) && (!cparams.kv_unified || cparams.fused_kv_rows);
+}
+
+ggml_backend_sched_plan_t llama_context::sched_plan_find(const llama_kv_cache & kv, llama_seq_id seq_id, const llama_kv_compact_plan_shape & ubatch) const {
     uint32_t          n_tokens = 0;
     std::vector<bool> weights;
     if (seq_id >= 0) {
         n_tokens = kv.get_compacted_prefix()->get_seq(seq_id)->compacted_token_count();
         weights  = kv.compacted_prefix_weights(seq_id);
     }
-    for (const auto & entry : sched_plans) {
-        if (entry.n_ubatch_min <= n_ubatch && entry.n_ubatch >= n_ubatch && entry.n_outputs >= n_outputs &&
-            entry.n_tokens >= n_tokens && entry.weights == weights) {
+    for (const sched_plan & entry : sched_plans) {
+        if (entry.has_room(ubatch) && entry.n_tokens >= n_tokens && entry.weights == weights) {
             return entry.plan.get();
         }
     }
@@ -1625,7 +1617,19 @@ void llama_context::sched_plan_use(const llama_ubatch & ubatch) {
     llama_compacted_prefix_exec_candidate exec;
     kv->resolve_compacted_prefix_exec(ubatch, exec);
 
-    if (auto * plan = sched_plan_find(*kv, exec.n_tokens > 0 ? exec.seq_id : -1, ubatch.n_tokens, n_outputs)) {
+    const llama_seq_id seq_id   = exec.n_tokens > 0 ? exec.seq_id : -1;
+    const uint32_t     n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
+
+    uint32_t n_rows = n_outputs;
+    if (graph_pads_outputs(/*compacted =*/ seq_id >= 0)) {
+        const uint32_t n_slice_tokens = ubatch.n_tokens/n_slices;
+        for (uint32_t s = 0; s < n_slices; ++s) {
+            const int8_t * output = ubatch.output + s*n_slice_tokens;
+            n_rows = std::max(n_rows, n_slices*uint32_t(n_slice_tokens - std::count(output, output + n_slice_tokens, 0)));
+        }
+    }
+
+    if (auto * plan = sched_plan_find(*kv, seq_id, { ubatch.n_tokens, ubatch.n_seq_tokens, n_slices, n_rows, n_outputs })) {
         ggml_backend_sched_plan_use(sched.get(), plan);
     }
 }
@@ -3876,7 +3880,7 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_build_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, uint32_t n_outputs_per_seq) {
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
@@ -3891,7 +3895,13 @@ ggml_cgraph * llama_context::graph_build_reserve(
     llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
 
-    ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
+    ubatch_prepare_reserve(ubatch, n_outputs_per_seq > 0 ? 0 : n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
+    if (n_outputs_per_seq > 0) {
+        for (uint32_t i = 0, n = 0; i < ubatch.n_tokens && n < n_outputs; ++i) {
+            ubatch.output[i] = i % ubatch.n_seq_tokens < n_outputs_per_seq;
+            n += ubatch.output[i];
+        }
+    }
 
     auto * res = gf_res_reserve.get();
 
@@ -3907,9 +3917,9 @@ ggml_cgraph * llama_context::graph_build_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
+        uint32_t n_outputs_per_seq) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
 
     ggml_backend_sched_reset(sched.get());
 
@@ -3919,7 +3929,7 @@ ggml_cgraph * llama_context::graph_reserve(
     }
     gf_res_prev_active = nullptr;
 
-    auto * gf = graph_build_reserve(n_tokens, n_seqs, n_outputs, mctx);
+    auto * gf = graph_build_reserve(n_tokens, n_seqs, n_outputs, mctx, n_outputs_per_seq);
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {

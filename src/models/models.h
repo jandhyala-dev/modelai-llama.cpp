@@ -1018,6 +1018,8 @@ struct llama_model_gemma4 : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
     memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
 
+    bool graph_prunes_layers(const llama_cparams & cparams) const override; // fork (modelai): the ones without K and V of their own
+
     struct graph : public llm_graph_context {
         const int64_t n_embd_per_layer;
 
@@ -1980,6 +1982,7 @@ struct llama_model_metis16 : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
+    uint32_t graph_rows_per_token()   const override { return n_stream; } // fork (modelai)
 
     uint32_t n_pass       = 1;
     uint32_t n_stream     = 1;

@@ -1108,6 +1108,13 @@ struct llama_model {
     // graph size budget: max graph nodes per model tensor
     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
 
+    // fork (modelai): the most rows for each token that an operation has
+    virtual uint32_t graph_rows_per_token() const { return 1; }
+
+    // fork (modelai): whether some layers with attention compute the outputs only. For each slice of the mask, see
+    // build_attn_inp_attn_mask(), they have as many rows as the one with the most outputs needs
+    virtual bool graph_prunes_layers(const llama_cparams & cparams) const { GGML_UNUSED(cparams); return false; }
+
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 

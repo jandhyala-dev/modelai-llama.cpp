@@ -158,6 +158,22 @@ llama_model::memory_layers llama_model_gemma4::get_memory_layers(const llama_mem
     return res;
 }
 
+// fork (modelai): the condition of the graph, a function because the context has to know the number of rows
+bool llama_model_gemma4::graph_prunes_layers(const llama_cparams & cparams) const {
+    const int n_layer = hparams.n_layer();
+
+    const bool needs_unmasked_nextn =
+        cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
+
+    bool prune_shared = !needs_unmasked_nextn &&
+                        hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
+                        !cparams.embeddings;
+    for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
+        prune_shared = !cparams.embeddings_layer_inp[il];
+    }
+    return prune_shared;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_gemma4::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -217,18 +233,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
     auto inp_attn_prune = *inp_attn;
 
-    const bool needs_unmasked_nextn =
-        cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
-
     // KV-shared layers do not write to the KV cache, so prune non-output token rows before the first KV-shared layer
-    bool prune_shared = !needs_unmasked_nextn &&
-                        hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
-                        !cparams.embeddings;
-    // fork (modelai): the mask of the compacted tokens has a row for every token
-    prune_shared = prune_shared && inp_attn->compacted.kq_mask == nullptr;
-    for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
-        prune_shared = !cparams.embeddings_layer_inp[il];
-    }
+    // fork (modelai): the condition is in graph_prunes_layers(), and the mask of the compacted tokens has a row for every token
+    const bool prune_shared = model.graph_prunes_layers(cparams) && inp_attn->compacted.kq_mask == nullptr;
 
     int64_t n_rows = n_tokens;
 

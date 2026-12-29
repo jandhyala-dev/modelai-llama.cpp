@@ -137,7 +137,7 @@ glm5-next           ,1   ,any     ,NORM+MUL+ADD                ,      1
 glm5-next           ,1   ,any     ,RMS_NORM+MUL                ,      8
 glm5-next           ,1   ,any     ,RMS_NORM+SCALE              ,      2
 glm5-next           ,1   ,any     ,UNARY+ADD+ARGSORT+GET_ROWS  ,      1
-gpt-oss             ,1   ,any     ,MUL+ADD                     ,      4
+gpt-oss             ,1   ,any     ,MUL+ADD+ADD+ADD             ,      4
 gpt-oss             ,1   ,any     ,RMS_NORM+MUL                ,      5
 gpt2                ,0   ,any     ,NORM+MUL+ADD                ,      5
 gptneox             ,0   ,any     ,NORM+MUL+ADD                ,      5

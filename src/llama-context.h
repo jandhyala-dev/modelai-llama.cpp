@@ -6,6 +6,7 @@
 #include "llama-graph.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
+#include "llama-kv-compact-plans.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
 
@@ -301,8 +302,10 @@ public:
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
     // reserve a graph with a dummy ubatch of the specified size
+    // n_outputs_per_seq: see graph_build_reserve
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
+        uint32_t n_outputs_per_seq = 0);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -367,12 +370,16 @@ private:
     void sched_reserve_compacted();
     // reserves the largest graphs that run the compacted tokens of seq_id (-1: the ones without compacted tokens) and saves their plans
     bool sched_plan_add(llama_kv_cache & kv, llama_seq_id seq_id);
-    // the plan with room for the graph of a ubatch that runs the compacted tokens of seq_id, nullptr: there is none
-    ggml_backend_sched_plan_t sched_plan_find(const llama_kv_cache & kv, llama_seq_id seq_id, uint32_t n_ubatch, uint32_t n_outputs) const;
+    // the plan for the graph of a ubatch that runs the compacted tokens of seq_id, nullptr: there is none
+    ggml_backend_sched_plan_t sched_plan_find(const llama_kv_cache & kv, llama_seq_id seq_id, const llama_kv_compact_plan_shape & ubatch) const;
     // before a new graph is allocated: makes the plan for this ubatch the one of the scheduler
     void sched_plan_use(const llama_ubatch & ubatch);
 
-    uint32_t n_tokens_host() const;
+    bool takes_over(ggml_op op, uint32_t n_rows) const;
+
+    std::vector<uint32_t> graph_rows_per_token() const;
+
+    bool graph_pads_outputs(bool compacted) const;
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
@@ -386,7 +393,10 @@ private:
     bool resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
     // build the graph of a dummy ubatch of the specified size, without passing it to the scheduler
-    ggml_cgraph * graph_build_reserve(uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx);
+    // n_outputs_per_seq: the first sequences have this many of the outputs, 0: all sequences have some, and those with a sampler only as
+    // many as it can take
+    ggml_cgraph * graph_build_reserve(
+            uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, uint32_t n_outputs_per_seq = 0);
 
     // use the requested activation type (BF16) if the model, its devices and every op of the reserve graphs support it, else F32
     void resolve_act_type(const llama_memory_context_i * mctx, uint32_t n_seqs);
@@ -499,16 +509,12 @@ private:
     bool sched_need_reserve = true;
 
     // fork (modelai): the plans of the largest graphs, see sched_reserve_compacted()
-    struct sched_plan {
-        uint32_t          n_ubatch_min = 0; // the fewest tokens of a ubatch, fewer run on other devices
-        uint32_t          n_ubatch     = 0; // the most tokens of a ubatch that it has room for
-        uint32_t          n_outputs    = 0; // the most outputs
-        uint32_t          n_tokens     = 0; // the most compacted tokens
-        std::vector<bool> weights;         // the layers where they have weights, empty for the graphs without compacted tokens
+    struct sched_plan : llama_kv_compact_plan_shape {
+        uint32_t          n_tokens = 0; // the most compacted tokens
+        std::vector<bool> weights;      // the layers where they have weights, empty for the graphs without compacted tokens
         std::unique_ptr<ggml_backend_sched_plan, decltype(&ggml_backend_sched_plan_free)> plan = { nullptr, ggml_backend_sched_plan_free };
     };
-    // The first one with room for a ubatch is used, see sched_plan_add(). Empty: no compacted tokens were in use since the last
-    // sched_reserve()
+    // see sched_plan_add() and sched_plan_find(). Empty: no compacted tokens were in use since the last sched_reserve()
     std::vector<sched_plan> sched_plans;
 
     // the last result of resolve_act_type(), it is logged again only when it changes

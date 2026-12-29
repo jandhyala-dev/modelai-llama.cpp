@@ -1052,13 +1052,19 @@ bool llama_kv_cache::compacted_prefix_execution_enabled(llama_seq_id seq_id) con
     return compacted_prefix_runtime_supported() && compacted_prefix.execution_enabled(seq_id);
 }
 
-void llama_kv_cache::compacted_prefix_set_full(llama_seq_id seq_id) {
+void llama_kv_cache::compacted_prefix_set_full(llama_seq_id seq_id, uint32_t n_stream) {
     GGML_ASSERT(seq_id < (llama_seq_id) seq_to_stream.size());
-    compacted_prefix_full_seq = seq_id;
+    GGML_ASSERT(n_stream <= this->n_stream);
+    compacted_prefix_full_seq      = seq_id;
+    compacted_prefix_full_n_stream = n_stream;
 }
 
 llama_seq_id llama_kv_cache::compacted_prefix_get_full() const {
     return compacted_prefix_full_seq;
+}
+
+uint32_t llama_kv_cache::compacted_prefix_get_full_n_stream() const {
+    return compacted_prefix_full_n_stream > 0 ? compacted_prefix_full_n_stream : n_stream;
 }
 
 std::map<uint64_t, llama_seq_id> llama_kv_cache::compacted_prefix_in_use() const {
@@ -4775,14 +4781,14 @@ llama_kv_cache_context::llama_kv_cache_context(
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
 
-    // fork (modelai): a ubatch with compacted tokens has one stream (see init_batch). Which one makes no difference
+    // fork (modelai): see compacted_prefix_set_full(). Which streams they are makes no difference
     const llama_seq_id seq_id_full = kv->compacted_prefix_get_full();
     if (seq_id_full >= 0 && kv->compacted_prefix_execution_enabled(seq_id_full)) {
         compacted_exec.seq_id   = seq_id_full;
         compacted_exec.n_tokens = kv->get_compacted_prefix()->get_seq(seq_id_full)->compacted_token_count();
     }
 
-    const uint32_t n_stream = seq_id_full >= 0 ? 1 : kv->get_n_stream();
+    const uint32_t n_stream = kv->compacted_prefix_get_full_n_stream();
 
     // create a dummy slot info - the actual data is irrelevant. we just need to build the graph
     sinfos.resize(1);

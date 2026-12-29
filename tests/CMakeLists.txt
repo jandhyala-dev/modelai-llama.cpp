@@ -413,6 +413,26 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
             FIXTURES_REQUIRED generate-models
         )
     endforeach()
+    # random ubatches for models that need more plans than most: the last layers of Gemma 4 compute the outputs only, the last one of Beam
+    # does not choose expert groups without outputs, recurrent layers have a row for each token of a sequence, Metis 16 has several
+    # for each token, and gpt-oss has biases with a row for each expert and token
+    set(models_random beam-moe jamba-dense metis16-moe plamo2-dense gpt-oss-moe)
+    list(TRANSFORM models_random REPLACE "(.+)" "${MODEL_DIR}/\\1.gguf")
+    llama_test(
+        test-kv-compact-memory
+        NAME test-kv-compact-memory-random
+        LABEL main
+        ARGS --random 20 1 ${models_random}
+    )
+    llama_test(
+        test-kv-compact-memory
+        NAME test-kv-compact-memory-random-gemma4
+        LABEL main
+        ARGS --random 20 1 "${MODEL_DIR}/gemma4-dense.gguf"
+    )
+    set_tests_properties(test-kv-compact-memory-random test-kv-compact-memory-random-gemma4 PROPERTIES
+        FIXTURES_REQUIRED generate-models
+    )
 
     # compaction of a target whose KV cells a draft context reads
     llama_build(test-kv-compact-draft.cpp)
@@ -571,6 +591,8 @@ llama_test(test-backend-ops)
 # fork (modelai): KV compaction unit tests
 llama_build_and_test(test-kv-compacted-prefix.cpp)
 target_include_directories(test-kv-compacted-prefix PRIVATE ${PROJECT_SOURCE_DIR})
+llama_build_and_test(test-kv-compact-plans.cpp)
+target_include_directories(test-kv-compact-plans PRIVATE ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-kv-compacted-prefix-exec.cpp)
 target_include_directories(test-kv-compacted-prefix-exec PRIVATE ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-kv-compact-solver.cpp)

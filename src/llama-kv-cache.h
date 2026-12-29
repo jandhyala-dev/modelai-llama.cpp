@@ -217,10 +217,11 @@ public:
     bool compacted_prefix_set_execution(llama_seq_id seq_id, bool enabled);
     bool compacted_prefix_execution_enabled(llama_seq_id seq_id) const;
 
-    // init_full() gives the worst case without compacted tokens. After this it gives the one of a ubatch that runs those of seq_id:
-    // with several streams that is a ubatch of seq_id alone. seq_id = -1: without compacted tokens again
-    void compacted_prefix_set_full(llama_seq_id seq_id);
+    // init_full() gives the worst case of a ubatch without compacted tokens that has all streams. After this it gives the one of a
+    // ubatch with the compacted tokens of seq_id (-1: without) and this many streams (0: all)
+    void compacted_prefix_set_full(llama_seq_id seq_id, uint32_t n_stream);
     llama_seq_id compacted_prefix_get_full() const;
+    uint32_t     compacted_prefix_get_full_n_stream() const;
 
     // The compacted tokens of a layer as the graphs read them. They are in the memory of the cells of that layer, next to the
     // copy in the memory of the host that all changes are made to
@@ -491,7 +492,8 @@ private:
 #ifdef LLAMA_KV_COMPACTION
     std::string compacted_prefix_last_method = "none";
 
-    llama_seq_id compacted_prefix_full_seq = -1; // see compacted_prefix_set_full()
+    llama_seq_id compacted_prefix_full_seq      = -1; // see compacted_prefix_set_full()
+    uint32_t     compacted_prefix_full_n_stream = 0;
 
     const char * compacted_prefix_refused = nullptr; // the reason, see compacted_prefix_refuse()
 
