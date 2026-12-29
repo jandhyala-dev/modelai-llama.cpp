@@ -169,6 +169,12 @@ jobs:
         run: |
           git fetch --no-tags origin refs/heads/upstream-master:refs/remotes/origin/upstream-master
 
+      - name: Print the CPU
+        # the machines are not all the same: some have AMX, and ggml has other code for these
+        run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)'
+          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx|amx|fma|f16c)' | tr '\n' ' '
+
       - name: Install dependencies
         run: |
           sudo apt-get update
