@@ -327,7 +327,8 @@ struct part {
     int          n_outputs = 1; // of the last tokens
 };
 
-// the parts in one batch, returns the logits of the last token of each part with outputs, or its next token if the device samples it
+// The parts in one batch. Returns the logits of the last token of each part with outputs, or its next token if the device samples it. A
+// device without argmax (the virtual GPU of a hosted Mac) returns the candidates that the other samplers leave: then it is the best of them
 int decode(const context & c, const std::vector<part> & parts, std::vector<logits> * res = nullptr) {
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(c.ctx.get())));
     common_batch batch(c.ctx.get());
@@ -345,7 +346,11 @@ int decode(const context & c, const std::vector<part> & parts, std::vector<logit
             if (p.n_outputs == 0) {
                 continue;
             }
-            const llama_token t = llama_get_sampled_token_ith(c.ctx.get(), i_batch);
+            llama_token t = llama_get_sampled_token_ith(c.ctx.get(), i_batch);
+            if (const float * l = llama_get_sampled_logits_ith(c.ctx.get(), i_batch); l != nullptr && t == LLAMA_TOKEN_NULL) {
+                const int i_best = std::max_element(l, l + llama_get_sampled_logits_count_ith(c.ctx.get(), i_batch)) - l;
+                t = llama_get_sampled_candidates_ith(c.ctx.get(), i_batch)[i_best];
+            }
             if (t != LLAMA_TOKEN_NULL) {
                 res->push_back({ float(t) });
                 continue;
