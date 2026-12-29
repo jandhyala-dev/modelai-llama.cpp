@@ -268,8 +268,8 @@ Run these checks weekly to maintain repository hygiene:
 
 Every 3 months, conduct a full adversarial review of the entire compaction codebase:
 
-1. Re-run all benchmarks (decode speed, compaction quality, 256K context extension)
-2. Re-verify all 29 bug fixes are still valid (no regressions)
+1. Re-run the benchmarks of `docs/benchmark-fork-vs-upstream.md`: the decode speed after a compaction against the one before it, and the compaction quality
+2. Re-verify that the fixes in `docs/BUGS-AND-FIXES.md` are still valid (no regressions)
 3. Audit the full `src/llama-kv-compact-*` surface against the latest upstream KV cache API
 4. Compare documentation against current code — flag any drift
 5. Review OSS governance against top projects — update practices if the ecosystem has moved

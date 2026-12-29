@@ -155,8 +155,8 @@ Audited fork against arXiv:2602.16284 reference implementation. Identified 16 ga
 - **Tensor cache invalidation** — `bump_version()` after single-layer refit
 
 ### Benchmark Results
-- **50x compression** on Qwen3-30B-A3B: cosine 0.9967, 10/10 fact recall
-- **256K effective context** from 64K physical window: 49-57 compaction cycles, 100% recall at every checkpoint
+- **50x compression** on Qwen3-30B-A3B: cosine 0.9967 for the next token
+- Withdrawn on 2026-12-28: 10 of 10 facts recalled at 50x, and 256K of effective context from a cache of 64K. The tests did not show that (`docs/BUGS-AND-FIXES.md`, The Numbers of March 2026 Did Not Show What They Claimed)
 
 ---
 
@@ -307,8 +307,7 @@ After the independent review of `660f7c105` (FAIL, findings F1 to F4 and C1 to C
 | Architectures supported | 5 (standard, iSWA, hybrid, hybrid-iSWA, IMROPE) |
 | Compaction methods | 10 (`docs/kv-compaction-algorithm.md`) |
 | Best quality (cosine) | 0.999 (Qwen3-30B-A3B at 4K/2x) |
-| Best speedup | +63% decode at 8K/8x (Qwen3-8B) |
-| Max effective context | 256K from 64K physical (100% recall) |
+| Decode speed after a compaction | 91 to 104% of the speed before it (2026-12-28, `docs/benchmark-fork-vs-upstream.md`) |
 | Tests (2026-12-28) | 104 in the main gate, 23 in the model gate, 3 with Python, and 50 files of server tests |
 | Engine test tiers | 8 (pytests → live dashboard) |
 | CI workflows | 9 in the tree, 6 active on GitHub (`docs/UPSTREAM-SYNC.md`) |

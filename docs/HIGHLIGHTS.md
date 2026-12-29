@@ -16,12 +16,10 @@ Instead of truncating or evicting old context, compaction compresses the KV cach
 
 | Metric | Value |
 |--------|-------|
-| **Quality** | 0.946–0.999 logit cosine similarity across 15 models (select pipeline) |
-| **Decode speedup** | Up to +63% at 8K context (Qwen3-8B, 8x compression) |
-| **Max effective context** | 256K tokens from 64K physical KV cache (100% fact recall) |
-| **Baseline overhead** | Zero — fork matches upstream decode speed within 2% |
-| **Compaction speed** | 62–518ms depending on context length and ratio |
-| **Models validated** | 17 tested, 15 pass quality gate |
+| **Quality** | 0.946–0.999 logit cosine similarity of the next token across 15 models (`select`, March 2026) |
+| **Decode speed after a compaction** | 91 to 104% of the speed before it (December 2026) |
+| **Baseline overhead** | None — the fork matches upstream's decode speed within 2% (March 2026) |
+| **Models validated** | 17 tested, 15 pass the quality gate (March 2026) |
 | **Architectures supported** | Standard, iSWA, hybrid SSM+attention, hybrid-iSWA, IMROPE |
 
 ---
@@ -29,32 +27,38 @@ Instead of truncating or evicting old context, compaction compresses the KV cach
 ## How Compaction Works
 
 ```
-Fill 64K KV cache → Compact at 4x → 16K compacted + 48K free → Fill again → Repeat
-Each cycle advances position IDs by ~48K
-256K effective context from 64K physical allocation
+A conversation of 32K tokens → compact the first 28K at 4x → 7K kept tokens + 4K live cells
+The cells of the 28K are free for other conversations that share the cache
 ```
 
-1. **Select** key positions: `select` keeps the earliest positions of the range, the solver pipelines score them (62–185ms)
+1. **Select** key positions: `select` keeps the earliest positions of the range, the solver pipelines score them
 2. **Fit** optional additive bias (beta) and compressed values (V)
-3. **Prepend** compacted tensors to live KV during attention
-4. **Reclaim** freed KV slots for new tokens
+3. **Prepend** the kept tokens to the live cells during attention
+4. **Reclaim** the cells that they replace
 
-The `select` pipeline (production default) uses zero beta, enabling flash attention compatibility. Quality: 0.997–0.999 for Qwen3-8B across all tested configurations.
+A compaction frees cells, not positions: the conversation still counts with its full length against the context size of its slot, and a compacted sequence cannot be compacted again.
+
+The `select` pipeline (production default) uses no beta, so it works with flash attention. Quality: 0.997–0.999 for Qwen3-8B across all tested configurations.
 
 ---
 
 ## Benchmark Highlights
 
-### Decode Speed After Compaction
+### Decode Speed After a Compaction (2026-12-28)
 
-| Model | Context | Ratio | Cosine | Compacted (t/s) | Baseline (t/s) | Speedup |
-|-------|---------|-------|--------|-----------------|----------------|---------|
-| Qwen3-8B | 8K | 8x | 0.997 | 9.3 | 5.7 | **+63%** |
-| Qwen3-30B-A3B | 4K | 8x | 0.999 | 20.2 | 13.5 | **+50%** |
-| Qwen3-8B | 4K | 8x | 0.997 | 13.8 | 10.7 | **+29%** |
-| Qwen3-8B | 16K | 8x | 0.999 | 5.3 | 4.8 | **+10%** |
+| Compaction | Tokens kept | ms per token, before → after |
+|---|---|---|
+| 2,048 tokens at ratio 2, context of 4,096 | 1,014 | 5.2 → 5.6 (+7%) |
+| 8,192 tokens at ratio 2, context of 16,384 | 4,086 | 6.0 → 6.7 (+10%) |
+| 8,192 tokens at ratio 8 | 1,022 | 5.9 → 5.7 (−4%) |
+| 8,192 tokens at ratio 2, no flash attention | 4,086 | 8.1 → 8.9 (+10%) |
+| 8,192 tokens at ratio 8, `solver` with weights | 1,022 | 6.0 → 6.2 (+4%) |
 
-### Quality Heat Map (Select Pipeline)
+A random model with four layers whose attention has the size of that of Llama 3 8B, Apple M2 Pro. The version before took 26% to 104% longer.
+
+Details: [benchmark-fork-vs-upstream](benchmark-fork-vs-upstream.md).
+
+### Quality Heat Map (Select Pipeline, March 2026)
 
 | Model | 4K/2x | 4K/4x | 4K/8x | 8K/2x | 8K/4x | 8K/8x |
 |-------|-------|-------|-------|-------|-------|-------|
@@ -63,11 +67,7 @@ The `select` pipeline (production default) uses zero beta, enabling flash attent
 | Qwen3-14B | 0.995 | 0.996 | 0.992 | 0.999 | 0.997 | 0.973 |
 | DeepSeek-R1-14B | 0.999 | 0.998 | 0.993 | — | — | — |
 
-### 256K Iterative Context Extension
-
-64K physical KV cache → 49-57 compaction cycles → 256K effective tokens → **100% 10-fact recall at every checkpoint**
-
-### Fork vs Upstream vs Ollama (Baseline, No Compaction)
+### Fork vs Upstream vs Ollama (Baseline, No Compaction, March 2026)
 
 | Model | modelai (t/s) | upstream (t/s) | ollama (t/s) |
 |-------|--------------|----------------|-------------|
@@ -75,7 +75,7 @@ The `select` pipeline (production default) uses zero beta, enabling flash attent
 | Qwen3-14B | 17.1 | 17.4 | 16.7 |
 | Qwen3-30B-A3B | 52.8 | 51.8 | 46.7 |
 
-Zero regression from compaction code. MoE model (30B-A3B) is 13% faster than Ollama at baseline.
+Two claims of earlier versions of this page are withdrawn: up to 63% more speed after a compaction, and 256K of effective context from a cache of 64K. The measurements did not show them, see "The Numbers of March 2026 Did Not Show What They Claimed" in [BUGS-AND-FIXES](BUGS-AND-FIXES.md).
 
 ---
 
@@ -85,7 +85,7 @@ Zero regression from compaction code. MoE model (30B-A3B) is 13% faster than Oll
 - **Pure C++ solver:** NNLS beta fitting, least-squares V, Cholesky decomposition, NEON-optimized — zero external dependencies
 - **Metal GPU acceleration:** Attention score + XtX assembly on Apple Silicon
 - **Public C API:** `llama_kv_cache_compact()`, `llama_kv_cache_set_auto_compact()`
-- **Full state persistence:** Compacted prefix survives save/restore (version 2 serialization)
+- **Full state persistence:** Compacted prefix survives save/restore (state version 4; versions 2 and 3 still load)
 - **Auto-compaction:** Threshold-triggered with one-shot guard
 - **Per-layer flash hybrid:** Zero-beta layers use flash attention, non-zero use standard
 - **5 architecture support:** Standard, iSWA (base layers), hybrid SSM+attention, hybrid-iSWA, IMROPE text-only
@@ -96,14 +96,14 @@ Zero regression from compaction code. MoE model (30B-A3B) is 13% faster than Oll
 
 ## Quality Assurance
 
-- **31 fix commits** addressing 34 distinct bugs (23 Critical/Major)
+- **119 documented bugs** with root cause, fix and test ([BUGS-AND-FIXES](BUGS-AND-FIXES.md))
 - **17 models tested** — 15 pass the 0.95 cosine quality gate
-- **54 main-label CTest entries**, 74 total CTest entries in the current Metal build
+- **126 tests in the main gate** and 50 files of server tests (2026-12-28)
 - **8 engine test tiers** — pytests, API snapshots, perf regression, quality gate, Windows CI, stress tests, contract tests, live dashboard
 - **6 upstream KV cache changes** verified compatible before shipping
 - **5 current upstream/runtime issue clusters fixed locally in the fork** — `#20260`, `#21384`, `#21450`, `#21919`, `#21831/#21903`
 - **RPC RCE security patch** synced same-day from upstream
-- **Weekly upstream sync** — automated Saturday 2PM PDT via CI, 3-branch model
+- **Weekly upstream sync** — by hand, with a review of every merge ([UPSTREAM-SYNC](UPSTREAM-SYNC.md))
 - **Every merge gated** by 13-section adversarial review with concrete traces
 
 ---
@@ -123,12 +123,12 @@ Gemma3-12B (upstream SWA bug), Qwen2-VL (M-RoPE spatial), GLM4 (M-RoPE), Mamba/R
 | Document | Description |
 |----------|-------------|
 | [CHANGELOG](CHANGELOG.md) | Full implementation history: V0 → V1 → V2 → V5 → Phase 8 |
-| [DESIGN-DECISIONS](DESIGN-DECISIONS.md) | 13 architecture decisions with rationale |
-| [BUGS-AND-FIXES](BUGS-AND-FIXES.md) | All 34 documented bugs: root cause, fix, commit SHA |
+| [DESIGN-DECISIONS](DESIGN-DECISIONS.md) | 14 architecture decisions with rationale |
+| [BUGS-AND-FIXES](BUGS-AND-FIXES.md) | All documented bugs: root cause, fix, commit SHA |
 | [UPSTREAM-SYNC](UPSTREAM-SYNC.md) | Sync process, CI workflows, test tiers |
 | [kv-compaction-algorithm](kv-compaction-algorithm.md) | Algorithm stages: selection, fitting, execution |
 | [kv-compaction-integration](kv-compaction-integration.md) | File map and architecture support matrix |
-| [benchmark-fork-vs-upstream](benchmark-fork-vs-upstream.md) | 3-way speed comparison |
+| [benchmark-fork-vs-upstream](benchmark-fork-vs-upstream.md) | Speed against upstream and ollama, and after a compaction |
 | [paper-comparison](paper-comparison-2602.16284.md) | Fork vs arXiv:2602.16284 reference |
 
 ---
