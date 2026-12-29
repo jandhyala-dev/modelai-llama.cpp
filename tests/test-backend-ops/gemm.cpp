@@ -2083,6 +2083,13 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // any number of used experts, also those that Metal has no kernel for
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
+        for (int n_used = 1; n_used <= 24; ++n_used) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 32, n_used, false, 64, 40, 256));
+        }
+    }
+
     // skipped slots (negative ids)
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4}) {
         for (int n_used : {1, 2, 4}) {

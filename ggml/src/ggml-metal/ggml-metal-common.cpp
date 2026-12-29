@@ -41,12 +41,33 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
+// must stay in sync with the kernel_mul_mm_id_map0_ne20_<N> templates in mul_mm.metal
+static bool ggml_metal_mul_mm_id_supported_n_used(int64_t n) {
+    switch (n) {
+        case 1:
+        case 2:
+        case 4:
+        case 5:
+        case 6:
+        case 8:
+        case 9:
+        case 10:
+        case 16:
+        case 22:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// the mul_mv_id kernels take any number of used experts
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne20 = op->src[2]->ne[0];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 && ggml_metal_mul_mm_id_supported_n_used(ne20);
 }
 
 // the most src1 rows of the few-row MMA kernels
