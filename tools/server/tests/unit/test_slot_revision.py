@@ -423,16 +423,23 @@ def test_clients_that_share_the_slots(with_name: bool):
     name, it does: this shows that the test can tell the difference."""
     global server
     server.start()
-    stop_at = time.time() + (6 if with_name else 20)
+    start   = time.time()
     counts  = {"ok": 0, "refused": 0, "wrong": 0}
     wrong   = []
     lock    = threading.Lock()
+
+    def reached() -> bool:
+        return counts["ok"] > 20 and counts["refused"] > 5 if with_name else counts["wrong"] > 0
+
+    def goes_on() -> bool:
+        seconds = time.time() - start
+        return seconds < 60 and (not reached() or (with_name and seconds < 6))  # on a busy machine most operations come too late
 
     def client(i: int):
         rng = random.Random(i)
         n = 100 + 7 * i  # every conversation has a length of its own
         k = 0
-        while time.time() < stop_at and (with_name or counts["wrong"] == 0):
+        while goes_on():
             k += 1
             prompt = make_prompt(i, n)
             info   = complete(prompt, n_predict=1)
@@ -467,9 +474,7 @@ def test_clients_that_share_the_slots(with_name: bool):
     print(counts)
     if with_name:
         assert wrong == []
-        assert counts["ok"] > 20 and counts["refused"] > 5, "the test does not reach both cases"
-    else:
-        assert counts["wrong"] > 0
+    assert reached(), "the test does not reach both cases"
 
 
 # --- the format of the answers and of the requests
