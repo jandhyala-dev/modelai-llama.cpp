@@ -118,6 +118,96 @@ struct case_seq_rm_isolated : ctx_test {
     }
 };
 
+// - decode several sequences in one ubatch, with an output for the last token of each of them only
+// - decode each of them alone in another context, with an output for every token
+// - verify that the logits are the same, also after a step without the first sequence
+struct case_multi_seq : ctx_test {
+    const char * name() const override { return "multi_seq"; }
+
+    const char * description() const override {
+        return "the logits of a sequence depend neither on the other sequences of the ubatch nor on which tokens have outputs";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (arch_reserves_single_seq(mr.model)) {
+            return "multi-seq graphs reallocate by design";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        constexpr int n_seqs = 3;
+
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        const llm_arch arch = llama_arch_from_string(arch_name);
+
+        for (const int unified : { 0, 1 }) {
+            ctx_opts opts;
+            opts.n_ctx      = n_seqs*256;
+            opts.n_seq_max  = n_seqs;
+            opts.kv_unified = unified;
+            // with flash attention, the reserved graphs of these do not cover a ubatch with several sequences
+            if (arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_MINIMAX_M3) {
+                opts.fa = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            }
+
+            auto ctx_all = mr.ctx(opts);
+            auto ctx_one = mr.ctx(opts);
+            if (!ctx_all || !ctx_one) {
+                return case_result::fail();
+            }
+
+            llama_pos pos[n_seqs] = {};
+
+            // the sequences of each step and the tokens of each sequence, at most 16 in all: with more rows, Metal multiplies matrices in
+            // half precision
+            const std::vector<std::pair<std::vector<llama_seq_id>, int>> steps = {
+                { { 0, 1, 2 }, 5 }, { { 1, 2 }, 7 }, { { 0, 1, 2 }, 1 }, { { 0, 1, 2 }, 4 },
+            };
+            for (const auto & [seqs, n_tokens] : steps) {
+                common_batch batch_all(ctx_all.get());
+                for (const llama_seq_id seq_id : seqs) {
+                    for (int i = 0; i < n_tokens; ++i) {
+                        batch_all.add(gen_token(n_vocab, seq_id, pos[seq_id] + i), pos[seq_id] + i, seq_id, i == n_tokens - 1);
+                    }
+                }
+                CTX_REQUIRE(llama_process(ctx_all.get(), LLAMA_PROCESS_TYPE_DECODE, batch_all.get()) == 0, "failed to decode the sequences together");
+
+                int i_last = -1;
+                for (const llama_seq_id seq_id : seqs) {
+                    common_batch batch_one(ctx_one.get());
+                    for (int i = 0; i < n_tokens; ++i) {
+                        batch_one.add(gen_token(n_vocab, seq_id, pos[seq_id] + i), pos[seq_id] + i, seq_id, true);
+                    }
+                    CTX_REQUIRE(llama_process(ctx_one.get(), LLAMA_PROCESS_TYPE_DECODE, batch_one.get()) == 0, "failed to decode a sequence alone");
+
+                    i_last      += n_tokens;
+                    pos[seq_id] += n_tokens;
+
+                    const float * all = llama_get_logits_ith(ctx_all.get(), i_last);
+                    const float * one = llama_get_logits_ith(ctx_one.get(), n_tokens - 1);
+                    if (all == nullptr && one == nullptr) {
+                        return case_result::skip("the model has no logits");
+                    }
+                    CTX_REQUIRE(all != nullptr && one != nullptr, "missing logits");
+
+                    const double nmse = compare_logits(one, all, n_vocab).nmse();
+                    if (nmse > NMSE_THRESHOLD) {
+                        TLOG_ERR("%s: unified = %d, sequence %d up to position %d: NMSE = %.6e\n", __func__, unified, seq_id, pos[seq_id], nmse);
+                        return case_result::fail("the logits differ from those of the sequence alone");
+                    }
+                }
+            }
+        }
+
+        return case_result::pass();
+    }
+};
+
 // - load the state saved by the baseline case
 // - replay its last token
 // - generate again and compare against the baseline logits
@@ -960,6 +1050,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
 
     cases.push_back(std::make_unique<case_baseline>());
     cases.push_back(std::make_unique<case_seq_rm_isolated>());
+    cases.push_back(std::make_unique<case_multi_seq>());
     cases.push_back(std::make_unique<case_state_load>());
     cases.push_back(std::make_unique<case_seq_cp>(false));
     cases.push_back(std::make_unique<case_seq_cp>(true));
