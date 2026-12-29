@@ -70,6 +70,7 @@ def two_answers(prompt: list[int], seed: int, n_predict: int, after_first: Calla
         assert "error" not in data, data
         i = data["index"]
         probs[i] += data.get("completion_probabilities", [])
+        assert len(probs[i]) == data["tokens_predicted"], "a token has no probabilities"
         if data["stop"] and i == 0:
             id_slot = data["id_slot"]
             if after_first is not None:

@@ -2024,7 +2024,11 @@ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int i
     const auto * logits = llama_get_logits_ith(ctx, idx);
     const llama_token * sampled_ids = llama_get_sampled_candidates_ith(ctx, idx);
 
-    const int n_logits = llama_get_sampled_logits_count_ith(ctx, idx);
+    // without a sampler in the backend these are the logits of the whole vocabulary,
+    // and the count would be 0 while another sequence has such a sampler
+    const int n_logits = llama_get_sampled_logits_ith(ctx, idx) != nullptr
+        ? llama_get_sampled_logits_count_ith(ctx, idx)
+        : llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
 
     cur.resize(n_logits);
     if (sampled_ids) {

@@ -645,6 +645,39 @@ def test_n_probs_post_backend_sampling():
         for (aa, bb) in zip(a["top_probs"], b["top_probs"]):
             verify_token(aa, bb)
 
+@pytest.mark.parametrize("path", ["/completion", "/v1/completions"])
+def test_n_probs_next_to_backend_sampling(path: str):
+    """A request with n_probs samples on the CPU. It must get its probabilities while another one samples in the backend too."""
+    global server
+    server.backend_sampling = True
+    server.server_slots = True
+    server.n_slots = 2
+    server.n_ctx = 8192
+    server.start()
+
+    def request() -> list[dict]:
+        data = {"prompt": "Once upon a time", "max_tokens": 32, "temperature": 0.0, "ignore_eos": True, "id_slot": 0, "cache_prompt": False}
+        data["n_probs" if path == "/completion" else "logprobs"] = 4
+        res = server.make_request("POST", path, data=data)
+        assert res.status_code == 200, res.body
+        return res.body["completion_probabilities"] if path == "/completion" else res.body["choices"][0]["logprobs"]["content"]
+
+    expected = request()
+    other = server.make_stream_request("POST", "/completion", data={
+        "prompt": "The big dog", "n_predict": 4000, "temperature": 0.0, "ignore_eos": True, "id_slot": 1, "stream": True,
+    })
+    next(other)
+    actual = request()
+    slots = server.make_request("GET", "/slots").body
+    assert slots[1]["is_processing"], "the other request ended too early"
+
+    assert len(actual) == len(expected) == 32
+    for a, b in zip(actual, expected):
+        assert a["id"] == b["id"]
+        assert a["logprob"] == pytest.approx(b["logprob"], abs=0.01)
+        assert len(a["top_logprobs"]) == 4
+        assert [p["id"] for p in a["top_logprobs"]][:1] == [p["id"] for p in b["top_logprobs"]][:1]
+
 @pytest.mark.parametrize("tokenize,openai_style", [(False, False), (False, True), (True, False), (True, True)])
 def test_logit_bias(tokenize, openai_style):
     global server
