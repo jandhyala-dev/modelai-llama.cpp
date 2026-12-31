@@ -2790,7 +2790,7 @@ private:
             // if lora has changed, check to see if the cache should be cleared
             if (lora_should_clear_cache(slot.prompt.lora, task_loras)) {
                 SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.prompt.lora.size(), task_loras.size());
-                slot.prompt.clear();
+                slot.prompt_clear(); // fork (modelai): also the memory, the request can fail or wait before it starts
             } else {
                 SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
             }

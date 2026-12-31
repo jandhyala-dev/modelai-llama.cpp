@@ -214,3 +214,29 @@ def test_with_big_model():
     assert all([res.status_code == 200 for res in results])
     for res, (_, re_test) in zip(results, lora_config):
         assert re_test in res.body["choices"][0]["message"]["content"]
+
+
+def test_failed_request_with_another_scale():
+    """The request clears the slot for its adapter and is refused then. Before, the slot kept the memory of a text that it did not
+    have anymore, and no other slot could get it (fork)."""
+    global server
+    server.n_slots = 2
+    server.n_ctx = 512
+    server.kv_unified = True
+    server.no_cache_idle_slots = True # an idle slot keeps its cells
+    server.cache_ram = 0
+    server.override_kv = "llama.context_length=int:512"
+    server.start()
+
+    def complete(id_slot: int, prompt: list[int], scale: float) -> ServerResponse:
+        return server.make_request("POST", "/completion", data={
+            "prompt": prompt, "id_slot": id_slot, "lora": [{"id": 0, "scale": scale}], "n_predict": 2, "ignore_eos": True,
+        })
+
+    assert complete(0, list(range(1000, 1300)), 0.0).status_code == 200
+    res = complete(0, [1, 999999], 1.0)
+    assert res.status_code == 400
+    assert "invalid tokens" in res.body["error"]["message"]
+
+    res = complete(1, list(range(2000, 2300)), 0.0)
+    assert res.status_code == 200, res.body
