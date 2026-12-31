@@ -207,6 +207,35 @@ def test_preempted_compacted_slot_recomputes_its_prompt():
     assert n_compacted(0) == 0
 
 
+@pytest.mark.parametrize("compacted", [False, True])
+def test_compaction_makes_room_for_a_chat_that_runs_next_to_it(compacted: bool):
+    """The cache has room for one of two chats. The next turn of the first one has to wait until the second one is done, and
+    then computes its whole prompt. After a compaction it runs next to the second one, and computes only its new tokens."""
+    global server
+    server.n_batch = 256
+    server.n_predict = -1
+    server.no_cache_idle_slots = False  # the default: an idle chat moves to the memory of the host when another one starts
+    server.start()
+
+    first = make_prompt(3, n_own=1144)                  # 1400 of the 2048 cells
+    other = [300 + (i * 11) % 200 for i in range(700)]  # 700, and 1200 more, so that it still writes if this client is slow
+    complete(first, id_slot=0, n_predict=0)
+    if compacted:
+        compact(0, live_suffix_tokens=16)
+
+    running = server.make_stream_request("POST", "/completion", data={
+        "prompt": other, "id_slot": 1, "n_predict": 1200, "ignore_eos": True, "stream": True})
+    next(running)  # the second chat has its prompt in the cache and writes its answer
+
+    timings = complete(first + [7, 8, 9], id_slot=0, n_predict=8)["timings"]
+    assert timings["prompt_n"] == (3 if compacted else len(first) + 3)
+    assert timings["predicted_n"] == 8
+    assert list(running)[-1]["timings"]["predicted_n"] == 1200
+
+    done = re.findall(r"release: id +(\d+) .* stop processing", read_log())  # in the order of the server
+    assert done == (["0", "0", "1"] if compacted else ["0", "1", "0"])
+
+
 def test_compacted_slot_in_the_disk_cache():
     """The saved state of a compacted slot is restored after a restart and gives the same answer."""
     global server

@@ -41,7 +41,8 @@ int fail(const std::string & message) {
 }
 
 std::vector<llama_token> build_real_text_prompt(llama_context * ctx, size_t min_tokens) {
-    // SEC filing-style text to simulate production workload.
+    // One paragraph again and again: what a compaction drops is said again in the part that stays. So the cosines are higher
+    // than on real text and say little about the quality (test-kv-compact-longctx reads real text from SEC_TEXT_DIR).
     const std::string para =
         "The quarterly letter reviewed liquidity, capital allocation, recurring revenue, customer retention, and operating leverage. "
         "Management discussed cash flow discipline, pricing pressure, inventory turns, software adoption, and regional demand. "
