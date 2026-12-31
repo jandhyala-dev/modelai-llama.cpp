@@ -1368,6 +1368,25 @@ struct server_slot {
         update_compaction();
     }
 
+    // fork (modelai): the memory knows which tokens a compaction has dropped as long as it has one of those that it kept. Has the text
+    // at these positions dropped tokens, but none of the kept ones? If the slot goes on with it and the rest is removed, they are
+    // neither in the memory nor known as dropped
+    bool has_gap(const llama_pos_set & text) const {
+        const auto * state = get_compacted_prefix_state(get_kv_cache_base(ctx_tgt), id);
+        if (state == nullptr) {
+            return false;
+        }
+
+        const auto & kept = state->logical_positions;
+        if (std::any_of(kept.begin(), kept.end(), [&](llama_pos pos) { return text.has(pos); })) {
+            return false;
+        }
+
+        auto rest = text;
+        rest.rm(state->replaced);
+        return rest.count() < text.count();
+    }
+
     // fork (modelai): does the other slot read cells of this one, from position p0 on? The answers to one request share the
     // cells of their prompt (copy_state_to, copy_prompt_to), and the first of them can end and take a new request while the
     // others still generate. A shift moves the cells for all of them
@@ -5286,6 +5305,19 @@ private:
                 // ref: https://github.com/ggml-org/llama.cpp/pull/24786
                 n_discard = std::clamp(n_discard, 0, std::max(0, n_left - 1));
 
+                // fork (modelai): the dropped tokens of a compaction go with the last one that it kept
+                llama_pos_set text(0, slot.prompt.tokens.pos_next());
+                text.rm(n_keep, n_keep + n_discard);
+                if (slot.has_gap(text)) {
+                    slot.update_compaction();
+                    const auto & cur = slot.prompt.compaction;
+
+                    const int n_end = std::max(n_keep + n_discard, cur.p1);
+
+                    n_keep    = std::min(n_keep, cur.p0);
+                    n_discard = n_end - n_keep;
+                }
+
                 // fork (modelai): sit out while another answer reads the cells, it clears them when it ends (see release)
                 slot.wait_shift = std::any_of(slots.begin(), slots.end(), [&](const server_slot & other) {
                     return other.is_processing() && slot.shares_cells_with(other, n_keep + n_discard);
@@ -5660,6 +5692,12 @@ private:
                                     n_past = std::min(n_past, slot.alora_invocation_start - 1);
                                 }
 
+                                // fork (modelai): the common text can end before the first token that a compaction kept, the last
+                                // token of the prompt is evaluated in any case
+                                if (slot.has_gap({ 0, std::min(n_past, slot.task->n_tokens() - 1) })) {
+                                    n_past = slot.prompt.get_n_complete();
+                                }
+
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
                                 // a shared cell cannot be shifted, it would move for the other slot too
@@ -5701,7 +5739,12 @@ private:
                                             n_match++;
                                         }
 
-                                        if (n_match >= (size_t) n_cache_reuse) {
+                                        // fork (modelai): the part of the chunk that stays, see [TAG_PROMPT_LOGITS]
+                                        const size_t n_stay = std::min(n_match, input_tokens.size() - 1 - head_p);
+
+                                        if (n_match >= (size_t) n_cache_reuse && slot.has_gap({ (llama_pos) head_c, (llama_pos) (head_c + n_stay) })) {
+                                            head_c += n_match; // fork (modelai): its tokens have to be computed
+                                        } else if (n_match >= (size_t) n_cache_reuse) {
                                             SLT_TRC(slot, "reusing chunk with size %zu, shifting KV cache [%zu, %zu) -> [%zu, %zu)\n", n_match, head_c, head_c + n_match, head_p, head_p + n_match);
                                             //for (size_t i = head_p; i < head_p + n_match; i++) {
                                             //    SLT_DBG(slot, "cache token %3zu: %6d '%s'\n", i, prompt_tokens[i], common_token_to_piece(ctx_tgt, prompt_tokens[i]).c_str());
@@ -5803,6 +5846,11 @@ private:
                                 }
 
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+
+                                // fork (modelai): a checkpoint can be before the first token that a compaction kept
+                                if (slot.has_gap({ 0, reuse.n_past })) {
+                                    reuse = slot.prompt.get_reuse(slot.prompt.get_n_complete(), true, n_swa_reuse, pos_min);
+                                }
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;

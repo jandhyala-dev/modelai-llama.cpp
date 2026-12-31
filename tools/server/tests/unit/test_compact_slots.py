@@ -295,6 +295,169 @@ def test_moved_compacted_tokens(feature: str):
     assert "applying K-shift to compacted tokens" in read_log()
 
 
+def max_diff(a, b) -> float:
+    """The largest difference of the log probabilities of all generated tokens."""
+    a, b = ([{t["id"]: t["logprob"] for t in token["top_logprobs"]} for token in res["completion_probabilities"]] for res in (a, b))
+    assert len(a) == len(b) > 0
+    if [set(x) for x in a] != [set(y) for y in b]:
+        return math.inf
+    return max(abs(x[id] - y[id]) for x, y in zip(a, b) for id in x)
+
+
+def n_replaced() -> int:
+    """The replaced positions of slot 0. Each of its other positions has a cell: a token that is nowhere would be missing, and
+    neither a client nor the server would know."""
+    res = server.make_request("GET", "/slots")
+    assert res.status_code == 200
+    kv = res.body[0]["kv"]
+    assert kv["cells"] + kv["active_n_kv_compacted"] == kv["logical_tokens"], kv
+    return kv["active_n_kv_compacted"]
+
+
+def slot_action(action: str, filename: str):
+    res = server.make_request("POST", f"/slots/0?action={action}", data={"filename": filename})
+    assert res.status_code == 200, res.body
+
+
+@pytest.mark.parametrize("live_suffix", [0, 40])
+def test_moved_text_without_a_kept_token(live_suffix: int, tmp_path):
+    """The next turn has the answer without its first 120 tokens. A compaction kept only some of these, and cache reuse removes
+    them: nothing is left of the tokens behind them, so they are computed."""
+    global server
+    server.n_slots = 1
+    server.slot_save_path = str(tmp_path)
+    server.start()
+
+    prompt = make_prompt(1)
+    answer = complete(prompt, n_predict=201, temperature=2.0, seed=3)["tokens"][:-1]
+    slot_action("save", "complete.bin")
+    next_turn = prompt + answer[120:] + [7, 8, 9]
+    want = complete(next_turn, cache_prompt=False, n_predict=8, n_probs=4)
+
+    slot_action("restore", "complete.bin")
+    compact(0, p0=len(prompt), live_suffix_tokens=live_suffix)
+    assert n_replaced() == len(answer) - live_suffix
+    res = complete(next_turn, n_cache_reuse=64, n_predict=8, n_probs=4)
+    assert n_replaced() == 0
+    assert res["timings"]["cache_n"] == len(prompt)
+    assert max_diff(res, want) < 2e-2
+
+
+def test_moved_text_that_is_there_twice():
+    """The message of the user repeats a part of the system prompt, and moves with the next turn. The compaction has dropped the
+    first of the two, so cache reuse takes the second one."""
+    global server
+    server.n_slots = 1
+    server.jinja = True
+    server.chat_template_file = "../../../models/templates/mistralai-Mistral-Nemo-Instruct-2407.jinja" # the system prompt is in the last message
+    server.start()
+
+    words = [["big", "dog", "sun", "the", "old", "red", "cat", "ran"][(i * i + i // 8) % 8] for i in range(160)]
+    parts = [" ".join(words[i:i + 40]) for i in range(0, 160, 40)]
+    repeated = parts[2]
+    messages = [{"role": "system", "content": "\n\n".join(parts)}, {"role": "user", "content": repeated}]
+
+    def chat() -> dict:
+        res = server.make_request("POST", "/v1/chat/completions", data={"messages": messages, "max_tokens": 8, "n_cache_reuse": 16})
+        assert res.status_code == 200, res.body
+        return res.body
+
+    n_repeated = len(server.make_request("POST", "/tokenize", data={"content": repeated}).body["tokens"])
+    answer = chat()["choices"][0]["message"]["content"]
+    compact(0, live_suffix_tokens=n_repeated + 20)
+    messages += [{"role": "assistant", "content": answer}, {"role": "user", "content": "the end"}]
+    assert chat()["timings"]["cache_n"] >= n_repeated
+
+
+@pytest.mark.parametrize("method,n_keep,n_discard,n_shifts,n_tokens,n_left", [
+    ("select",  0,  20, 1, 492, 259),  # some of the kept tokens stay
+    ("select",  0,  20, 3, 273,   0),  # the third shift takes the last of them, only dropped ones are left behind it
+    ("select",  0, 100, 1, 233,   0),  # so does the first one here
+    ("select", 30, 100, 1, 412, 160),  # some stay before the shift
+    ("solver", 24, 470, 1,  37,   0),  # none of them, only dropped ones before the shift
+])
+def test_context_shift_takes_the_dropped_tokens_with_the_last_kept_one(
+        method: str, n_keep: int, n_discard: int, n_shifts: int, n_tokens: int, n_left: int, monkeypatch):
+    """A compaction of [20, 280) keeps 33 tokens. If the shift takes the last of them, it takes all of the dropped ones, too."""
+    global server
+    monkeypatch.setenv("LLAMA_COMPACT_ALLOWED_METHODS", method)
+    server.n_slots = 1
+    server.n_ctx = 512
+    server.enable_ctx_shift = True
+    server.start()
+
+    prompt = make_prompt(1)[:20]
+    prompt += complete(prompt, n_predict=281, temperature=1.0, seed=3)["tokens"][:-1]
+    compact(0, ratio=8, p0=20, live_suffix_tokens=20, method=method)
+    assert n_replaced() == 260
+
+    n_predict = 512 - 300 + (n_shifts - 1)*n_discard
+    res = complete(prompt + [7], n_predict=n_predict, n_keep=n_keep, n_discard=n_discard)
+    assert res["truncated"] is True
+    assert read_log().count("slot context shift") == n_shifts
+    assert n_replaced() == n_left
+    assert server.make_request("GET", "/slots").body[0]["kv"]["logical_tokens"] == n_tokens
+
+
+@pytest.mark.parametrize("model,n_same,p0,n_left", [
+    ("tinyllama2",    12, 100, 100),  # the common text ends between p0 and the first kept token
+    ("tinylfm3omni",  90,  90,  68),  # the checkpoint (96) that a hybrid model goes back to is there, the one before it (68) will do
+    ("tinylfm3omni",  90,  60,   0),  # and here there is none before the range
+])
+@pytest.mark.parametrize("method", ["solver", "chunked"])
+def test_dropped_tokens_before_the_first_kept_one(method: str, model: str, n_same: int, p0: int, n_left: int, tmp_path, monkeypatch):
+    """`select` keeps the first tokens of its range, these methods can drop them. If the text that a request can reuse ends there,
+    it has dropped tokens and no kept one, so only the text before the range can be used."""
+    global server
+    monkeypatch.setenv("LLAMA_COMPACT_ALLOWED_METHODS", method)
+    preset = getattr(ServerPreset, model)()
+    server.model_hf_repo, server.model_hf_file = preset.model_hf_repo, preset.model_hf_file
+    server.n_slots = 1
+    server.slot_save_path = str(tmp_path)
+    server.start()
+
+    prompt = [10 + (i * 7) % 200 for i in range(100)]
+    answer = complete(prompt, n_predict=201, temperature=1.0, seed=3)["tokens"][:-1]
+    slot_action("save", "complete.bin")
+    next_turn = prompt + answer[:n_same] + [5, 6, 7]
+    want = complete(next_turn, cache_prompt=False, n_predict=8, n_probs=4)
+
+    slot_action("restore", "complete.bin")
+    res = server.make_request("POST", "/compact", data={"id_slot": 0, "method": method, "ratio": 8, "p0": p0})
+    assert res.status_code == 200, res.body
+    assert n_replaced() == 300 - p0
+    res = complete(next_turn, n_predict=8, n_probs=4)
+    assert n_replaced() == 0
+    assert res["timings"]["cache_n"] == n_left
+    assert max_diff(res, want) < 2e-2
+
+
+@pytest.mark.parametrize("n_cache_reuse", [0, 4])
+def test_last_kept_token_is_evaluated_again(n_cache_reuse: int, tmp_path, monkeypatch):
+    """The slot has the whole prompt, so only its last token is evaluated. It is the only one that the compaction kept."""
+    global server
+    monkeypatch.setenv("LLAMA_COMPACT_ALLOWED_METHODS", "solver")
+    server.n_slots = 1
+    server.slot_save_path = str(tmp_path)
+    server.start()
+
+    prompt = make_prompt(1)
+    answer = complete(prompt, n_predict=201, temperature=1.0, seed=3)["tokens"][:-1]
+    compact(0, ratio=8, p0=len(prompt), method="solver")
+    slot_action("save", "compacted.bin")
+
+    def n_replaced_after(n_same: int, tokens: list[int]) -> int:
+        slot_action("restore", "compacted.bin")
+        complete(prompt + answer[:n_same] + tokens, n_cache_reuse=n_cache_reuse, n_predict=0)
+        return n_replaced()
+
+    # the first kept token is the last one of this part
+    n_first = next(n for n in range(1, len(answer)) if n_replaced_after(n, [5, 6, 7]) > 0)
+    assert n_first > 5
+    assert n_replaced_after(n_first + 1, []) == n_first
+    assert n_replaced_after(n_first, []) == 0
+
+
 def generated_model(name: str) -> str:
     """A model that ctest generates with random weights (test-llama-archs), next to the server binary."""
     binary = os.environ.get("LLAMA_SERVER_BIN_PATH", "../../../build/bin/llama-server")
