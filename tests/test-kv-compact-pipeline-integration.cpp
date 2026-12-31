@@ -320,7 +320,7 @@ int main(int argc, char ** argv) {
                            llama_kv_compact_pipeline_stats * stats, llama_pos p0);
             };
 
-            // Test select and solver pipelines (the two production-ready ones).
+            // Test the select and solver pipelines.
             // Test select pipeline.
             {
                 if (llama_state_seq_set_data(ctx, seq_state.data(), seq_state.size(), 0) != seq_state.size()) {

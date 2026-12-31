@@ -521,6 +521,8 @@ def test_compact_props_endpoint():
     assert "note" in envelope
     # The note must communicate advisory nature
     assert "advisory" in envelope["note"].lower() or "not enforced" in envelope["note"].lower()
+    # it recommended a ratio of 50, which no measurement supports
+    assert "50x" not in envelope["note"]
 
 
 def test_compact_models_endpoint():

@@ -130,7 +130,7 @@ static support_classification classify_support(
         const std::string & pipeline,
         int n_ctx,
         int /*ratio*/) {
-    // Self-study: experimental (quality proven post Q/K norm fix, but pipeline overhead limits use).
+    // Self-study: experimental (0.11 to 0.71 on real text in March 2026, and slow).
     if (pipeline == "self_study") {
         return {"experimental", "self_study_pipeline_overhead"};
     }
@@ -152,13 +152,13 @@ static support_classification classify_support(
 
     // Select pipeline: context + ratio dependent.
     if (pipeline == "select") {
-        // 32K+: experimental (compacted prefix materialization overhead
-        // causes decode throughput regression despite excellent quality).
+        // 32K+: experimental (the decode was much slower after a compaction in March 2026,
+        // and has not been measured again at this length since that was fixed).
         if (n_ctx >= 32768) {
             return {"experimental", "32k_throughput_regression"};
         }
-        // 4K-16K at any ratio: supported (post solver-bugfix 3572cde3,
-        // 4K/8x quality improved from 0.838 to 0.996).
+        // 4K-16K at any ratio: supported. This is about running it, not about the
+        // quality: 0.838 at 4K/8x is from real text, 0.996 from a repeated paragraph.
         return {"supported", ""};
     }
 

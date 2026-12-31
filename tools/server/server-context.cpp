@@ -266,8 +266,9 @@ static json build_modelai_server_capabilities(const common_params & params, cons
                 { "min_context",  4096 },
                 { "max_context",  16384 },
                 { "max_ratio_4k", 4 },
-                { "note",         "Advisory — these bounds are tested and recommended, not enforced. "
-                                  "50x supported at 8K-16K; 4K supported at 2x-4x only (8x fails 0.838 < 0.85); 32K experimental" },
+                { "note",         "Advisory, not enforced. Only the next token was measured on real text, with one model (Qwen3-8B) at ratios of 2 to 8: "
+                                  "a cosine similarity of 0.838 at 4K and ratio 8, and of 0.928 to 0.9996 in the other cases. "
+                                  "How good whole answers are is an open question, see docs/benchmark-fork-vs-upstream.md" },
             } },
         } },
     };
