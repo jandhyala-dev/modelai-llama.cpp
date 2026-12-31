@@ -4,14 +4,15 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>modelai-llama.cpp — KV cache compaction for llama.cpp</title>
-  <meta name="description" content="Production fork of llama.cpp with KV cache compaction. Verified baseline parity with upstream, up to +63% decode speed at 8K/8x, and a documented 256K iterative context-extension result.">
+  <meta name="description" content="A fork of llama.cpp that can replace the older part of a chat in the KV cache with fewer tokens, so that more chats fit into the same cache at the same time.">
   <meta property="og:title" content="modelai-llama.cpp — KV cache compaction for llama.cpp">
-  <meta property="og:description" content="Compress conversation memory instead of dropping it. Grounded benchmark data, explicit tradeoffs, and production implementation details.">
-  <meta property="og:url" content="https://www.model-ai.org/">
+  <meta property="og:description" content="Fit more chats into the same KV cache. What the fork does, what was measured, and what its limits are.">
+  <meta property="og:url" content="https://model-ai.org/">
   <meta property="og:type" content="website">
   <meta name="twitter:card" content="summary">
   <meta name="twitter:title" content="modelai-llama.cpp — KV cache compaction for llama.cpp">
-  <meta name="twitter:description" content="What the fork does, what was measured, and where the current evidence is strong versus conditional.">
+  <meta name="twitter:description" content="Fit more chats into the same KV cache. What the fork does, what was measured, and what its limits are.">
+  <link rel="canonical" href="https://model-ai.org/">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%230d1117'/><text x='50' y='68' font-size='55' text-anchor='middle' fill='%2358a6ff' font-family='system-ui' font-weight='700'>M</text></svg>">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -31,9 +32,9 @@
 
   <div class="hero">
     <div class="hero-kicker">KV cache compaction for llama.cpp</div>
-    <h1>Longer local sessions without throwing away context.</h1>
-    <p class="hero-sub"><strong>modelai-llama.cpp</strong> is a production fork of <a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener noreferrer">llama.cpp</a> that compacts KV cache instead of dropping older history when memory fills. For users, that means longer local sessions with less forgetting. For developers, it adds compaction pipelines, auto-compaction, persistence, and public server/C API surfaces while staying close to upstream.</p>
-    <p class="hero-sub">Current public benchmarks show baseline decode parity with upstream, a best published <strong>+63%</strong> gain at 8K / 8x on Qwen3-8B, and a documented iterative <strong>256K-from-64K</strong> extension result. The benchmark page carries the full tables, including the negative rows.</p>
+    <h1>Fit more chats into the same KV cache.</h1>
+    <p class="hero-sub"><strong>modelai-llama.cpp</strong> is a fork of <a href="https://github.com/ggml-org/llama.cpp" target="_blank" rel="noopener noreferrer">llama.cpp</a>. It can replace the older part of a chat in the KV cache with fewer tokens. The room that this frees goes to the other chats that the server works on at the same time.</p>
+    <p class="hero-sub">After a compaction, a new token takes about as long as before it: <strong>−4% to +10%</strong> (December 2026). Without one, a token takes less than 0.1 ms longer than with upstream llama.cpp.</p>
     <div class="hero-actions">
       <a class="button-link button-primary" href="benchmarks.html">View Benchmarks</a>
       <a class="button-link" href="paper.html">Read The Paper Notes</a>
@@ -41,51 +42,76 @@
     </div>
     <div class="hero-badges">
       <span class="badge badge-green">MIT License</span>
-      <span class="badge badge-blue">Drop-in llama.cpp fork</span>
-      <span class="badge badge-green">17 models, 5 architectures</span>
+      <span class="badge badge-blue">Has llama.cpp of 28 December 2026</span>
+      <span class="badge badge-green">Tested on Mac, Linux and Windows</span>
     </div>
   </div>
 
   <div class="container">
     <div class="cards cards-4">
       <div class="card">
-        <div class="label">Quality</div>
-        <div class="value">0.997</div>
-        <div class="detail">Qwen3-8B, select pipeline, verified in <code>docs/benchmark-fork-vs-upstream.md</code>.</div>
+        <div class="label">Time per token after a compaction</div>
+        <div class="value">−4% to +10%</div>
+        <div class="detail">Compared with before it, with a test model on an Apple M2 Pro. Until December it was up to twice as long, and often more with real models.</div>
       </div>
       <div class="card">
-        <div class="label">Best measured decode gain</div>
-        <div class="value">+63%</div>
-        <div class="detail">Qwen3-8B at 8K context and 8x compression on Apple M2 Pro, 32GB.</div>
+        <div class="label">Extra time without a compaction</div>
+        <div class="value">under 0.1 ms</div>
+        <div class="detail">For each token, compared with upstream llama.cpp on three test models (December 2026).</div>
       </div>
       <div class="card">
-        <div class="label">Iterative extension result</div>
-        <div class="value">256K</div>
-        <div class="detail">Specific on-policy test from 64K physical memory, documented in the CHANGELOG.</div>
+        <div class="label">Cells of a compacted chat</div>
+        <div class="value">100, not 609</div>
+        <div class="detail">In the example with two chats below, at ratio 4. Its last 100 tokens stay as they are.</div>
       </div>
       <div class="card">
-        <div class="label">Baseline overhead</div>
-        <div class="value">~0%</div>
-        <div class="detail">Fork matches upstream decode within 2% in the published three-way runtime benchmark.</div>
+        <div class="label">Test models checked</div>
+        <div class="value">126</div>
+        <div class="detail">Small generated models, each compared with a reference after a compaction.</div>
       </div>
     </div>
 
-    <div class="section-note">
-      Public claim boundary: this site only leans on <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/benchmark-fork-vs-upstream.md" target="_blank" rel="noopener noreferrer">docs/benchmark-fork-vs-upstream.md</a>, <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/CHANGELOG.md" target="_blank" rel="noopener noreferrer">docs/CHANGELOG.md</a>, and <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/HIGHLIGHTS.md" target="_blank" rel="noopener noreferrer">docs/HIGHLIGHTS.md</a> for benchmark and implementation claims.
+    <h2>New in December 2026</h2>
+    <div class="cards cards-3">
+      <div class="card">
+        <div class="label">Speed after a compaction</div>
+        <div class="detail">The kept tokens now stay on the GPU. Before, the server copied all of them again for every new token, so a token took up to twice as long in our test, and often more with real models.</div>
+      </div>
+      <div class="card">
+        <div class="label">Memory comes first</div>
+        <div class="detail">A compaction reserves the memory for the next answers before it frees a cell. If there is none, it reports an error, and with the default method the chat stays as it was.</div>
+      </div>
+      <div class="card">
+        <div class="label">The right chat</div>
+        <div class="detail">Every state of a slot has a name. A compaction, a save or an erase that sends this name acts on exactly that chat, or answers 409 and changes nothing.</div>
+      </div>
+      <div class="card">
+        <div class="label">Safe saves</div>
+        <div class="detail">A new save replaces the old file only when it is complete. If the disk is full, the last good save is still there.</div>
+      </div>
+      <div class="card">
+        <div class="label">Wider checks</div>
+        <div class="detail">The main tests also run on hosted Linux, Windows and Mac machines after every change of the code on the main branch. New tests take away the memory in the middle of a chat, or let another chat take the slot.</div>
+      </div>
+      <div class="card">
+        <div class="label">Newer llama.cpp</div>
+        <div class="detail">Upstream is merged up to 28 December 2026. The fork also has <a href="qa.html#upstream">fixes for llama.cpp itself</a> that upstream does not have yet, some of them from open pull requests.</div>
+      </div>
     </div>
+    <p style="font-size:0.85rem;">Causes, commits and tests: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/BUGS-AND-FIXES.md" target="_blank" rel="noopener noreferrer">docs/BUGS-AND-FIXES.md</a>.</p>
 
     <h2>The problem</h2>
-    <p>Long-running local sessions have two separate failure modes. First, the runtime eventually runs out of KV cache and starts forgetting old context. Second, even before memory is exhausted, decode gets slower as the model attends over a larger history. That is why local sessions often feel fine early and then degrade as they get longer.</p>
+    <p>Every token of a chat takes a cell of the KV cache. By default, all chats that the server works on at the same time share these cells. When they are used up, a chat has to wait, and then its whole text is computed again. The longer one chat gets, the less room it leaves for the others.</p>
 
-    <h2>The approach</h2>
-    <p>Compaction changes the failure mode. Instead of deleting old context, the fork compresses it into a smaller representation designed to preserve the same attention behavior. The result is not a subset of the original cache; it is a replacement intended to keep the model's behavior close to the uncompressed path while freeing memory.</p>
+    <h2>What a compaction does</h2>
+    <p>It replaces the older part of a chat with fewer tokens. For example, with a chat of 32,000 tokens:</p>
 
     <div class="flow-diagram">
       <div class="flow-step">
         <div class="flow-num">1</div>
         <div class="flow-content">
           <strong>Fill</strong>
-          <span>Session history grows until the KV cache approaches its limit.</span>
+          <span>The chat takes 32,000 cells of the shared cache.</span>
         </div>
       </div>
       <div class="flow-arrow"></div>
@@ -93,48 +119,70 @@
         <div class="flow-num">2</div>
         <div class="flow-content">
           <strong>Compact</strong>
-          <span>Older KV state is compressed rather than discarded.</span>
+          <span>At a ratio of 4, the first 28,000 tokens become 7,000. The last 4,000 stay as they are.</span>
         </div>
       </div>
       <div class="flow-arrow"></div>
       <div class="flow-step">
         <div class="flow-num">3</div>
         <div class="flow-content">
-          <strong>Continue</strong>
-          <span>Freed KV slots accept new tokens while the compacted prefix remains available.</span>
+          <strong>Make room</strong>
+          <span>The chat now takes 4,000 cells. The other 28,000 are free for the chats next to it.</span>
         </div>
       </div>
       <div class="flow-arrow"></div>
       <div class="flow-step">
         <div class="flow-num">4</div>
         <div class="flow-content">
-          <strong>Repeat</strong>
-          <span>Iterative refinement can extend effective context far beyond the physical window.</span>
+          <strong>Go on</strong>
+          <span>The next answer reads the 7,000 kept tokens and the last 4,000.</span>
         </div>
       </div>
     </div>
 
-    <h2>What the current evidence shows</h2>
+    <p>The default method, <code>select</code>, keeps the first tokens of the replaced part and drops the rest. What the dropped tokens said is gone until the text is computed again. So the text that still matters should be in the part at the end that stays as it is. The request has to say how long that part is (<code>live_suffix_tokens</code>). Without it, nothing of the end stays. The other methods choose the tokens by their weight in the attention, and fit a correction. They are experimental.</p>
+
+    <h2>What that means for two chats</h2>
+    <p>Two chats of about 600 tokens each share a cache of 1,024 cells. While the second one writes its answer, the first one gets its next question:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th></th><th>No compaction</th><th>First chat compacted at ratio 4</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Cells of the first chat</td><td>609</td><td>100</td></tr>
+          <tr><td>Its next answer</td><td>Waits until the second chat is done</td><td>Runs next to the second chat</td></tr>
+          <tr><td>Tokens to compute for it</td><td>611</td><td>2</td></tr>
+          <tr><td>Size of its saved state</td><td>4.2 MB</td><td>1.6 MB</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="font-size:0.85rem;">Measured on 31 December 2026 with a small model and the default options of the server. How: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/benchmark-fork-vs-upstream.md#two-chats-on-one-small-cache-2026-12-31" target="_blank" rel="noopener noreferrer">docs/benchmark-fork-vs-upstream.md</a>.</p>
+
+    <h2>What the evidence shows</h2>
     <div class="cards cards-2">
       <div class="card">
-        <div class="label">What looks strong today</div>
+        <div class="label">What works</div>
         <div class="detail">
-          <ul style="padding-left:1.2rem; color:var(--text-muted); margin-top:0.5rem;">
-            <li>Baseline decode parity with upstream llama.cpp on the published three-way test.</li>
-            <li>Meaningful decode gains at higher compression ratios and longer contexts.</li>
-            <li>Select-pipeline quality staying in the 0.997-0.999 range for the strongest published cases.</li>
-            <li>An iterative context-extension test reaching 256K effective context from 64K physical memory.</li>
+          <ul style="padding-left:1.2rem; margin-top:0.5rem;">
+            <li>A compacted chat leaves its cells to the others, and goes on without computing its text again.</li>
+            <li>A new token takes about as long as before the compaction.</li>
+            <li>Without a compaction, the fork is almost as fast as upstream: less than 0.1 ms more for each token.</li>
+            <li>The models compute what they should with the kept tokens: 126 test models agree with a reference that uses no compaction code.</li>
           </ul>
         </div>
       </div>
       <div class="card card-problem">
-        <div class="label">What needs to be read carefully</div>
+        <div class="label">What to know before you use it</div>
         <div class="detail">
-          <ul style="padding-left:1.2rem; color:var(--text-muted); margin-top:0.5rem;">
-            <li>Speedup depends heavily on context length and compression ratio.</li>
-            <li>Published data includes slowdowns, including <strong style="color:var(--text)">-31%</strong> at 16K / 2x on Qwen3-8B.</li>
-            <li>The 50x / 256K result is a specific iterative on-policy experiment, not the default single-pass operating point.</li>
-            <li>Quality and performance claims on this site are limited to the explicitly cited benchmark sources.</li>
+          <ul style="padding-left:1.2rem; margin-top:0.5rem;">
+            <li>It makes room, not speed. A chat still ends at its context size, and a compacted chat cannot be compacted again.</li>
+            <li>What it drops is gone. In a small check, five models knew what was kept and not what was dropped, and one of them invented an answer. How good whole answers are has <a href="benchmarks.html#answers">hardly been tested</a>.</li>
+            <li>The kept tokens need memory next to the cache: for a model like Llama 3 8B, 128 KiB each on the GPU and the same in main memory.</li>
+            <li>The server works on nothing else while a compaction runs. With Qwen3-8B that was between 0.3 and 4 seconds (March 2026).</li>
+            <li>Two compacted chats that write at the same time take turns, at about half the speed.</li>
+            <li>It has not been tested on NVIDIA, AMD or Intel GPUs.</li>
+            <li>Earlier versions of this site had claims that are now <a href="benchmarks.html#withdrawn">withdrawn</a>: up to 63% more speed, 256K of context from a cache of 64K, 50x compression with all facts recalled, and nearly the same predictions on 15 models.</li>
           </ul>
         </div>
       </div>
@@ -143,76 +191,88 @@
     <h2>What is in the fork</h2>
     <div class="cards cards-3">
       <div class="card">
-        <div class="label">Runtime surface</div>
-        <div class="detail">Same build flow as llama.cpp, server-side compaction endpoint, and C API entry points for programmatic control.</div>
+        <div class="label">Server</div>
+        <div class="detail"><code>POST /compact</code> compacts a chat. <code>/props</code> says if the model can be compacted, and <code>/slots</code> shows the cells and the kept tokens of every slot.</div>
       </div>
       <div class="card">
-        <div class="label">Execution options</div>
-        <div class="detail">Multiple compaction pipelines, with <code>select</code> positioned as the production default because it is the fastest and most flash-friendly path in the current docs.</div>
+        <div class="label">C API</div>
+        <div class="detail"><code>llama_kv_cache_compact()</code> compacts one sequence. It has the default method and four of the others.</div>
       </div>
       <div class="card">
-        <div class="label">Platform focus</div>
-        <div class="detail">Apple Silicon is the published benchmark platform today, with Metal GPU acceleration and benchmark data collected on an M2 Pro, 32GB machine.</div>
+        <div class="label">Ten methods</div>
+        <div class="detail"><code>select</code> is the default and works with flash attention. The other nine are experimental. In the server, they have to be switched on.</div>
       </div>
       <div class="card">
-        <div class="label">State handling</div>
-        <div class="detail">Compacted state can survive save/restore, which matters for long-running sessions and server workflows.</div>
+        <div class="label">Save and restore</div>
+        <div class="detail">A compacted chat can be saved to a file and restored, also after a restart of the server.</div>
       </div>
       <div class="card">
-        <div class="label">Model coverage</div>
-        <div class="detail">17 models tested, 15 passing the current quality gate in <code>docs/HIGHLIGHTS.md</code>.</div>
+        <div class="label">Models</div>
+        <div class="detail">Standard attention, models with a sliding window, hybrid models with recurrent layers, and Qwen3.5 and 3.6 with text. The server refuses the others and says why.</div>
       </div>
       <div class="card">
-        <div class="label">Engineering process</div>
-        <div class="detail">34 documented bug fixes, adversarial review, active CI, and an upstream-sync lane with local compatibility fixes are all part of the public repo history.</div>
+        <div class="label">A record of mistakes</div>
+        <div class="detail">119 bugs with their cause and fix, from the first version on. The <a href="qa.html">QA page</a> has the most important ones, and what is not tested.</div>
       </div>
-    </div>
-
-    <div class="section-note">
-      Recent runtime compatibility fixes in the fork include Qwen/Gemma tool-call parser hardening, the Qwen3.5 long-input tokenizer crash fix, short-session checkpoint reuse for hybrid/SWA server turns, and Metal mixed <code>q8_0/q4-q5</code> Flash-Attention KV support. Those upstream issue numbers are still open; the fixes ship in this fork now and are documented in <a href="qa.html">QA</a>.
     </div>
 
     <h2>Using the fork</h2>
-    <p>The project is intended to stay close to upstream llama.cpp ergonomics. Build it the normal way, then enable compaction when you want it.</p>
-    <div class="code-block"><span class="code-comment"># Build like llama.cpp</span>
+    <p>Build and start it like llama.cpp. The server needs one more option, and the compaction is one request.</p>
+    <div class="code-block"><span class="code-comment"># Build</span>
 cmake -B build
-cmake --build build -j
+cmake --build build --config Release -j
 
-<span class="code-comment"># Run the server with compaction enabled</span>
+<span class="code-comment"># Start the server with the compaction endpoint</span>
 ./build/bin/llama-server -m model.gguf --endpoint-compact -c 8192
 
-<span class="code-comment"># Trigger compaction through the server API</span>
+<span class="code-comment"># Every answer names the state of its slot:</span>
+<span class="code-comment">#   "modelai": { "id_slot": 0, "slot_revision": "5be0c7e2a91d4f36-17" }</span>
+
+<span class="code-comment"># Compact this chat, but keep its last 200 tokens as they are</span>
 curl -X POST http://localhost:8080/compact \
-  -H "Content-Type: application/json" \
-  -d '{"ratio":4.0,"method":"select","reclaim":true}'
+  -d '{"slot_revision": "5be0c7e2a91d4f36-17", "ratio": 4, "live_suffix_tokens": 200}'</div>
+    <p>Four things to know when you use it:</p>
+    <ul style="padding-left:1.2rem; margin-bottom:1rem; color:var(--text-muted);">
+      <li><strong>Compact right after the answer.</strong> When another request has started since then, the server may have moved the chat to main memory. The name is no longer valid then, and the answer is 409.</li>
+      <li><strong>If you set <code>-np</code>, add <code>--kv-unified</code>.</strong> Otherwise every chat has a cache of its own, and the free cells do not help the others.</li>
+      <li><strong>Some models need a higher ratio.</strong> With a sliding window or recurrent layers only some of the layers can be compacted, and the server corrects the ratio. On Gemma 3, Qwen3.5 and Qwen3.6 a ratio of 4 changes nothing, and 8 works like 2.</li>
+      <li><strong>A known bug, found on 31 December 2026.</strong> A new chat that starts with the same text as a compacted one, for example with the same system prompt, can miss a part of its own text. Until this is fixed, send <code>"cache_prompt": false</code> with the first request of a chat. <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/BUGS-AND-FIXES.md#bug-i06-a-new-chat-can-miss-a-part-of-its-text-after-another-one-was-compacted" target="_blank" rel="noopener noreferrer">More</a>.</li>
+    </ul>
+    <p>The same in a program that uses the library:</p>
+    <div class="code-block">struct llama_compact_params params = llama_compact_default_params();
+params.ratio              = 4.0f;
+params.live_suffix_tokens = 200;
 
-<span class="code-comment"># Programmatic C API entry point</span>
-struct llama_compact_params params = llama_compact_default_params();
-llama_kv_cache_compact(ctx, params);</div>
-    <p style="font-size:0.85rem;">Implementation details and internal file layout: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/kv-compaction-integration.md" target="_blank" rel="noopener noreferrer">docs/kv-compaction-integration.md</a>.</p>
+int32_t n_kept = llama_kv_cache_compact(ctx, <span class="code-comment">/* seq_id */</span> 0, params);</div>
+    <p style="font-size:0.85rem;">All options, results and errors: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/tools/server/README.md#post-compact-compact-the-kv-cache-of-a-slot" target="_blank" rel="noopener noreferrer">the README of the server</a>. Supported models and the design: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/kv-compaction-integration.md" target="_blank" rel="noopener noreferrer">docs/kv-compaction-integration.md</a>.</p>
 
-    <h2>Why the numbers are credible</h2>
-    <p>Every claim on this site traces to one of three source documents:</p>
+    <h2>Where the numbers come from</h2>
+    <p>The numbers on this site come from these documents. They have the date and the way each one was measured:</p>
     <div class="table-wrap">
       <table>
         <thead>
-          <tr>
-            <th style="text-align:left">Source</th>
-            <th style="text-align:left">What it supports</th>
-          </tr>
+          <tr><th>Source</th><th>What it has</th></tr>
         </thead>
         <tbody>
           <tr>
-            <td style="text-align:left"><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/benchmark-fork-vs-upstream.md" target="_blank" rel="noopener noreferrer">docs/benchmark-fork-vs-upstream.md</a></td>
-            <td style="text-align:left">Three-way baseline comparison, compacted decode tables, and quality heatmap on Apple M2 Pro 32GB.</td>
+            <td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/benchmark-fork-vs-upstream.md" target="_blank" rel="noopener noreferrer">docs/benchmark-fork-vs-upstream.md</a></td>
+            <td>Speed after a compaction, two chats on one cache, comparison with upstream and Ollama, quality of the answers</td>
           </tr>
           <tr>
-            <td style="text-align:left"><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/CHANGELOG.md" target="_blank" rel="noopener noreferrer">docs/CHANGELOG.md</a></td>
-            <td style="text-align:left">Specific iterative on-policy 50x / 256K result and the fact-recall checkpoint record.</td>
+            <td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/kv-compaction-integration.md" target="_blank" rel="noopener noreferrer">docs/kv-compaction-integration.md</a></td>
+            <td>Supported models, the check of the 126 test models, memory of the kept tokens</td>
           </tr>
           <tr>
-            <td style="text-align:left"><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/HIGHLIGHTS.md" target="_blank" rel="noopener noreferrer">docs/HIGHLIGHTS.md</a></td>
-            <td style="text-align:left">Quality range, compaction time range, test/bug summary, and high-level implementation scope.</td>
+            <td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/BUGS-AND-FIXES.md" target="_blank" rel="noopener noreferrer">docs/BUGS-AND-FIXES.md</a></td>
+            <td>Every bug, and why claims of March 2026 were withdrawn</td>
+          </tr>
+          <tr>
+            <td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/UPSTREAM-SYNC.md" target="_blank" rel="noopener noreferrer">docs/UPSTREAM-SYNC.md</a></td>
+            <td>Merges of llama.cpp, fixes for upstream, and what the hosted checks run</td>
+          </tr>
+          <tr>
+            <td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/HIGHLIGHTS.md" target="_blank" rel="noopener noreferrer">docs/HIGHLIGHTS.md</a> and <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/CHANGELOG.md" target="_blank" rel="noopener noreferrer">docs/CHANGELOG.md</a></td>
+            <td>Summary and history of the fork</td>
           </tr>
         </tbody>
       </table>
@@ -222,32 +282,20 @@ llama_kv_cache_compact(ctx, params);</div>
     <div class="table-wrap">
       <table>
         <thead>
-          <tr>
-            <th style="text-align:left">Page</th>
-            <th style="text-align:left">Purpose</th>
-          </tr>
+          <tr><th>Page</th><th>What it is about</th></tr>
         </thead>
         <tbody>
-          <tr>
-            <td style="text-align:left"><a href="benchmarks.html">Benchmarks</a></td>
-            <td style="text-align:left">Full published benchmark tables, including the slowdown rows and methodology notes.</td>
-          </tr>
-          <tr>
-            <td style="text-align:left"><a href="paper.html">Paper</a></td>
-            <td style="text-align:left">Accessible explanation of Attention Matching and what the production fork adds beyond the paper.</td>
-          </tr>
-          <tr>
-            <td style="text-align:left"><a href="qa.html">QA</a></td>
-            <td style="text-align:left">Adversarial review protocol, CI/test structure, and upstream-sync process.</td>
-          </tr>
+          <tr><td><a href="benchmarks.html">Benchmarks</a></td><td>All tables with their method, the costs of a compaction, and the withdrawn claims</td></tr>
+          <tr><td><a href="paper.html">Paper</a></td><td>Attention Matching in plain words, and how the fork differs from the paper</td></tr>
+          <tr><td><a href="qa.html">QA</a></td><td>What December found, how the fork is reviewed and tested, and what is not tested</td></tr>
         </tbody>
       </table>
     </div>
   </div>
 
   <footer>
-    <p>modelai-llama.cpp is MIT licensed. <a href="https://github.com/jandhyala-dev/modelai-llama.cpp" target="_blank" rel="noopener noreferrer">View on GitHub</a></p>
-    <p>Public claims on this site are constrained to the benchmark and documentation sources linked on each page.</p>
+    <p>modelai-llama.cpp is MIT licensed. <a href="https://github.com/jandhyala-dev/modelai-llama.cpp" target="_blank" rel="noopener noreferrer">GitHub</a> · <a href="https://www.linkedin.com/in/jandhyala/" target="_blank" rel="noopener noreferrer">LinkedIn</a> · <a href="https://github.com/sponsors/jandhyala-dev" target="_blank" rel="noopener noreferrer">Sponsor</a></p>
+    <p>Updated on 31 December 2026.</p>
   </footer>
 
   <script>

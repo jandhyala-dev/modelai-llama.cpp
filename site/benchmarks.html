@@ -4,12 +4,13 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Benchmarks — modelai-llama.cpp</title>
-  <meta name="description" content="Published benchmark tables for modelai-llama.cpp, including baseline parity, compacted decode speed, slowdown rows, quality heatmaps, and iterative 256K context-extension notes.">
+  <meta name="description" content="Measured with modelai-llama.cpp: the time per token after a KV cache compaction, two chats on one cache, the costs, the speed next to upstream and Ollama, and what is known about the answers.">
   <meta property="og:title" content="Benchmarks — modelai-llama.cpp">
-  <meta property="og:description" content="Full benchmark tables with attribution, tradeoffs, and methodology notes.">
-  <meta property="og:url" content="https://www.model-ai.org/benchmarks.html">
+  <meta property="og:description" content="What was measured, how, and what it does not show.">
+  <meta property="og:url" content="https://model-ai.org/benchmarks.html">
   <meta property="og:type" content="website">
   <meta name="twitter:card" content="summary">
+  <link rel="canonical" href="https://model-ai.org/benchmarks.html">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%230d1117'/><text x='50' y='68' font-size='55' text-anchor='middle' fill='%2358a6ff' font-family='system-ui' font-weight='700'>M</text></svg>">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -29,263 +30,288 @@
 
   <div class="container">
     <h1>Benchmarks</h1>
-    <p>This is the evidence page. It carries the published Qwen decode tables, the iterative 50x / 256K result from the changelog, and the summary ranges cited elsewhere on the site.</p>
+    <p>What was measured, how, and what it does not show. Most numbers are of December 2026. The older ones say so.</p>
     <div class="section-note">
-      Primary benchmark source: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/benchmark-fork-vs-upstream.md" target="_blank" rel="noopener noreferrer">docs/benchmark-fork-vs-upstream.md</a> (2026-03-13). Hardware: Apple M2 Pro, 32GB unified memory, Metal GPU, 128-token generation. Negative rows are included intentionally.
+      Source: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/benchmark-fork-vs-upstream.md" target="_blank" rel="noopener noreferrer">docs/benchmark-fork-vs-upstream.md</a>. Machine: Apple M2 Pro, 32GB unified memory, Metal. Only the whole answers of December are from hosted Linux machines.
     </div>
 
     <div class="cards cards-4">
       <div class="card">
-        <div class="label">Baseline parity</div>
-        <div class="value">within 2%</div>
-        <div class="detail">modelai-llama.cpp vs upstream llama.cpp on the published decode benchmark.</div>
+        <div class="label">Time per token after a compaction</div>
+        <div class="value">−4% to +10%</div>
+        <div class="detail">Compared with before it, with a test model. With the version before, a token took 26% to 104% longer.</div>
       </div>
       <div class="card">
-        <div class="label">Best published decode gain</div>
-        <div class="value">+63%</div>
-        <div class="detail">Qwen3-8B at 8K / 8x on the select pipeline.</div>
+        <div class="label">Extra time without a compaction</div>
+        <div class="value">under 0.1 ms</div>
+        <div class="detail">For each token, compared with upstream llama.cpp on three test models (December 2026).</div>
       </div>
       <div class="card">
-        <div class="label">Best published quality</div>
-        <div class="value">0.999</div>
-        <div class="detail">Multiple select-pipeline rows in the published Qwen tables.</div>
+        <div class="label">Prediction of the next token</div>
+        <div class="value">0.84 to 0.9996</div>
+        <div class="detail">Similarity to that of the full chat, where 1 is the same. Qwen3-8B on real text at ratios 2 to 8 (March 2026).</div>
       </div>
       <div class="card card-problem">
-        <div class="label">Largest published slowdown</div>
-        <div class="value">-31%</div>
-        <div class="detail">Qwen3-8B at 16K / 2x. This page includes the negative rows too.</div>
+        <div class="label">Whole answers</div>
+        <div class="value">Hardly tested</div>
+        <div class="detail">In a small check, five models knew what was kept, and not what was dropped (December 2026). <a href="#answers">More</a>.</div>
       </div>
     </div>
 
-    <h2>1. Baseline runtime comparison (no compaction)</h2>
-    <p>This table matters because it shows what happens when compaction is not used. The fork stays close to upstream on decode speed, which means the compaction code does not introduce a baseline penalty in the published benchmark run.</p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th style="text-align:left">Model</th>
-            <th style="text-align:right">modelai Gen (t/s)</th>
-            <th style="text-align:right">upstream Gen (t/s)</th>
-            <th style="text-align:right">Ollama Gen (t/s)</th>
-            <th style="text-align:right">modelai vs upstream</th>
-            <th style="text-align:right">modelai vs Ollama</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td style="text-align:left">Qwen3-8B</td>
-            <td style="text-align:right">30.4</td>
-            <td style="text-align:right">30.1</td>
-            <td style="text-align:right">29.2</td>
-            <td style="text-align:right;color:var(--green)">+1.0%</td>
-            <td style="text-align:right;color:var(--green)">+4.1%</td>
-          </tr>
-          <tr>
-            <td style="text-align:left">Qwen3-14B</td>
-            <td style="text-align:right">17.1</td>
-            <td style="text-align:right">17.4</td>
-            <td style="text-align:right">16.7</td>
-            <td style="text-align:right;color:var(--text-muted)">-1.7%</td>
-            <td style="text-align:right;color:var(--green)">+2.4%</td>
-          </tr>
-          <tr>
-            <td style="text-align:left">Qwen3-30B-A3B</td>
-            <td style="text-align:right">52.8</td>
-            <td style="text-align:right">51.8</td>
-            <td style="text-align:right">46.7</td>
-            <td style="text-align:right;color:var(--green)">+1.9%</td>
-            <td style="text-align:right;color:var(--green)">+13.1%</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h3>Prompt processing throughput</h3>
-    <p>Same benchmark run, prompt-side throughput. Included for completeness — Ollama leads here.</p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th style="text-align:left">Model</th>
-            <th style="text-align:right">modelai Prompt (t/s)</th>
-            <th style="text-align:right">upstream Prompt (t/s)</th>
-            <th style="text-align:right">Ollama Prompt (t/s)</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td style="text-align:left">Qwen3-8B</td>
-            <td style="text-align:right">93.6</td>
-            <td style="text-align:right">92.4</td>
-            <td style="text-align:right">131.0</td>
-          </tr>
-          <tr>
-            <td style="text-align:left">Qwen3-14B</td>
-            <td style="text-align:right">52.0</td>
-            <td style="text-align:right">52.5</td>
-            <td style="text-align:right">73.3</td>
-          </tr>
-          <tr>
-            <td style="text-align:left">Qwen3-30B-A3B</td>
-            <td style="text-align:right">85.8</td>
-            <td style="text-align:right">97.4</td>
-            <td style="text-align:right">112.5</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h2>2. Compacted decode speed (select pipeline)</h2>
-    <p>This is the main published evidence for the fork’s practical value. It is also where the tradeoffs show up most clearly. Higher ratios and longer contexts can help. Lower ratios can be neutral or slower. The negative rows are kept here intentionally.</p>
-
-    <h3>Qwen3-8B</h3>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th style="text-align:center">Context</th>
-            <th style="text-align:center">Ratio</th>
-            <th style="text-align:center">Cosine</th>
-            <th style="text-align:right">Compacted Decode (t/s)</th>
-            <th style="text-align:right">Baseline Decode (t/s)</th>
-            <th style="text-align:right">Effective Speedup</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr><td style="text-align:center">4K</td><td style="text-align:center">2x</td><td style="text-align:center">0.999</td><td style="text-align:right">10.0</td><td style="text-align:right">10.7</td><td style="text-align:right;color:var(--red)">-7%</td></tr>
-          <tr><td style="text-align:center">4K</td><td style="text-align:center">4x</td><td style="text-align:center">0.999</td><td style="text-align:right">12.3</td><td style="text-align:right">10.7</td><td style="text-align:right;color:var(--green)">+15%</td></tr>
-          <tr><td style="text-align:center">4K</td><td style="text-align:center">8x</td><td style="text-align:center">0.997</td><td style="text-align:right">13.8</td><td style="text-align:right">10.7</td><td style="text-align:right;color:var(--green)">+29%</td></tr>
-          <tr><td style="text-align:center">8K</td><td style="text-align:center">2x</td><td style="text-align:center">0.999</td><td style="text-align:right">6.1</td><td style="text-align:right">5.7</td><td style="text-align:right;color:var(--green)">+7%</td></tr>
-          <tr><td style="text-align:center">8K</td><td style="text-align:center">4x</td><td style="text-align:center">0.998</td><td style="text-align:right">8.0</td><td style="text-align:right">5.7</td><td style="text-align:right;color:var(--green)">+40%</td></tr>
-          <tr><td style="text-align:center">8K</td><td style="text-align:center">8x</td><td style="text-align:center">0.997</td><td style="text-align:right">9.3</td><td style="text-align:right">5.7</td><td style="text-align:right;color:var(--green)">+63%</td></tr>
-          <tr><td style="text-align:center">16K</td><td style="text-align:center">2x</td><td style="text-align:center">0.999</td><td style="text-align:right">3.3</td><td style="text-align:right">4.8</td><td style="text-align:right;color:var(--red)">-31%</td></tr>
-          <tr><td style="text-align:center">16K</td><td style="text-align:center">4x</td><td style="text-align:center">0.999</td><td style="text-align:right">4.5</td><td style="text-align:right">4.8</td><td style="text-align:right;color:var(--red)">-6%</td></tr>
-          <tr><td style="text-align:center">16K</td><td style="text-align:center">8x</td><td style="text-align:center">0.999</td><td style="text-align:right">5.3</td><td style="text-align:right">4.8</td><td style="text-align:right;color:var(--green)">+10%</td></tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h3>Qwen3-30B-A3B</h3>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th style="text-align:center">Context</th>
-            <th style="text-align:center">Ratio</th>
-            <th style="text-align:center">Cosine</th>
-            <th style="text-align:right">Compacted Decode (t/s)</th>
-            <th style="text-align:right">Baseline Decode (t/s)</th>
-            <th style="text-align:right">Effective Speedup</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr><td style="text-align:center">4K</td><td style="text-align:center">2x</td><td style="text-align:center">0.999</td><td style="text-align:right">14.0</td><td style="text-align:right">13.5</td><td style="text-align:right;color:var(--green)">+4%</td></tr>
-          <tr><td style="text-align:center">4K</td><td style="text-align:center">4x</td><td style="text-align:center">0.999</td><td style="text-align:right">17.6</td><td style="text-align:right">13.5</td><td style="text-align:right;color:var(--green)">+30%</td></tr>
-          <tr><td style="text-align:center">4K</td><td style="text-align:center">8x</td><td style="text-align:center">0.999</td><td style="text-align:right">20.2</td><td style="text-align:right">13.5</td><td style="text-align:right;color:var(--green)">+50%</td></tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h2>3. Quality heatmap (select pipeline)</h2>
-    <p>The current public quality story is strongest for the select pipeline. These are the exact heatmap values published in the benchmark note.</p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th style="text-align:left">Model</th>
-            <th style="text-align:center">4K / 2x</th>
-            <th style="text-align:center">4K / 4x</th>
-            <th style="text-align:center">4K / 8x</th>
-            <th style="text-align:center">8K / 2x</th>
-            <th style="text-align:center">8K / 4x</th>
-            <th style="text-align:center">8K / 8x</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr><td style="text-align:left">Qwen3-8B</td><td style="text-align:center">0.999</td><td style="text-align:center">0.999</td><td style="text-align:center">0.997</td><td style="text-align:center">0.999</td><td style="text-align:center">0.998</td><td style="text-align:center">0.997</td></tr>
-          <tr><td style="text-align:left">Qwen3-30B-A3B</td><td style="text-align:center">0.999</td><td style="text-align:center">0.999</td><td style="text-align:center">0.999</td><td style="text-align:center">&mdash;</td><td style="text-align:center">&mdash;</td><td style="text-align:center">&mdash;</td></tr>
-          <tr><td style="text-align:left">Qwen3-14B</td><td style="text-align:center">0.995</td><td style="text-align:center">0.996</td><td style="text-align:center">0.992</td><td style="text-align:center">0.999</td><td style="text-align:center">0.997</td><td style="text-align:center">0.973</td></tr>
-          <tr><td style="text-align:left">DeepSeek-R1-14B</td><td style="text-align:center">0.999</td><td style="text-align:center">0.998</td><td style="text-align:center">0.993</td><td style="text-align:center">&mdash;</td><td style="text-align:center">&mdash;</td><td style="text-align:center">&mdash;</td></tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h2>4. Iterative 50x / 256K result</h2>
-    <p>The iterative context-extension result is real and worth showing, but it needs to be framed carefully. It is a specific iterative on-policy test from <code>docs/CHANGELOG.md</code>, not the default single-pass benchmark configuration used in the runtime comparison note above.</p>
-    <div class="headline-result">
-      <div class="headline-stat">
-        <div class="headline-value">50x</div>
-        <div class="headline-label">iterative test</div>
+    <h2>1. Time per token after a compaction</h2>
+    <p>For every new token, the model reads the kept tokens. Until 28 December 2026, the server copied all of them to the GPU again each time. Now they stay there. The model of this test is small. With real models the loss was often larger: in March 2026, 14 of 16 took more than twice as long per token after a compaction at ratio 2, without flash attention.</p>
+    <figure class="chart-container bar-chart">
+      <figcaption>
+        <strong>Change of the time per token after a compaction</strong>
+        <span>Compared with the same chat before it. The line is 0%, shorter bars are better.</span>
+      </figcaption>
+      <div class="chart-legend">
+        <span><i class="chart-key before"></i>Version before</span>
+        <span><i class="chart-key now"></i>Now</span>
       </div>
-      <div class="headline-detail">
-        <p>The CHANGELOG reports a <strong>50x compression</strong> run on <strong>Qwen3-30B-A3B</strong> with <strong>0.9967 cosine</strong> and <strong>10/10 fact recall</strong>, plus <strong>256K effective context from 64K physical memory</strong> across 49-57 compaction cycles. That is a specific iterative refinement result. It should be read as an existence proof for the technique, not as the default operating point of the published runtime benchmark suite.</p>
-      </div>
+      <ul class="bar-rows">
+        <li class="bar-row" tabindex="0">
+          <div class="bar-name">2,048 tokens, ratio 2</div>
+          <div class="bar-plot">
+            <div class="bar-line" style="--v:41"><b class="before"></b>+41%</div>
+            <div class="bar-line" style="--v:7"><b class="now"></b>+7%</div>
+          </div>
+          <div class="bar-tip">
+            <div><strong>5.3 → 7.5 ms</strong> version before</div>
+            <div><strong>5.2 → 5.6 ms</strong> now</div>
+          </div>
+        </li>
+        <li class="bar-row" tabindex="0">
+          <div class="bar-name">8,192 tokens, ratio 2</div>
+          <div class="bar-plot">
+            <div class="bar-line" style="--v:104"><b class="before"></b>+104%</div>
+            <div class="bar-line" style="--v:10"><b class="now"></b>+10%</div>
+          </div>
+          <div class="bar-tip">
+            <div><strong>6.0 → 12.2 ms</strong> version before</div>
+            <div><strong>6.0 → 6.7 ms</strong> now</div>
+          </div>
+        </li>
+        <li class="bar-row" tabindex="0">
+          <div class="bar-name">8,192 tokens, ratio 8</div>
+          <div class="bar-plot">
+            <div class="bar-line" style="--v:26"><b class="before"></b>+26%</div>
+            <div class="bar-line below" style="--v:4"><b class="now"></b>−4%</div>
+          </div>
+          <div class="bar-tip">
+            <div><strong>6.0 → 7.6 ms</strong> version before</div>
+            <div><strong>5.9 → 5.7 ms</strong> now</div>
+          </div>
+        </li>
+        <li class="bar-row" tabindex="0">
+          <div class="bar-name">8,192 tokens, ratio 2, no flash attention</div>
+          <div class="bar-plot">
+            <div class="bar-line" style="--v:81"><b class="before"></b>+81%</div>
+            <div class="bar-line" style="--v:10"><b class="now"></b>+10%</div>
+          </div>
+          <div class="bar-tip">
+            <div><strong>8.2 → 14.8 ms</strong> version before</div>
+            <div><strong>8.1 → 8.9 ms</strong> now</div>
+          </div>
+        </li>
+        <li class="bar-row" tabindex="0">
+          <div class="bar-name">8,192 tokens, ratio 8, method <code>solver</code></div>
+          <div class="bar-plot">
+            <div class="bar-line" style="--v:40"><b class="before"></b>+40%</div>
+            <div class="bar-line" style="--v:4"><b class="now"></b>+4%</div>
+          </div>
+          <div class="bar-tip">
+            <div><strong>5.9 → 8.2 ms</strong> version before</div>
+            <div><strong>6.0 → 6.2 ms</strong> now</div>
+          </div>
+        </li>
+      </ul>
+    </figure>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Compaction</th><th class="num">Tokens kept</th><th class="num">Version before, ms per token</th><th class="num">Now, ms per token</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>2,048 tokens at ratio 2, context of 4,096</td><td class="num">1,014</td><td class="num">5.3&nbsp;→&nbsp;7.5 (+41%)</td><td class="num">5.2&nbsp;→&nbsp;5.6 (+7%)</td></tr>
+          <tr><td>8,192 tokens at ratio 2, context of 16,384</td><td class="num">4,086</td><td class="num">6.0&nbsp;→&nbsp;12.2 (+104%)</td><td class="num">6.0&nbsp;→&nbsp;6.7 (+10%)</td></tr>
+          <tr><td>8,192 tokens at ratio 8</td><td class="num">1,022</td><td class="num">6.0&nbsp;→&nbsp;7.6 (+26%)</td><td class="num">5.9&nbsp;→&nbsp;5.7 (−4%)</td></tr>
+          <tr><td>8,192 tokens at ratio 2, no flash attention</td><td class="num">4,086</td><td class="num">8.2&nbsp;→&nbsp;14.8 (+81%)</td><td class="num">8.1&nbsp;→&nbsp;8.9 (+10%)</td></tr>
+          <tr><td>8,192 tokens at ratio 8, method <code>solver</code></td><td class="num">1,022</td><td class="num">5.9&nbsp;→&nbsp;8.2 (+40%)</td><td class="num">6.0&nbsp;→&nbsp;6.2 (+4%)</td></tr>
+        </tbody>
+      </table>
     </div>
-    <p style="font-size:0.85rem;">Source: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/CHANGELOG.md" target="_blank" rel="noopener noreferrer">docs/CHANGELOG.md</a>.</p>
+    <p style="font-size:0.85rem;">Each cell has the time before the compaction and the time after it. The method is <code>select</code>, except in the last row. The model has four layers whose attention has the size of that of Llama 3 8B, random weights and an F16 cache. Medians of seven runs of each version, taken in turns, 40 tokens each. The relation of the times counts, not the milliseconds. Random weights say nothing about the quality of the answers.</p>
 
-    <h2>5. Summary ranges from HIGHLIGHTS.md</h2>
+    <h2>2. Two chats at the same time</h2>
+    <p>This is what a compaction is for. A cache of 1,024 cells has room for one of two chats with about 600 tokens each. While the second one writes its answer, the first one gets its next question:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th></th><th>No compaction</th><th>First chat compacted at ratio 4</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Cells of the first chat</td><td>609</td><td>100, and 128 kept tokens next to the cache</td></tr>
+          <tr><td>Its next answer</td><td>Waits until the second chat is done</td><td>Runs next to the second chat</td></tr>
+          <tr><td>Tokens to compute for it</td><td>611</td><td>2</td></tr>
+          <tr><td>Size of its saved state</td><td>4.2 MB</td><td>1.6 MB</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="font-size:0.85rem;">Measured on 31 December 2026 with stories15M and the default options of the server, eight runs of each. The cells count for the chats that run at the same time: the server moves an idle chat to main memory when another request starts.</p>
+
+    <h3>When both chats write at once</h3>
+    <p>The server can compute only one compacted chat at a time, so compacted chats take turns. With a cache for each chat, a compacted one takes turns with all others. The time for one token of both chats, with 1,128 tokens each. A compaction at ratio 2 replaces the first 928 with 464, and the last 200 stay as they are:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>KV cache</th><th class="num">No compaction</th><th class="num">One chat compacted</th><th class="num">Both compacted</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>One for all chats (the default)</td><td class="num">5.7 ms</td><td class="num">6.2 ms</td><td class="num">12.1 ms</td></tr>
+          <tr><td>One for each chat</td><td class="num">5.5 ms</td><td class="num">11.3 ms</td><td class="num">11.4 ms</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="font-size:0.85rem;">Same model and machine as in part 1, medians of three runs (28 December 2026). This is a limit of the design. With <code>-np</code>, the server gives each chat its own cache, unless <code>--kv-unified</code> is set too.</p>
+
+    <h2>3. What a compaction costs</h2>
     <div class="cards cards-3">
       <div class="card">
-        <div class="label">Select pipeline quality range</div>
-        <div class="value">0.946-0.999</div>
-        <div class="detail">Across 15 models in <code>docs/HIGHLIGHTS.md</code>.</div>
+        <div class="label">Memory for each kept token</div>
+        <div class="value">2 × 128 KiB</div>
+        <div class="detail">For a model like Llama 3 8B with an F16 cache: once on the GPU, once in main memory. 4,096 kept tokens take 512 MiB in each. The cache keeps its size, so the server needs more memory after a compaction, not less.</div>
       </div>
       <div class="card">
-        <div class="label">Compaction time</div>
-        <div class="value">62-518ms</div>
-        <div class="detail">Depends on context length and compression ratio.</div>
+        <div class="label">Time of the compaction</div>
+        <div class="value">59 to 126 ms</div>
+        <div class="detail">For 8,192 tokens at ratio 8 and at ratio 2, on the test model with four layers. Without flash attention 0.3 s, with the method <code>solver</code> 14 s. With Qwen3-8B, <code>select</code> took 0.3 s for 3,276 tokens and about 4 s for 26,214 (March 2026). All other chats wait during that time.</div>
       </div>
-      <div class="card">
-        <div class="label">Models tested</div>
-        <div class="value">17 / 15 pass</div>
-        <div class="detail">17 tested, 15 passing the current quality gate.</div>
+      <div class="card card-problem">
+        <div class="label">Text</div>
+        <div class="value">What is dropped is gone</div>
+        <div class="detail"><code>select</code> keeps the first tokens of the replaced part. The others only come back if the whole text is computed again.</div>
       </div>
     </div>
 
-    <h2>6. How to read these results</h2>
+    <h2>4. Without a compaction: fork, upstream and Ollama</h2>
+    <p>The fork of 28 December 2026 next to unmodified llama.cpp at the commit that it contains. Tokens per second when the model writes:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Test model</th><th class="num">Fork</th><th class="num">Upstream</th><th class="num">Difference</th><th class="num">Extra time per token</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Four layers with the attention of Llama 3 8B</td><td class="num">183.0</td><td class="num">184.8</td><td class="num">−1.0%</td><td class="num">0.05 ms</td></tr>
+          <tr><td>The same behind 8,192 tokens</td><td class="num">154.1</td><td class="num">155.9</td><td class="num">−1.1%</td><td class="num">0.07 ms</td></tr>
+          <tr><td>36 small layers</td><td class="num">433.9</td><td class="num">444.8</td><td class="num">−2.4%</td><td class="num">0.06 ms</td></tr>
+          <tr><td>The same behind 8,192 tokens</td><td class="num">299.4</td><td class="num">304.1</td><td class="num">−1.6%</td><td class="num">0.05 ms</td></tr>
+          <tr><td>stories15M</td><td class="num">1,078</td><td class="num">1,107</td><td class="num">−2.6%</td><td class="num">0.02 ms</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="font-size:0.85rem;">Medians of 15 runs, or 7 behind 8,192 tokens, taken in turns. These models are fast because they are small. For a model that writes 30 tokens per second, 0.07 ms is 0.2%. A prompt of 8,192 tokens is read as fast as with upstream (−0.3% and +0.4%).</p>
+    <p>With real models there are only numbers of March 2026. On 17 models, the fork was between 2% slower and 11% faster than upstream when it wrote, with a median of −0.2%. Next to Ollama, one run of each:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Writing the answer</th><th class="num">Fork</th><th class="num">Upstream</th><th class="num">Ollama</th><th class="num">Fork vs upstream</th><th class="num">Fork vs Ollama</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Qwen3-8B</td><td class="num">30.4</td><td class="num">30.1</td><td class="num">29.2</td><td class="num">+1.0%</td><td class="num">+4.1%</td></tr>
+          <tr><td>Qwen3-14B</td><td class="num">17.1</td><td class="num">17.4</td><td class="num">16.7</td><td class="num">−1.7%</td><td class="num">+2.4%</td></tr>
+          <tr><td>Qwen3-30B-A3B</td><td class="num">52.8</td><td class="num">51.8</td><td class="num">46.7</td><td class="num">+1.9%</td><td class="num">+13.1%</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Reading the prompt</th><th class="num">Fork</th><th class="num">Upstream</th><th class="num">Ollama</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Qwen3-8B</td><td class="num">93.6</td><td class="num">92.4</td><td class="num">131.0</td></tr>
+          <tr><td>Qwen3-14B</td><td class="num">52.0</td><td class="num">52.5</td><td class="num">73.3</td></tr>
+          <tr><td>Qwen3-30B-A3B</td><td class="num">85.8</td><td class="num">97.4</td><td class="num">112.5</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="font-size:0.85rem;">Tokens per second, 128 tokens after a short prompt, all layers on the GPU. Ollama was the fastest with the prompt. The versions are in the source document.</p>
+
+    <h2 id="quality">5. Quality: what is known</h2>
+    <h3 id="answers">Whole answers</h3>
+    <p>How good the answers are after a compaction is an open question. There are two small tests of December 2026, both with the default method at ratio 2.</p>
+    <p><strong>Three questions about one chat.</strong> The chat is about a tour by bike and has about 700 tokens. The first half of its first 550 tokens is kept, the second half is dropped, and the last 160 stay as they are. The right answers of five models:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Question</th><th>Where its fact is</th><th class="num">Without a compaction</th><th class="num">After it</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>What am I allergic to?</td><td>At the start, kept</td><td class="num">5 of 5</td><td class="num">5 of 5</td></tr>
+          <tr><td>What is the code of the lock of my bike?</td><td>In the middle, dropped</td><td class="num">5 of 5</td><td class="num">0 of 5</td></tr>
+          <tr><td>At what time does my train leave?</td><td>At the end, stays</td><td class="num">5 of 5</td><td class="num">5 of 5</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="font-size:0.85rem;">Qwen3 with 0.6B, 1.7B and 4B, Qwen2.5-1.5B and Llama-3.2-3B, each once. Asked for the dropped code, three of them said that they do not know it, one talked about locks in general, and one invented a code. The check shows that the right part of the text is kept. It does not measure how good answers are.</p>
+    <p><strong>A summary of a longer conversation.</strong> In March 2026, six models were asked for one after a compaction. Five answers were empty, and one had only “@” signs. The same test with Qwen3-8B and Qwen3-4B now gives fluent summaries. The last of the four topics had been dropped: neither model mentions it, and neither says that something is missing. Qwen3-4B left out the first topic too, although its text was kept.</p>
+    <h3>The next token</h3>
+    <p>Measured in March 2026 with <code>select</code>. The number is the cosine similarity between the predictions of the next token with and without the compaction, and 1 is the same. The model is Qwen3-8B without flash attention, and the text is the beginning of a filing to the US securities regulator (SEC). Its last fifth stays as it is.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Tokens of text</th><th class="num">Ratio 2</th><th class="num">Ratio 4</th><th class="num">Ratio 8</th><th class="num">Ratio 16</th><th class="num">Ratio 32</th><th class="num">Ratio 50</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>3,276</td><td class="num">0.973</td><td class="num">0.928</td><td class="num">0.838</td><td class="num">0.903</td><td class="num">0.871</td><td class="num">0.825</td></tr>
+          <tr><td>6,553</td><td class="num">0.997</td><td class="num">0.991</td><td class="num">0.985</td><td class="num">0.943</td><td class="num">0.962</td><td class="num">0.965</td></tr>
+          <tr><td>13,107</td><td class="num">0.9996</td><td class="num">0.999</td><td class="num">0.999</td><td class="num">0.998</td><td class="num">0.998</td><td class="num">0.998</td></tr>
+          <tr><td>26,214</td><td class="num">0.993</td><td class="num">0.940</td><td class="num">0.949</td><td class="num">0.951</td><td class="num">0.956</td><td class="num">0.962</td></tr>
+          <tr><td>52,428</td><td class="num"></td><td class="num">0.998</td><td class="num">0.996</td><td class="num">0.996</td><td class="num"></td><td class="num"></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="font-size:0.85rem;">There is one text for each length, so a single number says little. What was said in the dropped part is gone, whatever these numbers are.</p>
+
+    <h2 id="withdrawn">6. Withdrawn claims</h2>
+    <p>Earlier versions of this page had four claims from March 2026 that their data does not support:</p>
+    <ul style="padding-left:1.2rem; margin-bottom:1rem; color:var(--text-muted);">
+      <li><strong>Up to 63% more speed.</strong> The speed before the compaction, 5.7 tokens per second, was measured wrongly: the clock ran while the GPU was still reading the prompt. The right number, 19.2, was in the same file. After the compaction it was 9.3, so the chat was 52% slower, not 63% faster. In the complete run two days later, all 96 rows were slower after a compaction.</li>
+      <li><strong>256K of context from a cache of 64K.</strong> The test added up the lengths of 49 to 57 separate chats. The longest one had 7,055 tokens, and the question for the facts had the facts in its own system prompt.</li>
+      <li><strong>50x compression with 10 of 10 facts recalled.</strong> Here, too, the question had the facts in its own system prompt.</li>
+      <li><strong>Nearly the same predictions on 15 models (0.946 to 0.999).</strong> The text of that test was one paragraph, repeated until the context was full. So the part that stays says the same as the part that is dropped. On real text, Qwen3-8B had 0.838 instead of 0.997 (3,276 tokens, ratio 8).</li>
+    </ul>
+    <p style="font-size:0.85rem;">Source: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/BUGS-AND-FIXES.md#the-numbers-of-march-2026-did-not-show-what-they-claimed" target="_blank" rel="noopener noreferrer">docs/BUGS-AND-FIXES.md</a>.</p>
+
+    <h2>7. How to read these results</h2>
     <div class="cards cards-2">
       <div class="card">
-        <div class="label">Reasonable conclusions</div>
+        <div class="label">They show</div>
         <div class="detail">
-          <ul style="padding-left:1.2rem; color:var(--text-muted); margin-top:0.5rem;">
-            <li>The fork does not show a meaningful published baseline decode regression against upstream.</li>
-            <li>The select pipeline can improve decode speed substantially at some higher-ratio / longer-context operating points.</li>
-            <li>The public quality numbers support "near-identical" behavior in the strongest published cases, not universal exact equivalence.</li>
+          <ul style="padding-left:1.2rem; margin-top:0.5rem;">
+            <li>A compaction frees cells for the chats that run at the same time.</li>
+            <li>The tokens after it take about as long as before.</li>
+            <li>A chat that is not compacted gets its answer almost as fast as with upstream.</li>
           </ul>
         </div>
       </div>
       <div class="card card-problem">
-        <div class="label">Bad conclusions</div>
+        <div class="label">They do not show</div>
         <div class="detail">
-          <ul style="padding-left:1.2rem; color:var(--text-muted); margin-top:0.5rem;">
-            <li>Do not read the 50x result as the default benchmark outcome.</li>
-            <li>Do not assume every compression ratio improves speed.</li>
-            <li>Do not mix the published cosine benchmark set with other experiments that use different scoring methods.</li>
+          <ul style="padding-left:1.2rem; margin-top:0.5rem;">
+            <li>How good the answers are after a compaction. What was dropped is not remembered.</li>
+            <li>More speed. A compaction is about room.</li>
+            <li>Anything about NVIDIA, AMD or Intel GPUs. All speeds are from a Mac.</li>
           </ul>
         </div>
-      </div>
-    </div>
-
-    <h2>Primary source trail</h2>
-    <div class="cards cards-3">
-      <div class="card">
-        <div class="label">Fork vs upstream benchmark</div>
-        <div class="detail">Three-way baseline comparison, compacted decode tables, and the Qwen quality heatmap.</div>
-      </div>
-      <div class="card">
-        <div class="label">CHANGELOG</div>
-        <div class="detail">Specific iterative 50x / 256K result, including the fact-recall note and cycle counts.</div>
-      </div>
-      <div class="card">
-        <div class="label">HIGHLIGHTS</div>
-        <div class="detail">One-page summary of ranges, model coverage, test counts, and implementation scope.</div>
       </div>
     </div>
   </div>
 
   <footer>
-    <p>modelai-llama.cpp is MIT licensed. <a href="https://github.com/jandhyala-dev/modelai-llama.cpp" target="_blank" rel="noopener noreferrer">View on GitHub</a></p>
-    <p>Benchmark sources: benchmark-fork-vs-upstream.md, CHANGELOG.md, HIGHLIGHTS.md.</p>
+    <p>modelai-llama.cpp is MIT licensed. <a href="https://github.com/jandhyala-dev/modelai-llama.cpp" target="_blank" rel="noopener noreferrer">GitHub</a> · <a href="https://www.linkedin.com/in/jandhyala/" target="_blank" rel="noopener noreferrer">LinkedIn</a> · <a href="https://github.com/sponsors/jandhyala-dev" target="_blank" rel="noopener noreferrer">Sponsor</a></p>
+    <p>Updated on 31 December 2026.</p>
   </footer>
 
   <script>

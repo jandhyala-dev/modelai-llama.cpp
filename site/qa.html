@@ -4,12 +4,13 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>QA — modelai-llama.cpp</title>
-  <meta name="description" content="How modelai-llama.cpp is reviewed and tested: adversarial review, CI, bug tracking, and weekly upstream sync.">
+  <meta name="description" content="What was found in modelai-llama.cpp, how the fork is reviewed and tested, which fixes it has for llama.cpp itself, and what is not checked.">
   <meta property="og:title" content="QA — modelai-llama.cpp">
-  <meta property="og:description" content="Review standards, testing layers, bug history, and upstream-sync process.">
-  <meta property="og:url" content="https://www.model-ai.org/qa.html">
+  <meta property="og:description" content="What was found, how the fork is checked, and what is not checked.">
+  <meta property="og:url" content="https://model-ai.org/qa.html">
   <meta property="og:type" content="website">
   <meta name="twitter:card" content="summary">
+  <link rel="canonical" href="https://model-ai.org/qa.html">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%230d1117'/><text x='50' y='68' font-size='55' text-anchor='middle' fill='%2358a6ff' font-family='system-ui' font-weight='700'>M</text></svg>">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -29,160 +30,145 @@
 
   <div class="container">
     <h1>Quality assurance</h1>
-    <p>This fork is doing risky runtime work: KV cache mutation, compacted-prefix execution, server endpoints, and long-session state handling. The public QA story needs to show how that work is reviewed and tested, not just that the benchmark numbers look good.</p>
-    <div class="section-note">
-      The point of this page is not to claim perfection. It is to show the review posture, test layers, and bug history that make the published benchmark claims more credible.
-    </div>
+    <p>This fork changes the KV cache of a running model: which tokens it holds, what the attention reads, and what the server saves and restores. A mistake there often gives no error, only a wrong answer or a forgotten sentence. This page says what was found, how the fork is checked, and what is not checked.</p>
 
     <div class="cards cards-4">
       <div class="card">
-        <div class="label">Documented bug fixes</div>
-        <div class="value">34</div>
-        <div class="detail">34 distinct fixes documented in <code>docs/BUGS-AND-FIXES.md</code>.</div>
-      </div>
-      <div class="card card-problem">
-        <div class="label">Critical / major fixes</div>
-        <div class="value">23</div>
-        <div class="detail">Crashes, quality collapse, stale-state, and performance faults caught and fixed.</div>
+        <div class="label">Documented bugs</div>
+        <div class="value">119</div>
+        <div class="detail">With their cause and fix. 43 of them since 24 December 2026.</div>
       </div>
       <div class="card">
-        <div class="label">C++ tests</div>
-        <div class="value">54</div>
-        <div class="detail">54 main-label CTest entries and 74 total CTest entries in the current Metal build.</div>
+        <div class="label">Main tests</div>
+        <div class="value">126</div>
+        <div class="detail">They have to pass before a change is published. 25 more download a model.</div>
       </div>
       <div class="card">
-        <div class="label">Test tiers</div>
-        <div class="value">8</div>
-        <div class="detail">From unit/contract checks through performance and live dashboard reporting.</div>
-      </div>
-    </div>
-
-    <p style="font-size:0.85rem;">Primary QA sources: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/HIGHLIGHTS.md" target="_blank" rel="noopener noreferrer">docs/HIGHLIGHTS.md</a>, <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/BUGS-AND-FIXES.md" target="_blank" rel="noopener noreferrer">docs/BUGS-AND-FIXES.md</a>, and <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/UPSTREAM-SYNC.md" target="_blank" rel="noopener noreferrer">docs/UPSTREAM-SYNC.md</a>.</p>
-
-    <h2>Adversarial review protocol</h2>
-    <p>The review posture here is not “does the code look reasonable?” It is “assume there is a bug and try to find it.” That matters for compaction because the dangerous failures are not always obvious. They often look like silent context loss, wrong counts in metrics, or a crash that appears one request after a reclaim step.</p>
-
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th style="text-align:left">Review area</th>
-            <th style="text-align:left">Why it matters</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr><td style="text-align:left">Scope and contract checks</td><td style="text-align:left">Verify the implementation matches the declared slice and does not drift across repo or API boundaries.</td></tr>
-          <tr><td style="text-align:left">Concrete execution traces</td><td style="text-align:left">Force the reviewer to walk production, boundary, adversarial, security, and concurrency traces with real values.</td></tr>
-          <tr><td style="text-align:left">State-machine review</td><td style="text-align:left">Check before / during / after compaction and reclaim, especially for prefix matching and save/restore state.</td></tr>
-          <tr><td style="text-align:left">Disprove-it pass</td><td style="text-align:left">Try to break indexing, layout assumptions, integer math, and memory ownership instead of re-affirming the happy path.</td></tr>
-          <tr><td style="text-align:left">Cross-repo contract review</td><td style="text-align:left">Server endpoints, metrics, and runtime capability reporting have to match the fork and downstream consumers.</td></tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h2>Testing layers</h2>
-    <p><code>docs/HIGHLIGHTS.md</code> describes eight engine test tiers. The important point is that this is not a single benchmark script. The QA stack spans API behavior, performance regression, quality gates, Windows builds, and live reporting.</p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th style="text-align:left">Layer</th>
-            <th style="text-align:left">Purpose</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr><td style="text-align:left">C++ and server tests</td><td style="text-align:left">Catch local runtime regressions early and keep the main code paths shippable.</td></tr>
-          <tr><td style="text-align:left">API and contract checks</td><td style="text-align:left">Keep endpoints, metrics, and capability surfaces aligned with the implementation.</td></tr>
-          <tr><td style="text-align:left">Performance regression checks</td><td style="text-align:left">Watch decode speed, memory, and compaction latency so fixes do not quietly degrade hot paths.</td></tr>
-          <tr><td style="text-align:left">Quality gates</td><td style="text-align:left">Use cosine and related checks to keep compaction quality inside a defensible envelope.</td></tr>
-          <tr><td style="text-align:left">Platform coverage</td><td style="text-align:left">Include Windows and the published Apple Silicon path, not just a single local machine.</td></tr>
-          <tr><td style="text-align:left">Live dashboards and reporting</td><td style="text-align:left">Make benchmark drift visible instead of hiding it in ad hoc local runs.</td></tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h2>CI workflow set</h2>
-    <p>The repo keeps a focused set of active workflows for build, server smoke, performance, Windows validation, dashboard/reporting, and upstream maintenance. Exact workflow composition can evolve, but the public principle is stable: upstream changes and runtime changes do not reach the main branch without automated gates.</p>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th style="text-align:left">Workflow</th>
-            <th style="text-align:left">Role</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr><td style="text-align:left"><code>modelai-ci</code></td><td style="text-align:left">Core build and test gate.</td></tr>
-          <tr><td style="text-align:left"><code>modelai-server-smoke</code></td><td style="text-align:left">Server-path smoke coverage.</td></tr>
-          <tr><td style="text-align:left"><code>modelai-perf-smoke</code></td><td style="text-align:left">Performance regression guard.</td></tr>
-          <tr><td style="text-align:left"><code>modelai-ci-windows</code></td><td style="text-align:left">Windows MSVC validation.</td></tr>
-          <tr><td style="text-align:left"><code>modelai-dashboard</code></td><td style="text-align:left">Benchmark aggregation/reporting path.</td></tr>
-          <tr><td style="text-align:left"><code>modelai-upstream-sync</code></td><td style="text-align:left">Scheduled upstream merge flow with gating.</td></tr>
-          <tr><td style="text-align:left"><code>modelai-upstream-watch</code></td><td style="text-align:left">Weekly upstream issue and KV-watch reporting lane.</td></tr>
-          <tr><td style="text-align:left"><code>modelai-stale</code></td><td style="text-align:left">Repository hygiene for long-lived issues.</td></tr>
-          <tr><td style="text-align:left"><code>modelai-auto-label</code></td><td style="text-align:left">Repository hygiene and routing support.</td></tr>
-        </tbody>
-      </table>
-    </div>
-
-    <h2>Upstream sync process</h2>
-    <p>The fork is not maintained as a dead snapshot. <code>docs/UPSTREAM-SYNC.md</code> documents a weekly upstream sync, with CI and manual review gates when the upstream delta touches sensitive areas such as KV cache management, graph construction, or server behavior.</p>
-    <div class="cards cards-2">
-      <div class="card">
-        <div class="label">Automated part</div>
-        <div class="detail">Fetch upstream, merge into the sync lane, run build and test gates, and stop if the change set touches risky runtime surfaces or fails checks.</div>
+        <div class="label">Files of server tests</div>
+        <div class="value">50</div>
+        <div class="detail">Chats, streams, slots, saves and compactions through the API of the server.</div>
       </div>
       <div class="card">
-        <div class="label">Manual part</div>
-        <div class="detail">Review KV-cache, graph, architecture-support, and endpoint changes before allowing them onto <code>modelai-main</code>.</div>
+        <div class="label">Hosted machines</div>
+        <div class="value">3 systems</div>
+        <div class="detail">Linux, Windows and a Mac repeat the main tests after a push to the main branch.</div>
       </div>
     </div>
 
-    <h2>Recent upstream issues fixed locally</h2>
-    <p>The site wording here follows fork status, not upstream issue closure. As of 2026-04-14, the issue numbers below are still open upstream, but the fixes ship in modelai-llama.cpp and are documented with local commit SHAs.</p>
+    <h2>What December found</h2>
+    <p>The problems that mattered most to users, and what happens now:</p>
     <div class="table-wrap">
       <table>
         <thead>
-          <tr>
-            <th style="text-align:left">Upstream issue</th>
-            <th style="text-align:left">Local status</th>
-            <th style="text-align:left">Fork commit</th>
-            <th style="text-align:left">What changed in the fork</th>
-          </tr>
+          <tr><th>Problem</th><th>Now</th><th>Commit</th></tr>
         </thead>
         <tbody>
-          <tr><td style="text-align:left"><a href="https://github.com/ggml-org/llama.cpp/issues/20260" target="_blank" rel="noopener noreferrer">#20260</a></td><td style="text-align:left">Fixed locally, open upstream</td><td style="text-align:left"><code>edba5ae49</code></td><td style="text-align:left">Required-tool PEG parses now tolerate short bridge text before the first <code>&lt;tool_call&gt;</code>.</td></tr>
-          <tr><td style="text-align:left"><a href="https://github.com/ggml-org/llama.cpp/issues/21384" target="_blank" rel="noopener noreferrer">#21384</a></td><td style="text-align:left">Fixed locally, open upstream</td><td style="text-align:left"><code>edba5ae49</code></td><td style="text-align:left">Schema-declared arrays and objects are coerced back from stringified JSON on completed PEG parses.</td></tr>
-          <tr><td style="text-align:left"><a href="https://github.com/ggml-org/llama.cpp/issues/21450" target="_blank" rel="noopener noreferrer">#21450</a></td><td style="text-align:left">Fixed locally on Metal FA path, open upstream</td><td style="text-align:left"><code>d9fa2c6ff</code></td><td style="text-align:left">Practical mixed <code>q8_0</code> with <code>q4_0/q4_1/q5_0/q5_1</code> K/V pairs now run on Metal <code>FLASH_ATTN_EXT</code>.</td></tr>
-          <tr><td style="text-align:left"><a href="https://github.com/ggml-org/llama.cpp/issues/21919" target="_blank" rel="noopener noreferrer">#21919</a></td><td style="text-align:left">Fixed locally, open upstream</td><td style="text-align:left"><code>edba5ae49</code></td><td style="text-align:left">Qwen3.5 long-input tokenization no longer falls through to the stack-overflowing <code>std::regex</code> path.</td></tr>
-          <tr><td style="text-align:left"><a href="https://github.com/ggml-org/llama.cpp/issues/21831" target="_blank" rel="noopener noreferrer">#21831</a> / <a href="https://github.com/ggml-org/llama.cpp/issues/21903" target="_blank" rel="noopener noreferrer">#21903</a></td><td style="text-align:left">Fixed locally, open upstream</td><td style="text-align:left"><code>edba5ae49</code></td><td style="text-align:left">Short hybrid/SWA sessions now retain reusable checkpoints instead of forcing full prompt re-processing on the next turn.</td></tr>
+          <tr><td>For every new token after a compaction, the server copied all kept tokens to the GPU. A token took up to twice as long in our test, and often more with real models.</td><td>They stay on the GPU.</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/b547f7b3c" target="_blank" rel="noopener noreferrer"><code>b547f7b3c</code></a></td></tr>
+          <tr><td>The memory for an answer could be missing after a compaction had freed the cells. Then every running chat ended with an error.</td><td>The compaction reserves the memory first. If there is none, it reports an error and changes nothing.</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/b547f7b3c" target="_blank" rel="noopener noreferrer"><code>b547f7b3c</code></a>, <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/02ba69050" target="_blank" rel="noopener noreferrer"><code>02ba69050</code></a></td></tr>
+          <tr><td>A compaction or a save that came late could hit the chat of somebody else who had got the slot.</td><td>The request can name the state of the slot. If the slot is in another one, the answer is 409 and nothing changes.</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/0e4de4765" target="_blank" rel="noopener noreferrer"><code>0e4de4765</code></a></td></tr>
+          <tr><td>A save that failed destroyed the last good file.</td><td>The old file stays until the new one is complete.</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/0c2695fb9" target="_blank" rel="noopener noreferrer"><code>0c2695fb9</code></a></td></tr>
+          <tr><td>A copy without any token to copy gave a hybrid model the state of another chat.</td><td>It changes nothing.</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/6f6bbf210" target="_blank" rel="noopener noreferrer"><code>6f6bbf210</code></a></td></tr>
+          <tr><td>The compaction methods that write a text worked on the first slot only, and left a part of the text in some chats.</td><td>They work on every slot, and the chat is as it was.</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/e254d85d5" target="_blank" rel="noopener noreferrer"><code>e254d85d5</code></a></td></tr>
+          <tr><td>The step for the server tests on the hosted machine had never run a test, and the step for a compaction with a real model had never compacted anything.</td><td>Both do now.</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/e3eb5a7b4" target="_blank" rel="noopener noreferrer"><code>e3eb5a7b4</code></a>, <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/8390d66d4" target="_blank" rel="noopener noreferrer"><code>8390d66d4</code></a></td></tr>
+          <tr><td>Claims of March 2026 on this site were not supported by their data, and failed tests of whole answers were not mentioned.</td><td>The claims are <a href="benchmarks.html#withdrawn">withdrawn</a>, and the page says <a href="benchmarks.html#answers">what failed</a>.</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/BUGS-AND-FIXES.md#the-numbers-of-march-2026-did-not-show-what-they-claimed" target="_blank" rel="noopener noreferrer">The reasons</a></td></tr>
+          <tr><td>A new chat with the same start as a compacted one can miss a part of its own text.</td><td><strong>Not fixed yet.</strong> Found on 31 December. <code>"cache_prompt": false</code> in the first request of a chat avoids it.</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/BUGS-AND-FIXES.md#bug-i06-a-new-chat-can-miss-a-part-of-its-text-after-another-one-was-compacted" target="_blank" rel="noopener noreferrer">The details</a></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="font-size:0.85rem;">A second review, by another AI model, found the problems with the save and with the copy, and asked for the check of the slot. All bugs since the first version: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/BUGS-AND-FIXES.md" target="_blank" rel="noopener noreferrer">docs/BUGS-AND-FIXES.md</a>.</p>
+
+    <h2>How changes are reviewed</h2>
+    <p>The review does not ask if the code looks reasonable. It assumes that there is a bug and tries to find it. The protocol has 13 parts, and these are the most important ones:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Part</th><th>What it asks</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Scope and contracts</td><td>Does the change do what it says, and nothing else? Do both sides of every interface agree?</td></tr>
+          <tr><td>Traces with real numbers</td><td>What happens in the usual case, in the smallest one, and in a hostile one? Which values does the request return?</td></tr>
+          <tr><td>States</td><td>What is in the cache before, during and after a compaction, after a failure, and after a restart?</td></tr>
+          <tr><td>Check of the tests</td><td>Does the test fail without the fix? Does a test notice when a line is broken on purpose?</td></tr>
+          <tr><td>Disprove it</td><td>One bug is left. Where is it?</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="font-size:0.85rem;">The protocol: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/review-standards/hostile-review-protocol.md" target="_blank" rel="noopener noreferrer">docs/review-standards/hostile-review-protocol.md</a>.</p>
+
+    <h2>What is tested</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Tests</th><th>What they check</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Main tests (126)</td><td>The library, its kernels, memory, chat formats and compaction, with small generated models</td></tr>
+          <tr><td>Tests that download a model (25)</td><td>Compaction with several methods, saved states, several chats, a full cache, with a story model of 19 MB</td></tr>
+          <tr><td>Server tests (50 files)</td><td>More than 1,000 tests of the server through its API, also with several clients at once, a restart, a save that fails and a request that comes too late. Tiny models, whose answers make no sense</td></tr>
+          <tr><td>Generated models</td><td>161 small models of 151 architectures. 126 can be compacted, and their results agree with a reference that uses no compaction code. 31 are refused, and 4 do not write text</td></tr>
+          <tr><td>Missing memory</td><td>A test device refuses one allocation after the other. The compaction has to report an error, and the chat has to stay as it was</td></tr>
         </tbody>
       </table>
     </div>
 
-    <h2>Why this matters</h2>
-    <p>Compaction can fail in ways users do not immediately see. A bad reclaim step can look like amnesia one request later. A bad state counter can make metrics lie about what is active. A host/device mismatch can turn into decode stalls at longer contexts. That is why the QA story here needs to be operational, not decorative.</p>
-
+    <h2>Hosted checks</h2>
+    <p>They run after a push to the main branch that changes the code they test, on machines that are not the one of the developer:</p>
     <div class="table-wrap">
       <table>
         <thead>
-          <tr>
-            <th style="text-align:left">Evidence</th>
-            <th style="text-align:left">Where it is documented</th>
-          </tr>
+          <tr><th>Machine</th><th>What runs there</th><th>Workflow</th></tr>
         </thead>
         <tbody>
-          <tr><td style="text-align:left">34 distinct bug fixes</td><td style="text-align:left"><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/BUGS-AND-FIXES.md" target="_blank" rel="noopener noreferrer">docs/BUGS-AND-FIXES.md</a></td></tr>
-          <tr><td style="text-align:left">Benchmark summary and test counts</td><td style="text-align:left"><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/HIGHLIGHTS.md" target="_blank" rel="noopener noreferrer">docs/HIGHLIGHTS.md</a></td></tr>
-          <tr><td style="text-align:left">Sync workflow, local compatibility fixes, and manual gate</td><td style="text-align:left"><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/UPSTREAM-SYNC.md" target="_blank" rel="noopener noreferrer">docs/UPSTREAM-SYNC.md</a></td></tr>
+          <tr><td>Linux, processor only</td><td>The full build with warnings as errors, and the main tests</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/actions/workflows/modelai-ci.yml" target="_blank" rel="noopener noreferrer"><code>modelai-ci</code></a></td></tr>
+          <tr><td>Mac, virtual GPU</td><td>The same without five tests that take too long there</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/actions/workflows/modelai-ci.yml" target="_blank" rel="noopener noreferrer"><code>modelai-ci</code></a></td></tr>
+          <tr><td>Windows, processor only</td><td>The full build and the main tests</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/actions/workflows/modelai-ci-windows.yml" target="_blank" rel="noopener noreferrer"><code>modelai-ci-windows</code></a></td></tr>
+          <tr><td>Linux, processor only</td><td>The server tests without the slow ones, once more with sampling on the backend</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/actions/workflows/modelai-server-smoke.yml" target="_blank" rel="noopener noreferrer"><code>modelai-server-smoke</code></a></td></tr>
+          <tr><td>Mac</td><td>A small real model (Qwen3-0.6B) behind the server: a chat, a stream, and a compaction after which it has to know what was kept</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/actions/workflows/modelai-server-smoke.yml" target="_blank" rel="noopener noreferrer"><code>modelai-server-smoke</code></a></td></tr>
+          <tr><td>Mac</td><td><code>llama-bench</code> and <code>llama-perplexity</code> start and finish</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/actions/workflows/modelai-perf-smoke.yml" target="_blank" rel="noopener noreferrer"><code>modelai-perf-smoke</code></a></td></tr>
         </tbody>
       </table>
+    </div>
+    <p style="font-size:0.85rem;">On 29 December 2026 (<a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/b8d87a22c" target="_blank" rel="noopener noreferrer"><code>b8d87a22c</code></a>), 121 to 123 main tests and 1,011 server tests passed there, 5 server tests were skipped, and none failed. Details: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/UPSTREAM-SYNC.md#what-the-hosted-checks-run" target="_blank" rel="noopener noreferrer">docs/UPSTREAM-SYNC.md</a>.</p>
+
+    <h2 id="upstream">Merges of llama.cpp, and fixes for it</h2>
+    <p>Upstream is merged by hand, with all tests and with a review of the changes to the KV cache, the graphs and the server. The last merge has upstream up to 28 December 2026 (<a href="https://github.com/ggml-org/llama.cpp/commit/b66ba0933" target="_blank" rel="noopener noreferrer"><code>b66ba0933</code></a>). The fork also has fixes for problems in llama.cpp itself, for example these seven. The first five are the work of other people: the fork uses the changes of their pull requests until upstream has them, and the commits name their authors.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Problem in llama.cpp</th><th>Where the fix comes from</th><th>Commit in the fork</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>With cache reuse, removed text came back in the answers of Mamba, RWKV, Jamba, Nemotron-H and Granite hybrid models</td><td>Pull request <a href="https://github.com/ggml-org/llama.cpp/pull/34757" target="_blank" rel="noopener noreferrer">#34757</a>, open</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/34ed4f8fa" target="_blank" rel="noopener noreferrer"><code>34ed4f8fa</code></a></td></tr>
+          <tr><td>On models with a sliding window, the last answer of a short chat was computed again with every turn</td><td>Pull request <a href="https://github.com/ggml-org/llama.cpp/pull/35292" target="_blank" rel="noopener noreferrer">#35292</a>, open</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/a627942fb" target="_blank" rel="noopener noreferrer"><code>a627942fb</code></a></td></tr>
+          <tr><td>A request with several answers could end all other requests when the cache was nearly full</td><td>Pull request <a href="https://github.com/ggml-org/llama.cpp/pull/35577" target="_blank" rel="noopener noreferrer">#35577</a>, open</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/92cbd836a" target="_blank" rel="noopener noreferrer"><code>92cbd836a</code></a></td></tr>
+          <tr><td>On Intel processors with AMX, hybrid models crashed or computed wrong numbers when several chats ran at once</td><td>Pull request <a href="https://github.com/ggml-org/llama.cpp/pull/29671" target="_blank" rel="noopener noreferrer">#29671</a>, open</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/d533b1c24" target="_blank" rel="noopener noreferrer"><code>d533b1c24</code></a></td></tr>
+          <tr><td>With YaRN and LongRoPE, every context shift made the cached keys larger</td><td>Pull request <a href="https://github.com/ggml-org/llama.cpp/pull/36012" target="_blank" rel="noopener noreferrer">#36012</a>, merged since</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/c0280daf7" target="_blank" rel="noopener noreferrer"><code>c0280daf7</code></a></td></tr>
+          <tr><td>Some models write a list or an object in a tool call as quoted text, and the client got text</td><td>The fork</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/edba5ae49" target="_blank" rel="noopener noreferrer"><code>edba5ae49</code></a>, <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/699a37d28" target="_blank" rel="noopener noreferrer"><code>699a37d28</code></a></td></tr>
+          <tr><td>Metal had no flash attention for a cache with <code>q8_0</code> keys and <code>q4</code> or <code>q5</code> values</td><td>The fork. <a href="https://github.com/ggml-org/llama.cpp/issues/21450" target="_blank" rel="noopener noreferrer">#21450</a> was closed without a fix</td><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/d9fa2c6ff" target="_blank" rel="noopener noreferrer"><code>d9fa2c6ff</code></a></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="font-size:0.85rem;">State of 31 December 2026. The full list and the history of the merges: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/UPSTREAM-SYNC.md#upstream-defects-fixed-locally" target="_blank" rel="noopener noreferrer">docs/UPSTREAM-SYNC.md</a>.</p>
+
+    <h2>What is not checked</h2>
+    <div class="card card-problem">
+      <div class="detail" style="margin-top:0;">
+        <ul style="padding-left:1.2rem;">
+          <li><strong>The answers.</strong> How good they are after a compaction has hardly been tested: three questions about one short chat with five models, and one summary with two (<a href="benchmarks.html#answers">the results</a>). Most other tests use tiny models. They check numbers and states, not answers.</li>
+          <li><strong>Speed.</strong> Nothing compares it with the version before automatically. Tokens were slow after a compaction from the first version on. Measurements of March 2026 showed it, one part was fixed then, and the rest only in December 2026.</li>
+          <li><strong>GPUs of NVIDIA, AMD and Intel.</strong> The hosted Linux and Windows machines have no GPU, and the fork is developed on a Mac.</li>
+          <li><strong>Some architectures.</strong> There is no small test model for 42 of the 193 that llama.cpp knows. Four of these are accepted for a compaction although only their code was read.</li>
+          <li><strong>Windows.</strong> Only the main tests run there, not the server tests.</li>
+          <li><strong>Memory on a Mac.</strong> A step with 20 or more tokens of several chats can need more memory than was reserved, with upstream llama.cpp too. If there is none, these requests end with an error.</li>
+          <li><strong>Known failures.</strong> Two tests fail with unmodified llama.cpp too: one with a model that is chosen by hand, one on a Mac with a GPU. They are in <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/review-standards/hostile-review-protocol.md#known-test-failures-as-of-the-2026-12-28-sync" target="_blank" rel="noopener noreferrer">the protocol</a>.</li>
+        </ul>
+      </div>
     </div>
   </div>
 
   <footer>
-    <p>modelai-llama.cpp is MIT licensed. <a href="https://github.com/jandhyala-dev/modelai-llama.cpp" target="_blank" rel="noopener noreferrer">View on GitHub</a></p>
-    <p>Every number and process reference on this page links to its source in the repo.</p>
+    <p>modelai-llama.cpp is MIT licensed. <a href="https://github.com/jandhyala-dev/modelai-llama.cpp" target="_blank" rel="noopener noreferrer">GitHub</a> · <a href="https://www.linkedin.com/in/jandhyala/" target="_blank" rel="noopener noreferrer">LinkedIn</a> · <a href="https://github.com/sponsors/jandhyala-dev" target="_blank" rel="noopener noreferrer">Sponsor</a></p>
+    <p>Updated on 31 December 2026.</p>
   </footer>
 
   <script>

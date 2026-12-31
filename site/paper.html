@@ -4,12 +4,13 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Paper — modelai-llama.cpp</title>
-  <meta name="description" content="Accessible explanation of Attention Matching, what the modelai-llama.cpp fork adds beyond the paper, and where the production engineering work differed from the research reference.">
+  <meta name="description" content="Attention Matching in plain words, what the default method of modelai-llama.cpp does instead, which parts of the paper the fork has, and what a server needs in addition.">
   <meta property="og:title" content="Paper — modelai-llama.cpp">
-  <meta property="og:description" content="What the Attention Matching paper proposes, what this fork implements, and what changed in production.">
-  <meta property="og:url" content="https://www.model-ai.org/paper.html">
+  <meta property="og:description" content="What the paper proposes, and what the fork does with it.">
+  <meta property="og:url" content="https://model-ai.org/paper.html">
   <meta property="og:type" content="website">
   <meta name="twitter:card" content="summary">
+  <link rel="canonical" href="https://model-ai.org/paper.html">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%230d1117'/><text x='50' y='68' font-size='55' text-anchor='middle' fill='%2358a6ff' font-family='system-ui' font-weight='700'>M</text></svg>">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -28,137 +29,152 @@
   </nav>
 
   <div class="container">
-    <h1>What the paper proposes, and what the fork had to add</h1>
-    <p><a href="https://arxiv.org/abs/2602.16284" target="_blank" rel="noopener noreferrer">Fast KV Compaction via Attention Matching</a> asks a practical question: if a model has already seen a long prefix, can you replace that large KV cache with a much smaller one that makes the model behave almost the same way? The paper’s answer is yes, if the compacted cache is optimized to preserve the attention-weighted output rather than simply keeping a subset of tokens.</p>
+    <h1>What the paper proposes, and what the fork does with it</h1>
+    <p><a href="https://arxiv.org/abs/2602.16284" target="_blank" rel="noopener noreferrer">Fast KV Compaction via Attention Matching</a> (Zweiger, Fu, Guo and Kim, MIT, 2026) asks: if a model has read a long text, can a much smaller KV cache take the place of the large one, so that the model behaves almost the same? The answer of the paper is yes, if the small cache is built to give the attention nearly the same output, instead of only keeping some of the tokens.</p>
     <div class="section-note">
-      This page is intentionally narrower than a paper summary blog post. It focuses on where the production fork had to differ from the research reference and where the implementation work actually went.
+      This page is about the differences: what the default method of the fork does instead, which parts of the paper the fork has, and what a server needs in addition.
     </div>
 
-    <h2>The core idea in plain terms</h2>
-    <p>Most long-context management strategies throw information away. Attention Matching instead tries to build a smaller synthetic memory that behaves like the larger original memory. The model does not get the old tokens back verbatim. It gets a compacted prefix designed to preserve the attention pattern that matters downstream.</p>
+    <h2>The idea in plain words</h2>
+    <p>Most ways to save room in a cache throw tokens away. Attention Matching builds a small replacement that acts like the large original:</p>
 
     <div class="flow-diagram">
       <div class="flow-step">
         <div class="flow-num">1</div>
         <div class="flow-content">
-          <strong>Score positions</strong>
-          <span>Measure which parts of the old cache matter most for the current queries.</span>
+          <strong>Ask</strong>
+          <span>Collect queries: what does the model look for in the old text?</span>
         </div>
       </div>
       <div class="flow-arrow"></div>
       <div class="flow-step">
         <div class="flow-num">2</div>
         <div class="flow-content">
-          <strong>Select a smaller set</strong>
-          <span>Keep a reduced set of positions as the compacted skeleton.</span>
+          <strong>Choose</strong>
+          <span>Keep the tokens that matter most to these queries.</span>
         </div>
       </div>
       <div class="flow-arrow"></div>
       <div class="flow-step">
         <div class="flow-num">3</div>
         <div class="flow-content">
-          <strong>Fit corrections</strong>
-          <span>Adjust bias terms and values so the compacted cache reproduces the original behavior as closely as possible.</span>
+          <strong>Fit</strong>
+          <span>Give every kept token a weight and new values, so that the attention gets nearly the same output.</span>
         </div>
       </div>
       <div class="flow-arrow"></div>
       <div class="flow-step">
         <div class="flow-num">4</div>
         <div class="flow-content">
-          <strong>Run inference</strong>
-          <span>Use the compacted prefix together with the live suffix during future attention passes.</span>
+          <strong>Go on</strong>
+          <span>The model reads the small replacement and the newest tokens.</span>
         </div>
       </div>
     </div>
 
-    <h2>What the production fork adds beyond the paper</h2>
-    <p>The paper gives the algorithmic idea and a Python reference path. A production fork has to integrate that idea into a real inference engine, handle architecture edge cases, and fail safely under long-running server workloads.</p>
+    <h2>What the default method does</h2>
+    <p><code>select</code>, the default of the fork, is not Attention Matching. It keeps the first tokens of the replaced part as they are, without queries and without a fit. It works with flash attention, and it is the only method that the server allows without a setting.</p>
+    <p>The reason is what we measured in March 2026. With our own version of the fit, the prediction of the next token was worse than with <code>select</code>, and a compaction took 36 seconds or more instead of 0.4. That says something about our code of that time, not about the paper. Several mistakes in it have been fixed since, but it has not been measured on real text again. It is still slow: 14 seconds on a test model with four layers (December 2026).</p>
+
+    <h2>Which parts of the paper the fork has</h2>
+    <p>These methods follow the paper. They are experimental, and the server has to allow them:</p>
     <div class="table-wrap">
       <table>
         <thead>
-          <tr>
-            <th style="text-align:left">Dimension</th>
-            <th style="text-align:left">Paper / reference</th>
-            <th style="text-align:left">Fork implementation</th>
-          </tr>
+          <tr><th>In the paper</th><th>Method of the fork</th></tr>
         </thead>
         <tbody>
-          <tr><td style="text-align:left">Runtime language</td><td style="text-align:left">Python reference code</td><td style="text-align:left">Integrated C++ implementation inside llama.cpp runtime paths</td></tr>
-          <tr><td style="text-align:left">Execution surface</td><td style="text-align:left">Research code path</td><td style="text-align:left">Server endpoint, C API entry points, auto-compaction, save/restore state</td></tr>
-          <tr><td style="text-align:left">Architecture coverage</td><td style="text-align:left">Core attention path</td><td style="text-align:left">Standard attention plus documented handling for iSWA and hybrid memory layouts</td></tr>
-          <tr><td style="text-align:left">Operational behavior</td><td style="text-align:left">Not the focus</td><td style="text-align:left">Crash handling, QA gates, upstream sync, contract tests, and benchmark reporting</td></tr>
-          <tr><td style="text-align:left">Published defaults</td><td style="text-align:left">Algorithmic exploration</td><td style="text-align:left">Select pipeline framed as the practical default in the current docs</td></tr>
+          <tr><td>The keys with the highest attention, then a fit of weights and values</td><td><code>solver</code></td></tr>
+          <tr><td>Orthogonal matching pursuit (OMP), one key after the other</td><td><code>omp</code></td></tr>
+          <tr><td>A budget of its own for each attention head</td><td><code>nonuniform</code></td></tr>
+          <tr><td>Long texts in chunks</td><td><code>chunked</code></td></tr>
+          <tr><td>Queries from the text itself</td><td><code>context_prefill</code></td></tr>
+          <tr><td>Queries from a text that the model writes about it (self-study)</td><td><code>self_study</code>, <code>chunked_self_study</code></td></tr>
+          <tr><td>Queries of the model when the layers before are compacted already (on-policy)</td><td><code>on_policy</code>, <code>sequential_on_policy</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="font-size:0.85rem;">The first four take the keys in the cache in place of real queries. Self-study and on-policy are simpler than in the paper. More: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/paper-comparison-2602.16284.md" target="_blank" rel="noopener noreferrer">docs/paper-comparison-2602.16284.md</a>.</p>
+
+    <h2>What a server needs in addition</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th></th><th>Paper</th><th>Fork</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Code</td><td><a href="https://github.com/adamzweiger/compaction" target="_blank" rel="noopener noreferrer">Reference code</a> in Python</td><td>C++ inside llama.cpp, with an endpoint in the server and a C API</td></tr>
+          <tr><td>Models</td><td>Qwen3-4B, Llama 3.1 8B, Gemma 3 12B</td><td>126 small test models (December 2026), 15 real models (March 2026)</td></tr>
+          <tr><td>Measured</td><td>Answers to questions about long texts (QuALITY, LongHealth and others)</td><td>The speed, the next token, three questions about a chat and one summary (<a href="benchmarks.html#answers">small tests</a>)</td></tr>
+          <tr><td>Several chats</td><td>Not a subject</td><td>A shared cache, slots, copies, saves and restores</td></tr>
+          <tr><td>Failures</td><td>Not a subject</td><td>The memory is reserved first. With the default method, a chat stays as it was if the compaction fails</td></tr>
         </tbody>
       </table>
     </div>
 
-    <h2>Three algorithm issues found during implementation</h2>
-    <p>The fork’s paper-comparison and bug-history docs record three issues that were found while translating the method into a production runtime:</p>
+    <h2>Three mistakes in our first version</h2>
+    <p>An earlier version of this page presented these as problems of the paper. That was wrong. They were in the first solver of the fork, and the paper had it right:</p>
     <div class="bug-highlights">
       <div class="bug-item">
-        <span class="bug-severity bug-critical">Paper</span>
+        <span class="bug-severity bug-major">Ours</span>
         <div>
-          <strong>Max-shift inconsistency</strong>
-          <span class="bug-desc">Full-key and compact-key exponential scores used different per-query shifts, which distorted the optimization objective.</span>
+          <strong>Two scales in one fit</strong>
+          <span class="bug-desc">The solver shifted the scores of all tokens and the scores of the kept ones by different amounts, so the fit compared two different scales.</span>
         </div>
       </div>
       <div class="bug-item">
-        <span class="bug-severity bug-critical">Paper</span>
+        <span class="bug-severity bug-major">Ours</span>
         <div>
-          <strong>Beta lower bound too low</strong>
-          <span class="bug-desc">The reference floor was too small for the stated attention constraint and needed to be raised.</span>
+          <strong>Weights near zero</strong>
+          <span class="bug-desc">The solver allowed weights down to 1e-12. The paper warns about that and has a lower bound of e<sup>−3</sup> for this method. The solver of today uses the small bound of the reference code again, but keeps the original values of a head if the fitted ones do not fit into the cache.</span>
         </div>
       </div>
       <div class="bug-item">
-        <span class="bug-severity bug-major">Paper</span>
+        <span class="bug-severity bug-major">Ours</span>
         <div>
-          <strong>NNLS iteration mismatch</strong>
-          <span class="bug-desc">The paper reference used a much larger iteration count than the fork found necessary after direct implementation and testing.</span>
+          <strong>Too many steps</strong>
+          <span class="bug-desc">The solver took 64 steps where the paper takes 2. That only cost time.</span>
         </div>
       </div>
     </div>
-    <p style="font-size:0.85rem;">Source trail: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/BUGS-AND-FIXES.md" target="_blank" rel="noopener noreferrer">docs/BUGS-AND-FIXES.md</a> and <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/paper-comparison-2602.16284.md" target="_blank" rel="noopener noreferrer">docs/paper-comparison-2602.16284.md</a>.</p>
+    <p style="font-size:0.85rem;">The first and the third are fixed since 12 March 2026 (<a href="https://github.com/jandhyala-dev/modelai-llama.cpp/commit/3572cde30" target="_blank" rel="noopener noreferrer"><code>3572cde30</code></a>). Sources: <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/paper-comparison-2602.16284.md" target="_blank" rel="noopener noreferrer">docs/paper-comparison-2602.16284.md</a> and <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/BUGS-AND-FIXES.md#solver-bugs-per-arxiv260216284-review" target="_blank" rel="noopener noreferrer">docs/BUGS-AND-FIXES.md</a>.</p>
 
-    <h2>Where the engineering work really went</h2>
-    <p>The hardest part was not writing equations from the paper into C++. The hard part was integrating compacted-prefix execution into KV cache management, graph construction, runtime gating, and server lifecycle without making the normal path worse. That is why the repo carries dedicated integration docs, bug history, and QA process documentation alongside the algorithm notes.</p>
-
+    <h2>Where the work went</h2>
+    <p>The equations were the smaller part. Most of the work was to make the kept tokens a part of the KV cache, the graphs and the server, without a change for chats that are not compacted:</p>
     <div class="cards cards-3">
       <div class="card">
-        <div class="label">Integration map</div>
-        <div class="detail">The KV cache, graph builder, compacted-prefix store, and runtime gating all had to change together.</div>
+        <div class="label">Cache and graphs</div>
+        <div class="detail">The attention reads the kept tokens next to the cells. Copies, removals, saves and restores have to treat both as one chat.</div>
       </div>
       <div class="card">
-        <div class="label">Behavioral gatekeeping</div>
-        <div class="detail">Unsupported layouts and model classes need explicit gating instead of “best effort” execution.</div>
+        <div class="label">A gate for models</div>
+        <div class="detail">A model that the fork cannot compact correctly is refused with a reason, instead of tried.</div>
       </div>
       <div class="card">
-        <div class="label">Quality assurance</div>
-        <div class="detail">The implementation history includes repeated adversarial review because runtime bugs here show up as crashes, silent memory loss, or subtle output drift.</div>
+        <div class="label">Reviews and tests</div>
+        <div class="detail">Mistakes here show up as a wrong answer or a forgotten sentence, not as an error. The <a href="qa.html">QA page</a> has what was found.</div>
       </div>
     </div>
 
-    <h2>Useful reading order</h2>
+    <h2>Read more</h2>
     <div class="table-wrap">
       <table>
         <thead>
-          <tr>
-            <th style="text-align:left">Document</th>
-            <th style="text-align:left">Why read it</th>
-          </tr>
+          <tr><th>Document</th><th>What it has</th></tr>
         </thead>
         <tbody>
-          <tr><td style="text-align:left"><a href="https://arxiv.org/abs/2602.16284" target="_blank" rel="noopener noreferrer">arXiv:2602.16284</a></td><td style="text-align:left">The original Attention Matching paper.</td></tr>
-          <tr><td style="text-align:left"><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/paper-comparison-2602.16284.md" target="_blank" rel="noopener noreferrer">paper-comparison-2602.16284.md</a></td><td style="text-align:left">Fork-specific comparison against the paper’s reference implementation.</td></tr>
-          <tr><td style="text-align:left"><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/kv-compaction-algorithm.md" target="_blank" rel="noopener noreferrer">kv-compaction-algorithm.md</a></td><td style="text-align:left">Algorithm stages and implementation notes.</td></tr>
-          <tr><td style="text-align:left"><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/kv-compaction-integration.md" target="_blank" rel="noopener noreferrer">kv-compaction-integration.md</a></td><td style="text-align:left">File map, runtime integration points, architecture support matrix, and compile-time guards.</td></tr>
+          <tr><td><a href="https://arxiv.org/abs/2602.16284" target="_blank" rel="noopener noreferrer">arXiv:2602.16284</a></td><td>The paper</td></tr>
+          <tr><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/paper-comparison-2602.16284.md" target="_blank" rel="noopener noreferrer">docs/paper-comparison-2602.16284.md</a></td><td>The fork next to the paper and its reference code</td></tr>
+          <tr><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/kv-compaction-algorithm.md" target="_blank" rel="noopener noreferrer">docs/kv-compaction-algorithm.md</a></td><td>The steps and all ten methods</td></tr>
+          <tr><td><a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/kv-compaction-integration.md" target="_blank" rel="noopener noreferrer">docs/kv-compaction-integration.md</a></td><td>Supported models, the changes in the runtime, memory</td></tr>
         </tbody>
       </table>
     </div>
   </div>
 
   <footer>
-    <p>modelai-llama.cpp is MIT licensed. <a href="https://github.com/jandhyala-dev/modelai-llama.cpp" target="_blank" rel="noopener noreferrer">View on GitHub</a></p>
-    <p>Paper page sources: arXiv 2602.16284, paper-comparison-2602.16284.md, kv-compaction-algorithm.md, kv-compaction-integration.md, BUGS-AND-FIXES.md.</p>
+    <p>modelai-llama.cpp is MIT licensed. <a href="https://github.com/jandhyala-dev/modelai-llama.cpp" target="_blank" rel="noopener noreferrer">GitHub</a> · <a href="https://www.linkedin.com/in/jandhyala/" target="_blank" rel="noopener noreferrer">LinkedIn</a> · <a href="https://github.com/sponsors/jandhyala-dev" target="_blank" rel="noopener noreferrer">Sponsor</a></p>
+    <p>Updated on 31 December 2026.</p>
   </footer>
 
   <script>
