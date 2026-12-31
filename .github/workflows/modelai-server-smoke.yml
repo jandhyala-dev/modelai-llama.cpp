@@ -40,7 +40,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  MODEL_REF: ggml-org/gemma-3-270m-qat-GGUF
+  # a chat model whose layers all take part in a compaction
+  MODEL_REF: ggml-org/Qwen3-0.6B-GGUF
+  MODEL_FILE: Qwen3-0.6B-Q8_0.gguf
   MODEL_ALIAS: smoke-model
   SERVER_PORT: 18080
 
@@ -89,19 +91,17 @@ jobs:
           trap cleanup EXIT
 
           ./build/bin/llama-server \
-            -hf "$MODEL_REF" -hff gemma-3-270m-qat-Q4_0.gguf \
+            -hf "$MODEL_REF" -hff "$MODEL_FILE" \
             --alias "$MODEL_ALIAS" \
             --host 127.0.0.1 \
             --port "$SERVER_PORT" \
-            --ctx-size 1024 \
-            --predict 32 \
-            --parallel 1 \
+            --ctx-size 4096 \
+            --reasoning off \
             --metrics \
             --slots \
             --no-webui \
             --endpoint-compact \
             -ngl 0 \
-            -fa off \
             > server.log 2>&1 &
           echo $! > server.pid
 
@@ -146,14 +146,8 @@ jobs:
           grep -q '^data:' /tmp/stream.txt
           grep -q '\[DONE\]' /tmp/stream.txt
 
-          # F-M-32: Smoke test /compact endpoint (expects error — no prompt loaded, but endpoint must be reachable)
-          HTTP_CODE=$(curl -s -o /tmp/compact.json -w "%{http_code}" \
-            "http://127.0.0.1:${SERVER_PORT}/compact" \
-            -H 'Content-Type: application/json' \
-            -d '{"id_slot": 0, "method": "select", "ratio": 2.0}')
-          echo "compact endpoint returned HTTP $HTTP_CODE"
-          # 200 or 4xx are both acceptable (proves endpoint is registered and gated flag works)
-          test "$HTTP_CODE" -lt 500
+          # a compaction frees the cells, and the next answers know what it has kept
+          python3 tools/server/tests/smoke_compact.py "http://127.0.0.1:${SERVER_PORT}"
 
   server-pytests-linux:
     name: server-pytests-linux
