@@ -212,7 +212,7 @@
       </div>
       <div class="card">
         <div class="label">A record of mistakes</div>
-        <div class="detail">119 bugs with their cause and fix, from the first version on. The <a href="qa.html">QA page</a> has the most important ones, and what is not tested.</div>
+        <div class="detail">124 bugs with their cause and fix, from the first version on. The <a href="qa.html">QA page</a> has the most important ones, and what is not tested.</div>
       </div>
     </div>
 
@@ -236,7 +236,7 @@ curl -X POST http://localhost:8080/compact \
       <li><strong>Compact right after the answer.</strong> When another request has started since then, the server may have moved the chat to main memory. The name is no longer valid then, and the answer is 409.</li>
       <li><strong>If you set <code>-np</code>, add <code>--kv-unified</code>.</strong> Otherwise every chat has a cache of its own, and the free cells do not help the others.</li>
       <li><strong>Some models need a higher ratio.</strong> With a sliding window or recurrent layers only some of the layers can be compacted, and the server corrects the ratio. On Gemma 3, Qwen3.5 and Qwen3.6 a ratio of 4 changes nothing, and 8 works like 2.</li>
-      <li><strong>A known bug, found on 31 December 2026.</strong> A new chat that starts with the same text as a compacted one, for example with the same system prompt, can miss a part of its own text. Until this is fixed, send <code>"cache_prompt": false</code> with the first request of a chat. <a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/BUGS-AND-FIXES.md#bug-i06-a-new-chat-can-miss-a-part-of-its-text-after-another-one-was-compacted" target="_blank" rel="noopener noreferrer">More</a>.</li>
+      <li><strong>The kept tokens are for one chat.</strong> Another chat that starts with the same system prompt computes its text itself. If your chats share a long system prompt, set <code>p0</code> to the number of its tokens, and all of them keep it. Before 31 December 2026 such a chat could miss a part of its own text (<a href="https://github.com/jandhyala-dev/modelai-llama.cpp/blob/modelai-main/docs/BUGS-AND-FIXES.md#a-new-chat-missed-a-part-of-its-text-after-another-one-was-compacted" target="_blank" rel="noopener noreferrer">what was wrong</a>).</li>
     </ul>
     <p>The same in a program that uses the library:</p>
     <div class="code-block">struct llama_compact_params params = llama_compact_default_params();
