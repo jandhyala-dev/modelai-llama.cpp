@@ -122,7 +122,7 @@ On real text, the beginning of a filing to the SEC, with Qwen3-8B (Q4_K_M):
 
 - There is one text for each length, so a single number says little. A higher ratio is better in some rows, which is chance.
 - `select` keeps the earliest tokens of the range. What was said later in it is gone, whatever the cosine of the next token is.
-- `solver` had 0.34 to 0.81 and `self_study` 0.11 to 0.71 on the text of 3,276 tokens, and they took 36 to 508 seconds instead of 0.3 to 0.4. That was before the fixes of 2026-03-12 and later. They have not been measured on real text since.
+- `solver` had 0.34 to 0.81 and `self_study` 0.11 to 0.71 on the text of 3,276 tokens, and they took 36 to 508 seconds instead of 0.3 to 0.4. That was before the fixes of 2026-03-12 and later. They have not been measured on real text with a real model since. In a small check on 2026-12-31 (stories15M on a Mac, 400 tokens of a story, ratios 2 and 4), the next token after `solver`, `omp`, `chunked` and `nonuniform` was another one than with the whole text, and after `select` it was the same. With an F16 cache, `solver` kept the original values in 35 of 36 heads or more, because the fitted ones did not fit into the cache.
 - Source: `bench-results/20260312-*/results.csv`, the rows with the data set `sec-10k-filings`. The runs that were repeated have the same values. One repetition of 26,214 tokens at 4x has none, because the GPU had no memory left.
 
 Earlier versions of this page had 0.997 to 0.999 for Qwen3-8B, and the highlights 0.946 to 0.999 for 15 models. These numbers do not show the quality on real text. Their text was one paragraph of six sentences, repeated until the context was full, so the part that stays says the same as the part that is dropped. See "The Numbers of March 2026 Did Not Show What They Claimed" in [BUGS-AND-FIXES](BUGS-AND-FIXES.md).
@@ -148,14 +148,15 @@ The test that had failed in March (the next section), done in the same way with 
 | Model | Tokens → kept | The summary after the compaction | Topics that the model names |
 |---|---|---|---|
 | Qwen3-8B | 5,298 → 2,649 | Fluent, 608 words | The first, the second and the third |
+| Qwen3-8B, second run | 5,657 → 2,829 | Fluent, 576 words | The first, the second and the third |
 | Qwen3-4B | 5,652 → 2,826 | Fluent, 546 words | The second and the third |
 
-- No answer is empty, and none has "@" signs. Qwen3-8B had an empty one in March.
-- The text about the fourth topic was dropped. Neither model mentions the topic, and neither says that something is missing.
+- No answer is empty, and none has "@" signs. Qwen3-8B had an empty one in March, with a conversation as long as that of the second run.
+- The text about the fourth topic was dropped. No summary mentions the topic, and none says that something is missing.
 - Qwen3-4B leaves out the first topic too, although its text was kept.
-- All summaries end at the limit of 1,024 tokens, also those without a compaction, which had come to the third topic. So the table counts the topics that a model names while it thinks about the summary, too.
-- With a live suffix of 700 tokens, Qwen3-4B speaks of two topics, the first and the second. Qwen3-8B was in the second one at the limit, and had not listed them before. Asked for the first question of the conversation, both are right.
-- One run of each on a hosted Linux machine. Nobody has checked if the figures in the summaries are those of the conversation.
+- All summaries end at the limit of 1,024 tokens, also those without a compaction. So the table counts the topics that a model names while it thinks about the summary, too. Without a compaction, the second run of Qwen3-8B names all four there. The other two runs had come to the third topic.
+- With a live suffix of 700 tokens, Qwen3-4B and the second run of Qwen3-8B speak of two topics, the first and the second. The first run of Qwen3-8B was in the second one at the limit, and had not listed them before. Asked for the first question of the conversation, all are right.
+- Two runs of Qwen3-8B and one of Qwen3-4B on hosted Linux machines. Nobody has checked if the figures in the summaries are those of the conversation.
 
 ### Whole Answers Failed in March 2026
 

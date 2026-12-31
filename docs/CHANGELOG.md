@@ -239,6 +239,17 @@ Checked on 2026-12-31: tiers 3 and 8 were never finished. The baseline of `perf-
 
 ---
 
+## A Compaction Is for One Conversation (2026-12-31)
+
+- A new chat no longer misses a part of its text if another one with the same start was compacted. The compacted tokens are a lossy copy of one conversation, and only this conversation goes on from them: a request with all of its messages, the same tools and the same documents, or with its whole text. Every other request computes its text, and can be compacted itself (BUG-I06 in `docs/BUGS-AND-FIXES.md`, the rule in `docs/kv-compaction-integration.md`)
+- For clients: a chat loses its compaction if its tools, its documents or one of its messages change, up to the last message before the compaction. The next turn, and another answer to the last message, go on as before. For chats that share a long system prompt, a `p0` at its end keeps it for all of them
+- With `--cache-reuse`, `--context-shift` or a compaction method other than `select`, dropped tokens could go missing together with the last kept one: a request ended with error 500, or was answered to a text with a hole. The server computes these tokens now, and a context shift discards them all ("Dropped Tokens Went Missing With the Last Kept One")
+- Two defects of upstream in the same part of the server: with cache reuse, a model with a sliding window could read the text that was at a place before ("Cache Reuse Brought Back the Text That Was There Before"), and a refused request with another LoRA adapter left cells that no other chat could get ("A Refused Request With Another Adapter Left Its Slot Full")
+- A slot file has a new last part, which names the conversation. Older servers ignore it, and files of older servers can still be loaded. A file of the disk cache with a compacted state has a version of its own, and an older server removes it
+- `/compact` for a slot that is compacted already reports the range that the slot has, not the one that the request asks for. With `target_tokens`, `ratio` has no effect any more on the options of the solver methods
+- The note of `tested_envelope` in `/props` recommended a ratio of 50, which no measurement supports. It says what was measured now. The other fields are the same
+- New tests: `test_compact_other_chat.py`, 16 cases in `test_compact_slots.py`, and the rule in `test-server-component`. `test_compact_random.py` holds random conversations with a server that compacts, and compares the answers with those of a server that keeps nothing (more runs: `COMPACT_RANDOM_SEEDS=100-200`). The hosted check with a real model asks another chat with the same start for the fact that a compaction has dropped
+
 ## The Website, and the Quality Numbers of March (2026-12-31)
 
 - [model-ai.org](https://model-ai.org) says what the fork does today. A compaction makes room for the other chats, it gives neither more speed nor a longer context. The site has the measurements of December, what a compaction costs, and what is not tested
@@ -250,7 +261,7 @@ Checked on 2026-12-31: tiers 3 and 8 were never finished. The baseline of `perf-
 - The site names the pull requests of others whose changes the fork uses
 - New test: a chat gets its next answer while another one writes, because a compaction freed its cells (`test_compaction_makes_room_for_a_chat_that_runs_next_to_it`)
 - The hosted check with a real model compacts now, and reads the answers (`tools/server/tests/smoke_compact.py`). Before, its compaction changed nothing
-- Found while the pages were checked, and not fixed yet: a new chat can miss a part of its text if another one with the same start was compacted (BUG-I06)
+- Found while the pages were checked: a new chat could miss a part of its text if another one with the same start was compacted. Fixed, see above
 
 ## Compacted Tokens on the Device, and Checks That Run (2026-12-28)
 
@@ -333,13 +344,13 @@ After the independent review of `660f7c105` (FAIL, findings F1 to F4 and C1 to C
 | Metric | Value |
 |--------|-------|
 | Fork-specific commits | More than 370 without merges (2026-12-28), 114 of them with "fix" in the subject |
-| Bugs | 119 entries in `docs/BUGS-AND-FIXES.md` |
+| Bugs | 124 entries in `docs/BUGS-AND-FIXES.md` |
 | Real models that ran with a compaction | 15 (March 2026) |
 | Architectures supported | 5 (standard, iSWA, hybrid, hybrid-iSWA, IMROPE) |
 | Compaction methods | 10 (`docs/kv-compaction-algorithm.md`) |
 | Similarity of the next token on real text (cosine) | 0.838 to 0.9996 (Qwen3-8B at ratios 2 to 8, March 2026) |
 | Decode speed after a compaction | 91 to 104% of the speed before it (2026-12-28, `docs/benchmark-fork-vs-upstream.md`) |
-| Tests (2026-12-28) | 126 in the main gate, 25 that download a model, 3 with Python, and 50 files of server tests |
+| Tests (2026-12-31) | 126 in the main gate, 25 that download a model, 3 with Python, and 52 files of server tests |
 | Engine test tiers | 6 of the 8 planned: no comparison of the speed, no dashboard |
 | CI workflows | 9 in the tree, 6 active on GitHub (`docs/UPSTREAM-SYNC.md`) |
 | Adversarial review rounds | Every merge gated |

@@ -4,7 +4,7 @@ This document tracks every bug discovered, investigated, and fixed in modelai-ll
 
 We believe transparency about bugs is a quality signal, not a weakness. Every entry says what went wrong and what was done about it. The ones since 2026-12-24 also name the test.
 
-**Total: 119 entries: 50 Critical/Major and 26 Minor/Infra up to 2026-12-23, and 43 of every severity since then.**
+**Total: 124 entries: 50 Critical/Major and 26 Minor/Infra up to 2026-12-23, and 48 of every severity since then.**
 
 ---
 
@@ -1188,6 +1188,61 @@ For a ubatch of 32 tokens or more, Metal sorts the tokens by their experts, with
 
 Metal now takes the kernels for shorter ubatches in this case. They work for every number and are slower. `test-backend-ops` has a multiplication for each number from 1 to 24.
 
+### A New Chat Missed a Part of Its Text After Another One Was Compacted
+
+**Commit:** `84ef11b1d` | Major: the model did not read a part of the text that the client had sent, and nothing in the answer said so. BUG-I06, in the code since 2026-03-23 (`aaa3710a7`). Found on 2026-12-31, when the pages of the website were checked against the code.
+
+The server keeps the text of an idle slot, and a request whose prompt starts with the same tokens goes on from there. It took all common tokens from a compacted slot too, also those that the compaction had dropped. An example with the default options: a chat is compacted (300 tokens to 75), and a new chat with the same first 200 tokens gets its slot. It computed the other 250 of its 450 tokens, and answered without its tokens 75 to 199 (`cache_n` was 200). The usual case were chats with the same long system prompt. A compacted state from the prompt cache, in the memory or on disk, went to another chat in the same way. And the slot still counted as compacted, so a `/compact` for the new chat answered `already_compacted` and freed nothing.
+
+Only the conversation that was compacted goes on from the compacted tokens now ([the rule](kv-compaction-integration.md#compacted-slots-in-the-server)). Every other request gets the complete tokens before the range at most, and computes the others. If a compaction starts behind the system prompt (`p0`), all chats still share that.
+
+The first version of the fix looked for the messages of the compacted chat in the text of the new prompt. With some of the 89 templates in `models/templates` it refused the next turn of the same chat, which then computed everything again: these templates write a message in another way when it gets older, or end a prompt with the start of the reasoning. So the server compares the messages that the client has sent. With all 89 templates every next turn goes on, and every chat with another message, system prompt or tool is another one, except where the text of the prompt is the same (one template leaves out the messages, one the older answers).
+
+`test_compact_other_chat.py` has 68 cases, 61 of which fail without the fix. They bring another chat to the compacted state in every way that the server has: the slot itself, the prompt cache in the memory and on disk, a slot file, the start of a prompt copied from a busy slot, several prompts or answers in one request, a paused and a cancelled request. Each compares the answer with that of a server that has never seen the first chat. `test-server-component` has the rule alone. As a check of the tests, each part of the fix was taken out or changed (118 times), and every time a test failed.
+
+On an older version, send `"cache_prompt": false` with the first request of a chat. It computes its whole prompt then, and can be compacted.
+
+### Dropped Tokens Went Missing With the Last Kept One
+
+**Commit:** `a64402ac1` | Major: error 500 for every request in the batch, or an answer to a text with a hole. Only with `--cache-reuse`, `--context-shift` (both off by default) or a compaction method other than `select` (the only one that the server allows by default). Found on 2026-12-31 by a random test, during the work on the entry above.
+
+After a compaction the memory knows which tokens were dropped, as long as it has at least one of those that were kept. If the last kept one was removed and the text of the slot still had dropped ones, these were neither in the memory nor known as dropped. The next decode ended with "Invalid input batch.", or the request was answered without them. In that case `/slots` said that the slot was not compacted, and only the numbers did not fit: 386 positions in 346 cells in one of the tests, 412 in 233 in another. There were four ways into this state:
+
+- Cache reuse moves a part of the old text to a new place and removes what is between. If the kept tokens were between, the part had only dropped ones. Some chat templates lead there often, because they move the system prompt to the newest message (Mistral Nemo, for example).
+- A context shift removes the oldest tokens. The kept ones are the oldest of the range.
+- `solver`, `omp`, `chunked` and other methods can drop the first tokens of the range. A prompt that parted from the old text before the first kept token went on from the dropped ones.
+- With these methods, a hybrid model or one with a sliding window could go back to a context checkpoint before the first kept token.
+
+The server now looks at the part of the text that stays before it removes the rest (`server_slot::has_gap()`). If it has dropped tokens and none of the kept ones, they are computed. A context shift discards all of them together with the last kept one, which can be more than `n_discard`.
+
+`test_compact_slots.py` has 16 new cases, 13 of which fail without the fix. The others check that nothing changes while a kept token stays, and that cache reuse takes the second place of a text whose first one has lost its tokens. No fixed test had found this. `test_compact_random.py` holds random conversations with a server that compacts, saves, restarts and shares slots. It compares each answer with that of a server that keeps nothing, and the numbers of each idle slot with each other. The first version of it failed in 2 of 180 runs, with cache reuse and the template of Mistral Nemo. On the version before both fixes, 55 of 56 runs fail, most of them within 20 steps.
+
+### Cache Reuse Brought Back the Text That Was There Before
+
+**Commit:** `a85f9c731` | Upstream's defect, not reported yet. Major: the model reads other tokens than the ones that were sent. Only with `--cache-reuse` or `n_cache_reuse` (off by default), on a model with a sliding window whose context is not longer than the window and a ubatch together. Found on 2026-12-31, during the work on the entry above.
+
+Cache reuse moves a part of the old text to its place in the new prompt. If the cache of the sliding window does not have the tokens before the end of that part, the server goes back to a context checkpoint. It also took one that was made behind the new place: this has the tokens that were there before the move. The layers with a sliding window then read these, and the other layers the right ones. Nothing in the answer said so. In a test with random prompts, 17 of 54 restored checkpoints were such ones.
+
+The checkpoints behind the new place are now dropped when a part moves. Three cases in `test_prompt_reuse.py`, all of them fail without the fix and on unmodified upstream.
+
+### A Refused Request With Another Adapter Left Its Slot Full
+
+**Commit:** `119a1dc92` | Upstream's defect, not reported yet. Major: error 500 for the next chat, although there is room. Needs a unified cache (the default), LoRA adapters with another scale in each request, and a request that is refused after it got its slot (an invalid token, for example). Found on 2026-12-31, while the code around the entries above was read.
+
+A request with another adapter config clears the text of its slot. The cells were freed only when the request started. If it was refused before that, the slot had cells for a text that it did not know anymore. The server frees the cells of idle slots when the cache is full, but it skips a slot without a text. So the cells were lost until the slot got its next request, and a chat that needed them ended with "Context size has been exceeded." The same for a request that waits for the prompt of another one: the cells were not freed while it waited.
+
+The cells are freed together with the text now. `test_lora.py` (`failed_request_with_another_scale`) fails without the fix and on unmodified upstream.
+
+### A Second Compaction Reported the Range That Was Asked For, and a Ratio Counted Next to target_tokens
+
+**Commit:** `c2f9409b8` | Minor: two numbers in an answer, and options of the experimental methods. Found on 2026-12-31 with a test program that the second reviewer had written for the version before.
+
+A slot that is compacted cannot be compacted again. `POST /compact` then answers `already_compacted` with the numbers of the range that the slot has. But `range` and `live_suffix_tokens` were those of the request: in the test program a range of 64 positions stood next to `original_tokens: 96`. Now they are those of the slot too.
+
+`target_tokens` replaces `ratio`. But a `ratio` of 10 or more still made the methods with a solver use more queries and iterations, also if `target_tokens` kept half of the tokens. Now only the number of kept tokens counts, in the library too (`llama_kv_cache_compact()`).
+
+`test_compact.py` (`again_reports_the_range_of_the_slot`, `target_tokens_replaces_the_ratio`) and `test-kv-compact-shared-cache` fail without the fixes.
+
 ### The Hosted Checks Did Not Run What They Promised
 
 **Commit:** `e3eb5a7b4`, `8390d66d4` (the compaction with a real model) | Infra. Found on 2026-12-28, in the first hosted runs after a long break.
@@ -1216,6 +1271,7 @@ Found on 2026-12-31, when the public pages were brought up to date, and correcte
 - Two rows of that table were wrong as well: 0.973 for Qwen3-14B belongs to 16K, not to 8K, and the row of DeepSeek-R1-14B had values of 8K under 4K. The highlights had a list of validated models with six for which `bench-results` has no similarity.
 - The page about the paper presented three mistakes of the fork's own first solver as mistakes of the paper: different shifts for the two sides of the fit, a lower bound of 1e-12 for the weights, and 64 iterations. The paper has a consistent shift, a bound of e^-3 and 2 iterations ("Solver Bugs Per arXiv:2602.16284 Review" above). The new bound was taken back on 2026-03-15 (`929fff06e`): the solver has 1e-12 again, like the reference code. The highlights named a lab at MIT that the paper does not name.
 - Two of the eight test tiers were never finished: the comparison of the speed with a baseline, and the live dashboard (`docs/CHANGELOG.md`, Engine Test Tiers).
+- The server still recommended a ratio of 50: the note of `tested_envelope` in `/props` said "50x supported at 8K-16K". Since `7eb3253d6` it says what was measured, which is the next token with one model at ratios of 2 to 8.
 - "Compaction time 62-518 ms" was the range of March, before the kept tokens had memory on the device. [The page](benchmark-fork-vs-upstream.md#the-time-of-a-compaction) has the times of 2026-12-28, and those of a real model in March.
 - `llama_kv_cache_set_auto_compact()` was documented as a function that compacts when the cache is full. It only stores the settings. The server reads them (it has no option that sets them), and `llama_decode()` does not.
 - Five upstream issues were listed as open and fixed only in the fork. Upstream has fixed three of the five since, and the fork uses its code for them (`docs/UPSTREAM-SYNC.md`).
@@ -1235,16 +1291,6 @@ Compaction time at 8K: 518ms, 16K: ~1.1s, 32K: ~3.7s. (Measured on Apple Silicon
 **Severity:** Minor | **Status:** Investigation deferred
 
 Cosine similarity of 0.973 at 16K/8x, where the same model has 0.995 at 8K/8x. The text of this test was a repeated paragraph, so the number says little ("The Numbers of March 2026 Did Not Show What They Claimed" above). Until 2026-12-31 this entry had 8K instead of 16K.
-
-### BUG-I06: A New Chat Can Miss a Part of Its Text After Another One Was Compacted
-
-**Severity:** Major | **Status:** Open. Found on 2026-12-31, the fix is in work
-
-The server keeps the text of an idle slot, and a request whose prompt starts with the same tokens goes on from there. If the slot is compacted and the two texts part inside the replaced range, the server still takes all common tokens from the slot, also those that the compaction has dropped. An example with the default options: a chat is compacted (300 tokens to 75), and a new chat with the same first 200 tokens gets its slot. It computes the other 250 of its 450 tokens, and answers without its tokens 75 to 199. Nothing in the answer says so (`cache_n` is 200). The usual case are chats with the same long system prompt. With `select` nothing is missing as long as the common part is not longer than the kept one.
-
-The slot also counts as compacted by then: a `/compact` for the new chat answers `already_compacted` and frees nothing.
-
-Until this is fixed, send `"cache_prompt": false` with the first request of a chat. It computes its whole prompt then, and can be compacted.
 
 ---
 

@@ -99,9 +99,9 @@ Four claims of earlier versions of this page are withdrawn: up to 63% more speed
 
 ## Quality Assurance
 
-- **119 documented bugs** with their cause and fix, those since 2026-12-24 also with their test ([BUGS-AND-FIXES](BUGS-AND-FIXES.md))
+- **124 documented bugs** with their cause and fix, those since 2026-12-24 also with their test ([BUGS-AND-FIXES](BUGS-AND-FIXES.md))
 - **161 small generated models** of 151 architectures: 126 can be compacted, and their logits agree with a reference that uses no compaction code
-- **126 tests in the main gate** and 50 files of server tests (2026-12-28)
+- **126 tests in the main gate** and 52 files of server tests (2026-12-31)
 - **Hosted checks** on Linux, Windows and a Mac after every push that changes the code ([what they run](UPSTREAM-SYNC.md#what-the-hosted-checks-run)). Nothing compares the speed or the memory with an earlier version automatically
 - **6 upstream KV cache changes** verified compatible before shipping
 - **Fixes for llama.cpp itself:** the defects that [UPSTREAM-SYNC](UPSTREAM-SYNC.md#upstream-defects-fixed-locally) lists, some of them from open pull requests of other people
