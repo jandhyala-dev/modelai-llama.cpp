@@ -1,6 +1,6 @@
 # Changelog
 
-Implementation history of KV cache compaction in modelai-llama.cpp, from first commit to production readiness. Each milestone built on the previous, with adversarial review gating every merge.
+Implementation history of KV cache compaction in modelai-llama.cpp, from the first commit on. Each milestone built on the previous, with adversarial review gating every merge.
 
 ---
 
@@ -84,7 +84,7 @@ Pure C++ dense fp32 solver for Attention Matching (arXiv:2602.16284):
 - **BUG-R02** (Minor): Thread safety of static warning flags — `std::atomic<bool>` with `exchange()`
 
 ### Benchmark Results
-- **17 models tested** — 15 pass quality gate (cosine >= 0.950 at 2x)
+- **17 models tested** — 15 pass quality gate (cosine >= 0.950 at 2x). The text was one repeated paragraph, so this does not show the quality on real text ([benchmark](benchmark-fork-vs-upstream.md#the-next-token-march-2026))
 - **Zero regression** — Average pp512 delta +0.1%, tg128 delta -1.0% (within noise)
 - **Best quality:** Qwen3-30B-A3B = 0.999, stories15M = 1.000
 - **Incompatible:** Gemma3-12B (SWA performance), GPT-OSS-20B (unknown arch), Phi4-14B (GGML hash set)
@@ -188,6 +188,8 @@ Audited fork against arXiv:2602.16284 reference implementation. Identified 16 ga
 | 7 | ModelAI contract | `test_modelai_contract.py` — /props, /metrics, /compact contract validation |
 | 8 | Live dashboard | `update-dashboard-data.py` + `modelai-dashboard.yml` → `history.jsonl` |
 
+Checked on 2026-12-31: tiers 3 and 8 were never finished. The baseline of `perf-regression-check.py` is empty, and no workflow runs the script. The 17 lines of `history.jsonl` are of 2026-03-15 and have no measured value. `modelai-perf-smoke` shows that `llama-bench` and `llama-perplexity` run, it does not compare the speed with anything. So the speed of a new version is measured by hand (`docs/benchmark-fork-vs-upstream.md`).
+
 ### CI Workflows (7 active)
 | Workflow | Trigger | Purpose |
 |----------|---------|---------|
@@ -236,6 +238,19 @@ Audited fork against arXiv:2602.16284 reference implementation. Identified 16 ga
 - **F-M-35**: Compile-time guards (`LLAMA_KV_COMPACTION` CMake option) — conditional compilation of all compaction source files, stub API when disabled, internal header guards
 
 ---
+
+## The Website, and the Quality Numbers of March (2026-12-31)
+
+- [model-ai.org](https://model-ai.org) says what the fork does today. A compaction makes room for the other chats, it gives neither more speed nor a longer context. The site has the measurements of December, what a compaction costs, and what is not tested
+- It also says that whole answers failed after a compaction in the tests of March ([the list](benchmark-fork-vs-upstream.md#whole-answers-failed-in-march-2026)), and why the claim of 63% more speed was wrong: the speed before the compaction had been measured while the GPU was still reading the prompt
+- New comparison with unmodified upstream: 0.02 to 0.07 ms more for each token
+- Withdrawn: a similarity of 0.946 to 0.999 over 15 models. The text of that test was one paragraph again and again. The documents and the site have the values on real text, 0.838 to 0.9996 at ratios of 2 to 8 with one model (`docs/BUGS-AND-FIXES.md`, The Numbers of March 2026 Did Not Show What They Claimed)
+- The page about the paper presented three mistakes of the fork's first solver as mistakes of the paper. It says now whose they were
+- Whole answers of real models, for the first time since March: [three questions about one chat](benchmark-fork-vs-upstream.md#three-questions-about-one-chat-2026-12-31) with five models, and [the summary that had failed](benchmark-fork-vs-upstream.md#the-summary-of-march-again-2026-12-31) with two. The models know what was kept and not what was dropped. The summaries are no longer empty, but they leave out what was dropped without saying so
+- The site names the pull requests of others whose changes the fork uses
+- New test: a chat gets its next answer while another one writes, because a compaction freed its cells (`test_compaction_makes_room_for_a_chat_that_runs_next_to_it`)
+- The hosted check with a real model compacts now, and reads the answers (`tools/server/tests/smoke_compact.py`). Before, its compaction changed nothing
+- Found while the pages were checked, and not fixed yet: a new chat can miss a part of its text if another one with the same start was compacted (BUG-I06)
 
 ## Compacted Tokens on the Device, and Checks That Run (2026-12-28)
 
@@ -319,12 +334,12 @@ After the independent review of `660f7c105` (FAIL, findings F1 to F4 and C1 to C
 |--------|-------|
 | Fork-specific commits | More than 370 without merges (2026-12-28), 114 of them with "fix" in the subject |
 | Bugs | 119 entries in `docs/BUGS-AND-FIXES.md` |
-| Models validated | 17 (15 pass quality gate) |
+| Real models that ran with a compaction | 15 (March 2026) |
 | Architectures supported | 5 (standard, iSWA, hybrid, hybrid-iSWA, IMROPE) |
 | Compaction methods | 10 (`docs/kv-compaction-algorithm.md`) |
-| Best quality (cosine) | 0.999 (Qwen3-30B-A3B at 4K/2x) |
+| Similarity of the next token on real text (cosine) | 0.838 to 0.9996 (Qwen3-8B at ratios 2 to 8, March 2026) |
 | Decode speed after a compaction | 91 to 104% of the speed before it (2026-12-28, `docs/benchmark-fork-vs-upstream.md`) |
-| Tests (2026-12-28) | 126 in the main gate, 23 in the model gate, 3 with Python, and 50 files of server tests |
-| Engine test tiers | 8 (pytests → live dashboard) |
+| Tests (2026-12-28) | 126 in the main gate, 25 that download a model, 3 with Python, and 50 files of server tests |
+| Engine test tiers | 6 of the 8 planned: no comparison of the speed, no dashboard |
 | CI workflows | 9 in the tree, 6 active on GitHub (`docs/UPSTREAM-SYNC.md`) |
 | Adversarial review rounds | Every merge gated |

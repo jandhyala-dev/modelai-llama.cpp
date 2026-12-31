@@ -6,9 +6,9 @@ One-page summary for the GitHub README.
 
 ## What It Is
 
-Production fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) adding **KV cache compaction** via Attention Matching ([arXiv:2602.16284](https://arxiv.org/abs/2602.16284)).
+A fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) with **KV cache compaction**, which has the methods of Attention Matching ([arXiv:2602.16284](https://arxiv.org/abs/2602.16284)) and a simpler default.
 
-Instead of truncating or evicting old context, compaction compresses the KV cache into a smaller learned representation that preserves attention behavior. The model produces near-identical outputs after compaction.
+A compaction replaces the older part of a conversation in the KV cache with fewer tokens, so that more conversations fit into the same cache. The default method (`select`) keeps the first tokens of that part and drops the others. The methods of the paper are experimental here: they give the kept tokens a weight and new values, so that the attention gets nearly the same output.
 
 ---
 
@@ -16,10 +16,10 @@ Instead of truncating or evicting old context, compaction compresses the KV cach
 
 | Metric | Value |
 |--------|-------|
-| **Quality** | 0.946–0.999 logit cosine similarity of the next token across 15 models (`select`, March 2026) |
+| **Quality** | An open question. In a small check of December 2026, five models [answered from what was kept](benchmark-fork-vs-upstream.md#three-questions-about-one-chat-2026-12-31) and did not know what was dropped. Whole answers [failed in March](benchmark-fork-vs-upstream.md#whole-answers-failed-in-march-2026). The next token had a cosine similarity of 0.838 to 0.9996 on real text at ratios 2 to 8 (`select`, Qwen3-8B, March 2026) |
 | **Decode speed after a compaction** | 91 to 104% of the speed before it (December 2026) |
-| **Baseline overhead** | None — the fork matches upstream's decode speed within 2% (March 2026) |
-| **Models validated** | 17 tested, 15 pass the quality gate (March 2026) |
+| **Without a compaction** | 0.02 to 0.07 ms more for each token than upstream (December 2026) |
+| **Models** | 126 small generated models have the right logits after a compaction (December 2026). 15 real models ran with one in March 2026 |
 | **Architectures supported** | Standard, iSWA, hybrid SSM+attention, hybrid-iSWA, IMROPE |
 
 ---
@@ -38,7 +38,7 @@ The cells of the 28K are free for other conversations that share the cache
 
 A compaction frees cells, not positions: the conversation still counts with its full length against the context size of its slot, and a compacted sequence cannot be compacted again.
 
-The `select` pipeline (production default) uses no beta, so it works with flash attention. Quality: 0.997–0.999 for Qwen3-8B across all tested configurations.
+The `select` pipeline (the default) uses no beta, so it works with flash attention. What it drops is gone until the text is computed again.
 
 ---
 
@@ -58,14 +58,16 @@ A random model with four layers whose attention has the size of that of Llama 3 
 
 Details: [benchmark-fork-vs-upstream](benchmark-fork-vs-upstream.md).
 
-### Quality Heat Map (Select Pipeline, March 2026)
+### Quality of the Next Token (`select`, March 2026)
 
-| Model | 4K/2x | 4K/4x | 4K/8x | 8K/2x | 8K/4x | 8K/8x |
-|-------|-------|-------|-------|-------|-------|-------|
-| Qwen3-8B | 0.999 | 0.999 | 0.997 | 0.999 | 0.998 | 0.997 |
-| Qwen3-30B-A3B | 0.999 | 0.999 | 0.999 | — | — | — |
-| Qwen3-14B | 0.995 | 0.996 | 0.992 | 0.999 | 0.997 | 0.973 |
-| DeepSeek-R1-14B | 0.999 | 0.998 | 0.993 | — | — | — |
+Cosine similarity of the logits with and without the compaction, on real text with Qwen3-8B. One text for each length, the last fifth of it stays as it is:
+
+| Tokens of text | 2x | 4x | 8x |
+|---|---|---|---|
+| 3,276 | 0.973 | 0.928 | 0.838 |
+| 6,553 | 0.997 | 0.991 | 0.985 |
+| 13,107 | 0.9996 | 0.999 | 0.999 |
+| 26,214 | 0.993 | 0.940 | 0.949 |
 
 ### Fork vs Upstream vs Ollama (Baseline, No Compaction, March 2026)
 
@@ -75,18 +77,19 @@ Details: [benchmark-fork-vs-upstream](benchmark-fork-vs-upstream.md).
 | Qwen3-14B | 17.1 | 17.4 | 16.7 |
 | Qwen3-30B-A3B | 52.8 | 51.8 | 46.7 |
 
-Two claims of earlier versions of this page are withdrawn: up to 63% more speed after a compaction, and 256K of effective context from a cache of 64K. The measurements did not show them, see "The Numbers of March 2026 Did Not Show What They Claimed" in [BUGS-AND-FIXES](BUGS-AND-FIXES.md).
+One run of each. Over 17 models, the fork was between 2% slower and 11% faster than upstream, with a median of −0.2%.
+
+Four claims of earlier versions of this page are withdrawn: up to 63% more speed after a compaction, 256K of effective context from a cache of 64K, 50x compression with all facts recalled, and a similarity of 0.946 to 0.999 over 15 models. The measurements did not show them, see "The Numbers of March 2026 Did Not Show What They Claimed" in [BUGS-AND-FIXES](BUGS-AND-FIXES.md).
 
 ---
 
 ## What We Built (Implementation Scale)
 
-- **7 compaction pipelines:** select, solver, OMP, self-study, chunked, on-policy, sequential
+- **10 compaction methods:** `select` (the default), `solver`, `omp`, `chunked`, `nonuniform`, `context_prefill`, `self_study`, `chunked_self_study`, `on_policy`, `sequential_on_policy`. The server allows the last nine only with `LLAMA_COMPACT_ALLOWED_METHODS`
 - **Pure C++ solver:** NNLS beta fitting, least-squares V, Cholesky decomposition, NEON-optimized — zero external dependencies
 - **Metal GPU acceleration:** Attention score + XtX assembly on Apple Silicon
-- **Public C API:** `llama_kv_cache_compact()`, `llama_kv_cache_set_auto_compact()`
+- **Public C API:** `llama_kv_cache_compact()` for one sequence, with five of the methods
 - **Full state persistence:** Compacted prefix survives save/restore (state version 4; versions 2 and 3 still load)
-- **Auto-compaction:** Threshold-triggered with one-shot guard
 - **Per-layer flash hybrid:** Zero-beta layers use flash attention, non-zero use standard
 - **5 architecture support:** Standard, iSWA (base layers), hybrid SSM+attention, hybrid-iSWA, IMROPE text-only
 - **Quantized K cache:** Q8_0, Q4_K extraction with block-aligned dequantization
@@ -96,12 +99,12 @@ Two claims of earlier versions of this page are withdrawn: up to 63% more speed 
 
 ## Quality Assurance
 
-- **119 documented bugs** with root cause, fix and test ([BUGS-AND-FIXES](BUGS-AND-FIXES.md))
-- **17 models tested** — 15 pass the 0.95 cosine quality gate
+- **119 documented bugs** with their cause and fix, those since 2026-12-24 also with their test ([BUGS-AND-FIXES](BUGS-AND-FIXES.md))
+- **161 small generated models** of 151 architectures: 126 can be compacted, and their logits agree with a reference that uses no compaction code
 - **126 tests in the main gate** and 50 files of server tests (2026-12-28)
-- **8 engine test tiers** — pytests, API snapshots, perf regression, quality gate, Windows CI, stress tests, contract tests, live dashboard
+- **Hosted checks** on Linux, Windows and a Mac after every push that changes the code ([what they run](UPSTREAM-SYNC.md#what-the-hosted-checks-run)). Nothing compares the speed or the memory with an earlier version automatically
 - **6 upstream KV cache changes** verified compatible before shipping
-- **5 current upstream/runtime issue clusters fixed locally in the fork** — `#20260`, `#21384`, `#21450`, `#21919`, `#21831/#21903`
+- **Fixes for llama.cpp itself:** the defects that [UPSTREAM-SYNC](UPSTREAM-SYNC.md#upstream-defects-fixed-locally) lists, some of them from open pull requests of other people
 - **RPC RCE security patch** synced same-day from upstream
 - **Weekly upstream sync** — by hand, with a review of every merge ([UPSTREAM-SYNC](UPSTREAM-SYNC.md))
 - **Every merge gated** by 13-section adversarial review with concrete traces
@@ -110,11 +113,12 @@ Two claims of earlier versions of this page are withdrawn: up to 63% more speed 
 
 ## Supported Models
 
-**Validated (cosine >= 0.950):**
-Qwen3-8B, Qwen3-14B, Qwen3-30B-A3B, Qwen3-Coder-30B-A3B-1M, Qwen2.5-7B, Qwen2.5-14B, DeepSeek-R1-14B, DeepSeek-R1-1.5B, Granite3.1-Dense-8B, Aya-Expanse-8B, Llama-3.2-3B, SmolLM2-1.7B, stories15M, Yi-1.5-6B, Phi-3-mini-4k
+The [support matrix](kv-compaction-integration.md#architecture-support-matrix) has the supported caches and the reasons for which a model is refused. `GET /props` of the server says it for the loaded model.
 
-**Unsupported:**
-Gemma3-12B (upstream SWA bug), Qwen2-VL (M-RoPE spatial), GLM4 (M-RoPE), Mamba/RWKV (pure recurrent, no KV cache)
+**Real models that ran with a compaction in March 2026** (`bench-results/full-20260315-215722`):
+TinyLlama-1.1B, Llama3.2-3B, Llama3.1-8B, Mistral-7B, Granite3.1-Dense-8B, Aya-8B, Gemma2-9B, Qwen2.5-7B, Qwen2.5-14B, Qwen2.5-Coder-14B, Qwen3-8B, Qwen3-14B, Qwen3-30B-A3B, DeepSeek-R1-8B, DeepSeek-R1-14B
+
+**Not supported, for example:** Qwen2-VL and GLM4 (M-RoPE), Mamba and RWKV (no KV cache)
 
 ---
 
@@ -125,7 +129,7 @@ Gemma3-12B (upstream SWA bug), Qwen2-VL (M-RoPE spatial), GLM4 (M-RoPE), Mamba/R
 | [CHANGELOG](CHANGELOG.md) | Full implementation history: V0 → V1 → V2 → V5 → Phase 8 |
 | [DESIGN-DECISIONS](DESIGN-DECISIONS.md) | 14 architecture decisions with rationale |
 | [BUGS-AND-FIXES](BUGS-AND-FIXES.md) | All documented bugs: root cause, fix, commit SHA |
-| [UPSTREAM-SYNC](UPSTREAM-SYNC.md) | Sync process, CI workflows, test tiers |
+| [UPSTREAM-SYNC](UPSTREAM-SYNC.md) | Sync process, CI workflows, local fixes for upstream |
 | [kv-compaction-algorithm](kv-compaction-algorithm.md) | Algorithm stages: selection, fitting, execution |
 | [kv-compaction-integration](kv-compaction-integration.md) | File map and architecture support matrix |
 | [benchmark-fork-vs-upstream](benchmark-fork-vs-upstream.md) | Speed against upstream and ollama, and after a compaction |
@@ -135,7 +139,7 @@ Gemma3-12B (upstream SWA bug), Qwen2-VL (M-RoPE spatial), GLM4 (M-RoPE), Mamba/R
 
 ## Links
 
-- **Paper:** [arXiv:2602.16284](https://arxiv.org/abs/2602.16284) — Fast KV Compaction via Attention Matching (Zweiger et al., MIT Han Lab)
+- **Paper:** [arXiv:2602.16284](https://arxiv.org/abs/2602.16284) — Fast KV Compaction via Attention Matching (Zweiger, Fu, Guo and Kim, MIT)
 - **Upstream:** [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)
 - **Upstream RFC:** [ggml-org/llama.cpp#20037](https://github.com/ggml-org/llama.cpp/issues/20037)
 - **License:** MIT

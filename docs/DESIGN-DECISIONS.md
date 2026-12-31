@@ -18,7 +18,7 @@ Key architecture and implementation decisions in modelai-llama.cpp, with rationa
 
 **Decision:** The solver pipeline (full beta + V fitting) is excluded from the production allowlist. `select` (the earliest positions of the range, zero beta) is the default.
 
-**Why:** The solver produces cosine similarity of -0.174 to 0.906 on GQA models — below the 0.95 threshold and sometimes negative. `select` achieves 0.946-0.999 across 15 models. The solver is also 200-750x slower (39-48s vs 62-185ms).
+**Why:** The solver produces cosine similarity of -0.174 to 0.906 on GQA models — below the 0.95 threshold and sometimes negative. `select` achieves 0.946-0.999 across 15 models. The solver is also 200-750x slower (39-48s vs 62-185ms). These cosines are from a repeated paragraph. On real text (Qwen3-8B, 3,276 tokens, 2026-03-12) `select` had 0.82 to 0.97 and the solver 0.34 to 0.81, before its fixes of the same day. Neither has been measured on real text since.
 
 **When solver is used:** Self-study and on-policy pipelines use the solver for beta/V fitting, but only after position selection is locked in. The solver is never used for production position selection on GQA models.
 
@@ -109,6 +109,8 @@ Key architecture and implementation decisions in modelai-llama.cpp, with rationa
 **Decision:** Auto-compaction fires once when the threshold is crossed, then disables itself until the next reclaim cycle.
 
 **Why:** Without the guard, compaction could trigger a retry loop: compact → reclaim → fill → compact → reclaim → ... The one-shot guard ensures each fill cycle gets exactly one compaction attempt.
+
+**Status (2026-12-31):** Only the server has this code, and it needs a program that calls `llama_kv_cache_set_auto_compact()` on its context. No option of the server does, and `llama_decode()` does not compact by itself.
 
 ---
 

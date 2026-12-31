@@ -2,7 +2,7 @@
 
 This document tracks every bug discovered, investigated, and fixed in modelai-llama.cpp — both in our compaction code and in upstream llama.cpp.
 
-We believe transparency about bugs is a quality signal, not a weakness. Every entry below was found through adversarial testing, fixed with a root-cause analysis, and verified with regression tests.
+We believe transparency about bugs is a quality signal, not a weakness. Every entry says what went wrong and what was done about it. The ones since 2026-12-24 also name the test.
 
 **Total: 119 entries: 50 Critical/Major and 26 Minor/Infra up to 2026-12-23, and 43 of every severity since then.**
 
@@ -310,7 +310,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 | Field | Value |
 |-------|-------|
 | **Severity** | Major |
-| **Status** | Fixed locally (upstream issue [#21384](https://github.com/ggml-org/llama.cpp/issues/21384), closed without a fix) |
+| **Status** | Fixed locally. Upstream had fixed its issue [#21384](https://github.com/ggml-org/llama.cpp/issues/21384) before ([#21418](https://github.com/ggml-org/llama.cpp/pull/21418), 2026-04-04). What is left, and fixed here: a model that writes the list or the object itself as quoted text |
 | **Affected** | Gemma 4 PEG tool calling when schema-declared arrays/objects contain `{` or `}` in string values |
 | **Commit** | `edba5ae49` |
 
@@ -372,7 +372,7 @@ We believe transparency about bugs is a quality signal, not a weakness. Every en
 | Field | Value |
 |-------|-------|
 | **Severity** | Major |
-| **Status** | Fixed locally (upstream issue [#21495](https://github.com/ggml-org/llama.cpp/issues/21495), closed without a fix) |
+| **Status** | Fixed locally. Upstream reads several calls since 2026-04-22 ([#22217](https://github.com/ggml-org/llama.cpp/pull/22217)). The fork also accepts them when the request has `parallel_tool_calls: false` |
 | **Affected** | `peg-native` tagged XML tool-calling on Qwen3.5 / OpenClaw-style turns with multiple `<tool_call>` blocks |
 | **Commit** | `14600dfbe` |
 
@@ -1047,7 +1047,7 @@ The questions of a request share the start of their prompt: the first one comput
 
 ### Every Token After a Compaction Copied All Compacted Tokens
 
-**Commit:** `b547f7b3c` | Major: speed. Since the first version. Nobody had noticed: the versions were compared with each other, where the work for a token was the same (the independent review of `996427333` had asked about 9% less speed after a compaction than in an older version), and never a token after a compaction with one before it on a model with large attention.
+**Commit:** `b547f7b3c` | Major: speed. Since the first version. `test-kv-compact-longctx` has recorded it in every row of its results since 2026-03-12, with a limit of −60% that only prints a warning. One part of the cause was fixed then (BUG-I02), the front page of the site gave a loss of 31% for a few days, and the rest was left. In December the versions were compared with each other, where the work for a token was the same (the independent review of `996427333` had asked about 9% less speed after a compaction than in an older version), and not a token after a compaction with one before it.
 
 The K and V of the compacted tokens were inputs of the graph. For every ubatch, so for every generated token, the tokens of all layers were copied in the memory of the host and then to the device, and no graph could be used again. The time per token before and after a compaction, on a random model with four layers whose attention has the size of that of Llama 3 8B (M2 Pro, Metal, F16 cache, a machine in normal use):
 
@@ -1190,11 +1190,12 @@ Metal now takes the kernels for shorter ubatches in this case. They work for eve
 
 ### The Hosted Checks Did Not Run What They Promised
 
-**Commit:** `e3eb5a7b4` | Infra. Found on 2026-12-28, in the first hosted runs after a long break.
+**Commit:** `e3eb5a7b4`, `8390d66d4` (the compaction with a real model) | Infra. Found on 2026-12-28, in the first hosted runs after a long break.
 
 - The step for the server tests has never run a test since it was added on 2026-03-24. It used an option that the installed pytest does not know, and sent the output through `tail`, which hides the exit code. The check was green.
 - The Windows check stopped at the first step: it asked for a version of Visual Studio that the image no longer has. It would have built the library without its tests.
 - A second Mac job ran the operator tests, which the first one runs too, and waited for one of the few Mac machines.
+- The step for `/compact` on the Mac did not compact anything. It accepted every answer below 500, and got 200 with `applied: false`: 3 of the 18 layers of its model (Gemma 3 270M) can be compacted, and there a ratio of 2 changes nothing. Found on 2026-12-31. Now it uses Qwen3-0.6B, and `tools/server/tests/smoke_compact.py` asks the model about its chat before and after a compaction.
 
 Now the server tests run on Linux with the generated models, once more with sampling in the backend, and the library tests run on Linux, Windows and the Mac. The first complete runs found the failed saves on Windows (above), and a graph that had no saved plan (Qwen3.5 with several chats and a part of the model on the CPU).
 
@@ -1202,11 +1203,22 @@ Now the server tests run on Linux with the generated models, once more with samp
 
 **Commit:** `f8a27df69` | Docs. Found on 2026-12-28, when the speed after a compaction was measured again. The benchmark page, the highlights and the changelog had these three claims:
 
-- **Up to 63% more tokens per second after a compaction** (Qwen3-8B, 8K, ratio 8). The table compared 9.3 with 5.7 tokens per second. That baseline is a fifth of the speed of the same model at a short context, without flash attention in both columns, and with timers that stopped before the GPU had finished (above). The full run two days later (`bench-results/full-20260315-215722/compaction-quality.csv`, 16 models, ratios from 2 to 50) has a slower decode after a compaction in all of its 96 rows: 14.5 instead of 24.5 tokens per second for the same model at ratio 8. The first entry of this group is the reason.
+- **Up to 63% more tokens per second after a compaction** (Qwen3-8B, 8K, ratio 8). The table compared 9.3 with 5.7 tokens per second. The 5.7 were measured wrongly: the clock for 16 tokens ran while the GPU was still reading the end of the prompt, 2.8 s instead of 0.83 s. All rows without a compaction of 2026-03-12 and 13 have this error. The rows of `select` in the same file (`bench-results/20260313-112421-aa968294/results.csv`) have the speed before the compaction too, after a save of the state, which waits for the GPU: 19.2 tokens per second. So the chat was 52% slower after the compaction. The full run two days later (`bench-results/full-20260315-215722/compaction-quality.csv`, 16 models, ratios from 2 to 50) has a slower decode after a compaction in all of its 96 rows: 14.5 instead of 24.5 tokens per second for the same model at ratio 8. The entry "Every Token After a Compaction Copied All Compacted Tokens" has the reason.
 - **256K tokens of effective context from a cache of 64K, with all facts recalled.** `scripts/bench-256k-effective.py` starts a new conversation in each of its 49 to 57 cycles and adds up their lengths. None was longer than 7,055 tokens. The question for the ten facts has these facts in its own system prompt. So the test says nothing about a compaction or a long context. A slot ends at its context size, and a compacted sequence cannot be compacted again.
 - **50x compression with 10 of 10 facts recalled.** In the only test at that ratio (`scripts/bench-1m-iterative.py`), the question has the facts in its system prompt, too. The cosine of 0.9967 is that of the next token after 3,276 tokens of text.
 
-The claims are withdrawn. The benchmark page has a new measurement of the speed. The cosines of March are kept, with their date.
+The claims are withdrawn. The benchmark page has a new measurement of the speed.
+
+Found on 2026-12-31, when the public pages were brought up to date, and corrected there and in the documents:
+
+- **A similarity of 0.946 to 0.999 over 15 models does not show the quality on real text.** `build_real_text_prompt()` of `test-kv-compact-workload` repeats one paragraph of six sentences until the context is full. The last fifth of the text stays, and it says the same as the part that is dropped. On real text (`bench-results/20260312-075412-5510b88c`, Qwen3-8B, the same method and lengths) the similarity is 0.973, 0.928 and 0.838 at 3,276 tokens and ratios of 2, 4 and 8. The paragraph gives 0.9995, 0.9986 and 0.9965. The claim is withdrawn, and the pages have the values on real text. They also hid that the similarity falls with the ratio: with the paragraph to 0.827 at 20 and to 0.782 at 50 for the worst of the 15 models. A sixteenth model, CodeGemma-7B, was left out without a word: it had exactly 1.0000 at every ratio, which is not plausible.
+- **Whole answers had failed, and no page said it.** On 2026-03-23 and 24 seven models were asked for a summary of their conversation after a compaction. They gave empty answers, "@" signs, a summary of a conversation that never took place, or said that they had no record of any ([the list](benchmark-fork-vs-upstream.md#whole-answers-failed-in-march-2026)). Many bugs of that version are fixed since. The same test with Qwen3-8B and Qwen3-4B gives [fluent summaries](benchmark-fork-vs-upstream.md#the-summary-of-march-again-2026-12-31) now, without the topic that was dropped, and without a word about that.
+- Two rows of that table were wrong as well: 0.973 for Qwen3-14B belongs to 16K, not to 8K, and the row of DeepSeek-R1-14B had values of 8K under 4K. The highlights had a list of validated models with six for which `bench-results` has no similarity.
+- The page about the paper presented three mistakes of the fork's own first solver as mistakes of the paper: different shifts for the two sides of the fit, a lower bound of 1e-12 for the weights, and 64 iterations. The paper has a consistent shift, a bound of e^-3 and 2 iterations ("Solver Bugs Per arXiv:2602.16284 Review" above). The new bound was taken back on 2026-03-15 (`929fff06e`): the solver has 1e-12 again, like the reference code. The highlights named a lab at MIT that the paper does not name.
+- Two of the eight test tiers were never finished: the comparison of the speed with a baseline, and the live dashboard (`docs/CHANGELOG.md`, Engine Test Tiers).
+- "Compaction time 62-518 ms" was the range of March, before the kept tokens had memory on the device. [The page](benchmark-fork-vs-upstream.md#the-time-of-a-compaction) has the times of 2026-12-28, and those of a real model in March.
+- `llama_kv_cache_set_auto_compact()` was documented as a function that compacts when the cache is full. It only stores the settings. The server reads them (it has no option that sets them), and `llama_decode()` does not.
+- Five upstream issues were listed as open and fixed only in the fork. Upstream has fixed three of the five since, and the fork uses its code for them (`docs/UPSTREAM-SYNC.md`).
 
 ---
 
@@ -1218,11 +1230,21 @@ The claims are withdrawn. The benchmark page has a new measurement of the speed.
 
 Compaction time at 8K: 518ms, 16K: ~1.1s, 32K: ~3.7s. (Measured on Apple Silicon with shared buffers; the slow reads with private ones are fixed in `62f7369dc`.) The attention score computation is O(n_prefix × n_queries × n_heads × n_layers). Per-stage timing instrumentation is in place to guide future optimization.
 
-### BUG-I05: Qwen3-14B Quality Dip at 8K/8x
+### BUG-I05: Qwen3-14B Quality Dip at 16K/8x
 
 **Severity:** Minor | **Status:** Investigation deferred
 
-Cosine similarity of 0.973 at 8K/8x — the lowest of 33 test points but still above the 0.95 production threshold. All other points > 0.99.
+Cosine similarity of 0.973 at 16K/8x, where the same model has 0.995 at 8K/8x. The text of this test was a repeated paragraph, so the number says little ("The Numbers of March 2026 Did Not Show What They Claimed" above). Until 2026-12-31 this entry had 8K instead of 16K.
+
+### BUG-I06: A New Chat Can Miss a Part of Its Text After Another One Was Compacted
+
+**Severity:** Major | **Status:** Open. Found on 2026-12-31, the fix is in work
+
+The server keeps the text of an idle slot, and a request whose prompt starts with the same tokens goes on from there. If the slot is compacted and the two texts part inside the replaced range, the server still takes all common tokens from the slot, also those that the compaction has dropped. An example with the default options: a chat is compacted (300 tokens to 75), and a new chat with the same first 200 tokens gets its slot. It computes the other 250 of its 450 tokens, and answers without its tokens 75 to 199. Nothing in the answer says so (`cache_n` is 200). The usual case are chats with the same long system prompt. With `select` nothing is missing as long as the common part is not longer than the kept one.
+
+The slot also counts as compacted by then: a `/compact` for the new chat answers `already_compacted` and frees nothing.
+
+Until this is fixed, send `"cache_prompt": false` with the first request of a chat. It computes its whole prompt then, and can be compacted.
 
 ---
 

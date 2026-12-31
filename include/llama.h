@@ -932,9 +932,10 @@ extern "C" {
               llama_seq_id         seq_id,
        struct llama_compact_params params);
 
-    // Enable auto-compaction: when KV cache fills during decode, automatically
-    // compact and retry. Set ratio <= 0 to disable.
-    // The compaction fires once per request (one-shot guard prevents loops).
+    // Settings for a compaction when the KV cache is full. Set ratio <= 0 to disable.
+    // The library only stores them: llama_decode() does not compact, it returns 1 if
+    // there is no room. The caller has to compact and try again. llama-server does so
+    // once per request if it runs with --endpoint-compact, but no option of it sets this.
     LLAMA_API void llama_kv_cache_set_auto_compact(
             struct llama_context       * ctx,
                    float                 ratio,

@@ -10,7 +10,7 @@
 | Bug | Before | After | Impact |
 |-----|--------|-------|--------|
 | Max-shift inconsistency in fit_beta | Different per-query shifts for target vs design matrix | Consistent shifts via rescaling | Better solver convergence |
-| Beta lower bound | 1e-12 (allows near-zero weights) | 0.05 (paper's e^{-3}) | Prevents V-fitting instability |
+| Beta lower bound | 1e-12 (allows near-zero weights) | 0.05 (paper's e^{-3}) until 2026-03-15, then 1e-12 again as in the reference code (`929fff06e`) | A head whose fitted values do not fit into the cache keeps its original ones |
 | NNLS iterations | 64 (wastes compute) | 2 (paper recommendation) | 6x faster compaction |
 
 ### Correct Implementations
