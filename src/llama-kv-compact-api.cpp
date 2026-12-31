@@ -136,8 +136,7 @@ int32_t llama_kv_cache_compact(
     }
 
     // Resolve auto-tuning sentinels.
-    const bool high_compression = (params.ratio >= 10.0f ||
-                                   (params.target_tokens > 0 && compactable / (float)params.target_tokens >= 10.0f));
+    const bool high_compression = (explicit_target ? compactable / (float)params.target_tokens : params.ratio) >= 10.0f;
     uint32_t max_queries = params.max_queries > 0 ? params.max_queries : (high_compression ? 512u : 256u);
     int nnls_iters       = params.nnls_iters >= 0 ? params.nnls_iters : (high_compression ? 4 : 2);
     float lambda         = params.lambda >= 0.0f ? params.lambda : (high_compression ? 1e-5f : 1e-6f);

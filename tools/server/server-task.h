@@ -729,7 +729,8 @@ struct server_task_result_compact : server_task_result {
     // false if the request changed nothing: outcome then tells why (already_compacted, hybrid_noop, target_not_smaller)
     bool        applied              = false;
     std::string outcome;
-    // the positions [p0, p1) that the request asked to compact, and the tokens after p1 that it left as they are
+    // the positions [p0, p1) that the request asked to compact, and the tokens after p1 that it left as they are.
+    // For already_compacted those of the compacted range that the slot has
     llama_pos   range_p0             = 0;
     llama_pos   range_p1             = 0;
     uint32_t    live_suffix_tokens   = 0;

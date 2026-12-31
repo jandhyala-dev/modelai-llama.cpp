@@ -689,6 +689,9 @@ def test_compact_p0_counts_only_the_compacted_range():
     n_prompt = n_all - 3
     assert p0 + n_kept < n_prompt
     assert part_from_the_old_text(n_prompt + 1) == (n_prompt + 1, n_prompt + 1 - p0, n_kept)
+    res = server.make_request("POST", "/compact", data={"id_slot": 1})
+    assert (res.status_code, res.body["outcome"], res.body["original_tokens"]) == (200, "already_compacted", n_prompt + 1 - p0)
+    assert (res.body["range"], res.body["live_suffix_tokens"]) == ({"p0": p0, "p1": n_prompt + 1}, 2)
 
     # another prompt with the same start did not ask to drop a part of it: it gets the tokens before the range and computes the rest
     assert part_from_the_old_text(n_prompt - 1) == (p0, 0, 0)
@@ -700,6 +703,68 @@ def test_compact_p0_counts_only_the_compacted_range():
     restored = slot_kv(1)
     assert {k: restored[k] for k in kv if k != "sequence_state_bytes"} == {k: kv[k] for k in kv if k != "sequence_state_bytes"}
     assert continuation() == reference
+
+
+def test_compact_again_reports_the_range_of_the_slot():
+    """A compacted slot cannot be compacted again. The answer has the range that the slot has, not the one that the request asks for."""
+    global server
+    server.start()
+    prompt = [10 + i for i in range(100)]
+
+    def complete(tokens):
+        res = server.make_request("POST", "/completion", data={"prompt": tokens, "id_slot": 0, "cache_prompt": True, "n_predict": 0})
+        assert res.status_code == 200
+
+    def compact(**options):
+        res = server.make_request("POST", "/compact", data={"id_slot": 0, **options})
+        assert res.status_code == 200
+        return {k: res.body[k] for k in ("outcome", "range", "live_suffix_tokens", "original_tokens", "compacted_tokens", "logical_tokens_after")}
+
+    complete(prompt)
+    first = compact(p0=8, live_suffix_tokens=24)
+    assert first == {"outcome": "applied", "range": {"p0": 8, "p1": 76}, "live_suffix_tokens": 24,
+                     "original_tokens": 68, "compacted_tokens": 34, "logical_tokens_after": 100}
+
+    again = {**first, "outcome": "already_compacted"}
+    for options in ({"p0": 12, "live_suffix_tokens": 52, "ratio": 4}, {}, {"live_suffix_tokens": 1000}, {"target_tokens": 99}):
+        assert compact(**options) == again, options
+
+    # the conversation goes on: only the number of tokens after the range changes
+    complete(prompt + [7, 8, 9])
+    assert compact() == {**again, "live_suffix_tokens": 27, "logical_tokens_after": 103}
+
+
+def test_compact_target_tokens_replaces_the_ratio(monkeypatch, tmp_path):
+    """The options that the server chooses for a method depend on the number of tokens that it keeps, not on a ratio that is not in use."""
+    global server
+    monkeypatch.setenv("LLAMA_COMPACT_ALLOWED_METHODS", "solver")
+    server.start()
+    res = server.make_request("POST", "/completion", data={"prompt": [10 + i for i in range(200)], "id_slot": 0, "cache_prompt": True, "n_predict": 0})
+    assert res.status_code == 200
+
+    def slot_action(action, filename):
+        assert server.make_request("POST", f"/slots/0?action={action}", data={"filename": filename}).status_code == 200
+
+    slot_action("save", "complete.bin")
+
+    def compacted(**options) -> bytes:
+        slot_action("restore", "complete.bin")
+        res = server.make_request("POST", "/compact", data={"id_slot": 0, "method": "solver", **options})
+        assert (res.status_code, res.body["applied"]) == (200, True)
+        slot_action("save", "compacted.bin")
+        return (tmp_path / "compacted.bin").read_bytes()
+
+    fast = {"max_queries": 256, "nnls_iters": 2, "lambda": 1e-6}
+    good = {"max_queries": 512, "nnls_iters": 4, "lambda": 1e-5}
+    half  = compacted(target_tokens=100, **fast)
+    tenth = compacted(target_tokens=20, **good)
+    assert half != compacted(target_tokens=100, **good) and tenth != compacted(target_tokens=20, **fast), "the options make no difference"
+    assert compacted(target_tokens=100) == half
+    assert compacted(target_tokens=100, ratio=10) == half
+    assert compacted(target_tokens=20) == tenth
+    assert compacted(target_tokens=20, ratio=2) == tenth
+    assert compacted(ratio=10) == tenth
+    assert compacted(ratio=2) == half
 
 
 def test_compact_p0_at_or_after_the_live_suffix_returns_400():

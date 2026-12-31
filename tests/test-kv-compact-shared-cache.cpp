@@ -410,6 +410,31 @@ int main(int argc, char ** argv) {
         const auto d = compare(logits, logits_ref);
         check(ok && same(d), "with reclaim = false it decodes like the reclaimed reference (" + fmt(d) + ")");
     }
+    {
+        // the state after a fit, whose options depend on how many tokens are dropped. Every fit starts from the same bytes
+        ctx_ptr c; c.ctx = make_ctx(1);
+        auto save = [&]() {
+            std::vector<uint8_t> state(llama_state_seq_get_size(c.ctx, 0));
+            state.resize(llama_state_seq_get_data(c.ctx, state.data(), state.size(), 0));
+            return state;
+        };
+        const bool ok   = c.ctx != nullptr && decode_seq(c.ctx, text_a, 0, 0, false);
+        const auto full = ok ? save() : std::vector<uint8_t>();
+        auto fit = [&](float ratio, int32_t nnls_iters) {
+            llama_compact_params cp = llama_compact_default_params();
+            cp.method             = LLAMA_COMPACT_METHOD_SOLVER;
+            cp.target_tokens      = n_target;
+            cp.ratio              = ratio;
+            cp.nnls_iters         = nnls_iters;
+            cp.live_suffix_tokens = n_suffix;
+            const bool fitted = !full.empty() && llama_state_seq_set_data(c.ctx, full.data(), full.size(), 0) == full.size() &&
+                                llama_kv_cache_compact(c.ctx, 0, cp) == (int32_t) n_target;
+            return fitted ? save() : std::vector<uint8_t>();
+        };
+        const auto want = fit(2.0f, -1);
+        check(!want.empty() && fit(2.0f, 4) != want, "the number of iterations changes the result of a fit");
+        check(fit(100.0f, -1) == want, "it does not depend on ratio if there is a target");
+    }
 
     // ------------------------------------------------------------------
     std::printf("\n=== Shared cache: seq 0 compacted while seq 1 holds cells ===\n");

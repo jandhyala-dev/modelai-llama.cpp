@@ -1391,6 +1391,8 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 }
 ```
 
+A restore replaces what the slot holds. If the file is missing or cannot be used, the answer is an error (`400`, or `500` if another process replaced the file while it was read) and the slot is empty: the next request evaluates its whole prompt.
+
 ### POST `/slots/{id_slot}?action=erase`: Erase the prompt cache of the specified slot.
 
 *Options:*
@@ -1437,7 +1439,7 @@ curl -X POST "http://localhost:8080/compact" \
 
 A value of a wrong type or out of range is an error, and nothing is changed. `null` is the same as no value, except for `slot_revision`.
 
-`id_slot`: The slot. Default: the slot in the state `slot_revision`, or slot `0` if there is no `slot_revision` either.
+`id_slot`: The slot. Default: the slot in the state `slot_revision`, or slot `0` if there is no `slot_revision` either. `-1` is the slot in the state `slot_revision` too, and an error without a `slot_revision`.
 
 `slot_revision`: Compact only if the slot is in this state, see [below](#slot_revision-act-on-a-slot-only-if-it-still-holds-the-expected-state).
 
@@ -1462,14 +1464,14 @@ A value of a wrong type or out of range is an error, and nothing is changed. `nu
 
 The server does not work on other requests while a compaction runs, and a compaction cannot be interrupted. One that takes longer than the environment variable `LLAMA_COMPACT_TIMEOUT_MS` (default: `30000`) is only reported in the log. The state of the other slots does not change, and nothing of a text that a method generates stays in the slot.
 
-These options are for the methods that use queries. `-1` is the default for all of them, and lets the server choose. The second number is for a ratio of 10 or more:
+These options are for the methods that use queries. `-1` is the default for all of them, and lets the server choose. The second number is for a ratio of 10 or more, also if it comes from `target_tokens`:
 
 | Option | Chosen by the server | |
 | ------ | ----------- | ----------- |
 | `max_queries` | 256 / 512 | Estimated queries for each head. `on_policy` uses them for its first fit |
 | `max_queries_per_kv_head` | 1024 / 2048 | Queries of a text for each head of the K cache |
 | `nnls_iters` | 2 / 4 | Iterations of the fit, 0 to 1000 |
-| `lambda` | 1e-6 / 1e-5 | Regularization of the fit, 0 or more |
+| `lambda` | 1e-6 / 1e-5 | Regularization of the fit of the values, 0 or more. On macOS a solver without it comes first, and it is only used if that fails |
 | `n_generate` | 256 / 512 | Tokens to generate for `self_study`, `chunked_self_study` and `on_policy`. The server chooses fewer if the slot has less room, a larger value than the room is an error |
 | `n_generate_q_sequential` | 64 | The same for `sequential_on_policy` |
 | `n_on_policy_passes` | 1 / 2 | Texts that `on_policy` generates after its first fit, 0 to 100 |
@@ -1504,7 +1506,7 @@ These options are for the methods that use queries. `-1` is the default for all 
 
 - `compacted_tokens`: The number of tokens that are kept for the `original_tokens` of the range `[p0, p1)`. `nonuniform` can keep fewer than it was asked for.
 - `applied`: Whether the request changed anything. If not, `outcome` has the reason:
-  - `already_compacted`: The slot has a compacted range. It cannot be compacted again, and the numbers are those of this range.
+  - `already_compacted`: The slot has a compacted range. It cannot be compacted again. The numbers, `range` and `live_suffix_tokens` are those of this range, not those of the request.
   - `target_not_smaller`: The range does not have more tokens than the request wants to keep.
   - `hybrid_noop`: The same on a hybrid model, after its correction of `ratio`.
   - `empty_range`: `live_suffix_tokens` covers the whole conversation.
@@ -1540,7 +1542,7 @@ curl -X POST "http://localhost:8080/slots/0?action=save" \
 - If the slot is in exactly this state, the request does its work. Its result has the name of the state that it leaves: a new one after a compaction, a restore or an erase, the same one after a save.
 - If it is not, the answer is `409` with the type `slot_revision_mismatch_error`. Nothing is changed and no file is written. Skip the operation, or send the next turn of the conversation and use the name in its result.
 - A name is opaque and is never used again, also not after a restart. Every turn gets a new one, also with the same prompt.
-- `POST /compact` finds the slot by `slot_revision` alone. With an `id_slot`, both have to match.
+- `POST /compact` finds the slot by `slot_revision` alone. With an `id_slot` other than `-1`, both have to match.
 - With several completions for one prompt (`n`), only the first one stays in its slot.
 - Without `slot_revision`, the request acts on whatever the slot holds. A server without this check ignores the field, so look for `modelai.capabilities.features.slot_revision` in `GET /props` first.
 - `GET /slots` shows the current name of every slot. It tells what the slot holds now, not whose conversation that is.

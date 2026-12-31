@@ -4608,7 +4608,9 @@ private:
                     // a request that changes nothing is a success too, and says so: applied is false and outcome tells why
                     auto send_noop_result = [&](const char * outcome,
                                                 uint32_t noop_compacted_tokens,
-                                                uint32_t noop_original_tokens) {
+                                                uint32_t noop_original_tokens,
+                                                llama_pos noop_p0,
+                                                llama_pos noop_p1) {
                         auto res = std::make_unique<server_task_result_compact>();
                         res->id                  = task.id;
                         res->id_slot             = slot->id;
@@ -4616,9 +4618,9 @@ private:
                         res->method              = method;
                         res->applied             = false;
                         res->outcome             = outcome;
-                        res->range_p0            = cp.p0;
-                        res->range_p1            = live_suffix_pos0;
-                        res->live_suffix_tokens  = live_suffix;
+                        res->range_p0            = noop_p0;
+                        res->range_p1            = noop_p1;
+                        res->live_suffix_tokens  = prompt_tokens - (uint32_t) noop_p1;
                         res->counts_before       = { counts_before.logical, counts_before.cells, counts_before.stored, counts_before.replaced };
                         res->counts_after        = res->counts_before;
                         res->compacted_tokens    = noop_compacted_tokens;
@@ -4647,28 +4649,31 @@ private:
                     const auto active_prefix = llama_kv_compact_get_active_prefix_counts(kv, seq_id);
                     if (active_prefix.compacted_tokens > 0) {
                         // the numbers of the prefix that is there, whatever range this request asks for
+                        slot->update_compaction();
                         send_noop_result(
                             "already_compacted",
                             active_prefix.compacted_tokens,
-                            std::max(active_prefix.compacted_tokens, active_prefix.logical_tokens));
+                            std::max(active_prefix.compacted_tokens, active_prefix.logical_tokens),
+                            slot->prompt.compaction.p0,
+                            slot->prompt.compaction.p1);
                         break;
                     }
 
                     // Short-circuit near-no-op hybrid outcomes.
                     if (!explicit_target && budget.skipped_noop) {
-                        send_noop_result("hybrid_noop", compactable, compactable);
+                        send_noop_result("hybrid_noop", compactable, compactable, cp.p0, live_suffix_pos0);
                         break;
                     }
 
                     const uint32_t target_tokens = budget.effective_target_tokens;
                     if (target_tokens >= compactable) {
-                        send_noop_result(compactable == 0 ? "empty_range" : "target_not_smaller", compactable, compactable);
+                        send_noop_result(compactable == 0 ? "empty_range" : "target_not_smaller", compactable, compactable, cp.p0, live_suffix_pos0);
                         break;
                     }
 
                     // Phase 8: Resolve auto-tuning sentinels based on compression ratio.
                     // The same rule as in llama_kv_cache_compact().
-                    const bool high_compression = cp.ratio >= 10.0f || (explicit_target && compactable / (float) cp.target_tokens >= 10.0f);
+                    const bool high_compression = (explicit_target ? compactable / (float) cp.target_tokens : cp.ratio) >= 10.0f;
                     if (cp.max_queries         == UINT32_MAX) { cp.max_queries         = high_compression ? 512u  : 256u;  }
                     if (cp.nnls_iters          < 0)           { cp.nnls_iters          = high_compression ? 4     : 2;     }
                     if (cp.lambda              < 0.0f)        { cp.lambda              = high_compression ? 1e-5f : 1e-6f; }

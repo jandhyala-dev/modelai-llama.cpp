@@ -45,14 +45,13 @@ The beta term preserves the additive attention correction introduced by Attentio
 Key properties:
 
 - All solver math is fp32.
-- Regularization uses `lambda = 1e-6`, or `1e-5` from a ratio of 10.
 - Beta is stored in compacted-prefix payloads after fitting.
 - The `select` pipeline uses zero beta by design.
 - Beta is a logit added after the softmax scale: `kq_scale * (q . k) + beta`. At runtime it enters through the attention bias, which `build_attn_mha` adds to the KQ mask (after the scale); with ALiBi the mask is multiplied by each head's slope, so beta is divided by that slope when it is materialized. `test-kv-compact-beta-units` checks these units with weight-independent identities.
 
 ### 4. Value Fitting
 
-After beta is fixed, the runtime fits compacted V with a least-squares solve using the selected keys and reference queries. The fitted values are stored per layer and KV head in the compacted-prefix store.
+After beta is fixed, the runtime fits compacted V with a least-squares solve using the selected keys and reference queries. The solve is regularized with `lambda`: `1e-6`, or `1e-5` from a ratio of 10. On macOS a QR solver without regularization comes first, and `lambda` is only used if its result is not finite. The fitted values are stored per layer and KV head in the compacted-prefix store. A head whose values do not fit into the type of the cache keeps the original ones.
 
 ### 5. Compacted Prefix Execution
 
