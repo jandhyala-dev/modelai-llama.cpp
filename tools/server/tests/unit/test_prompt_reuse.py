@@ -4,6 +4,7 @@ tinygemma3 has a sliding window of 4096 tokens. A chat that is shorter has all o
 may be computed again. Before, the server went back to a checkpoint and computed the last reply again with every turn."""
 
 import base64
+import random
 import struct
 import zlib
 
@@ -118,3 +119,38 @@ def test_removed_text_does_not_come_back(model: str):
     actual = complete(start + rest, n_predict=4, n_probs=5, n_cache_reuse=8)
     assert actual["timings"]["cache_n"] <= len(start)
     assert actual["completion_probabilities"] == expected["completion_probabilities"]
+
+
+@pytest.mark.parametrize("n_same,moved,n_cached", [
+    (60,  slice(70,  292), 0),
+    (270, slice(285, 301), 0),
+    (280, slice(290, 306), 279), # this checkpoint is not behind the new place, its last token is computed again
+])
+def test_checkpoint_of_a_text_that_moved(n_same: int, moved: slice, n_cached: int):
+    """With cache reuse, a part of the old text moves to its new place. A checkpoint that was made behind that place holds the tokens
+    that were there before: the model would read them in its sliding window."""
+    global server
+    server.n_slots = 1
+    server.n_ctx = server.n_batch = server.n_ubatch = 1024 # the cache of the window is as large as the other one, else nothing can move
+    server.no_mmproj = True
+    server.cache_ram = 0
+    server.override_kv = "gemma3.attention.sliding_window=int:64"
+    server.start()
+
+    rnd = random.Random(1)
+    text = [rnd.randrange(1000, 8000) for _ in range(1100)]
+
+    prompts = [text[:400]]
+    prompts.append(prompts[-1][:60] + prompts[-1][180:] + text[400:420]) # there is a checkpoint after 280 of the 300 tokens
+    prompts.append(prompts[-1] + text[420:1020])                         # the window is at the end of this text now
+    prompts.append(prompts[-1][:n_same] + prompts[-1][moved] + text[1020:1040])
+
+    for prompt in prompts:
+        res = complete(prompt, n_predict=1, n_cache_reuse=16, n_probs=5)
+    assert res["timings"]["cache_n"] == n_cached
+
+    # the same answer when everything is computed. Not with the tokens before the checkpoint: some of them moved with the second prompt
+    want = complete(prompts[-1], n_predict=1, n_probs=5, cache_prompt=False)
+    probs, probs_want = ([(t["id"], t["logprob"]) for t in r["completion_probabilities"][0]["top_logprobs"]] for r in (res, want))
+    assert [i for i, _ in probs] == [i for i, _ in probs_want]
+    assert [p for _, p in probs] == pytest.approx([p for _, p in probs_want], abs=1e-3 if n_cached == 0 else 0.2)

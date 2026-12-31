@@ -5755,6 +5755,11 @@ private:
                                             slot.mem.seq_rm (slot.id, head_p, head_c);
                                             slot.mem.seq_add(slot.id, head_c, head_c + n_match, kv_shift);
 
+                                            // fork (modelai): the checkpoints behind this place hold the text that was here before
+                                            if (kv_shift != 0) {
+                                                slot.prompt.checkpoints.remove_if([&](const auto & ckpt) { return ckpt->n_tokens > (int64_t) head_p; });
+                                            }
+
                                             for (size_t i = 0; i < n_match; i++) {
                                                 slot.prompt.tokens.set_token(head_p + i, slot.prompt.tokens[head_c + i]);
                                                 n_past++;
