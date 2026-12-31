@@ -10,6 +10,7 @@
 
 #include "json.h"
 
+#include <array>
 #include <chrono>
 #include <functional>
 #include <map>
@@ -500,6 +501,9 @@ class common_chat_session {
     const common_chat_msg & feed(const common_chat_input & chunk);
 
     const common_chat_msg & finish(const common_chat_input & chunk = {});
+
+    // fork (modelai): the messages of the request, see hash_chat_messages() in tools/server/server-common.h. The server sets it
+    std::vector<std::array<uint8_t, 32>> message_hashes;
 
   private:
     common_chat_prompt                  prompt_parts;

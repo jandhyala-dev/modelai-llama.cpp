@@ -702,7 +702,7 @@ def parse_ckpt_appendix(data):
             blobs.append(pos + 8)
             pos += 8 + n
         ckpts.append((start, pos, blobs[0]))
-    assert pos == len(data)
+    assert data[pos:pos + 4] == b"SCHT" and pos == len(data) - 128  # fork (modelai): the conversation of the slot is the last part
     return off, ckpts
 
 

@@ -1417,6 +1417,13 @@ The KV cache keeps its size, and the kept tokens need memory next to it: as much
 
 A compaction does not free positions: the whole conversation still counts against the context size of the slot. It also stops the slot from sharing its prompt while it is busy. Compacted slots that generate at the same time take turns, because a batch can hold the kept tokens of one slot only: two of them run at half the speed.
 
+The kept tokens are for the conversation that was compacted, and for no other. The server compares a request with the last one before the compaction. The request goes on from the kept tokens if
+
+- its messages begin with all messages of that request, in the same order, with the same tools and the same documents (`chat_template_kwargs`). So the next turn goes on, and so does another answer to the last message. The reasoning of older answers and the ids of the tool calls do not count, because clients drop or change them;
+- or its prompt begins with the whole text of that request. This is the rule for `/completion`.
+
+Every other request, for example with a changed message, gets the tokens before `p0` at most and computes the rest of its prompt. With the default `p0` of `0` that is all of it. For chats that share a long system prompt, set `p0` to the number of its tokens: every chat goes on from there. The server cannot tell two chats with the same messages apart, so they are one conversation. A request with `"cache_prompt": false` always computes its whole prompt.
+
 The server needs the option `--endpoint-compact`. A router forwards the request to the server of the model, which needs the option (`llama serve -m model.gguf --endpoint-compact`). `GET /props` shows whether the route is there (`endpoint_compact`), and whether this model and its KV cache can be compacted (`modelai.capabilities.compacted_prefix.available`).
 
 ```sh

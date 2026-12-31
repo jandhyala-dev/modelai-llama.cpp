@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <regex>
 #include <string>
@@ -182,6 +183,11 @@ static void test_server_tokens_get_hash(testing & t) {
         t.assert_true("other last token", a.get_hash() != server_tokens(toks, false).get_hash());
         t.assert_true("prefix", a.get_hash() != server_tokens(make_tokens(199), false).get_hash());
         t.assert_equal("common prefix, other last token", (size_t) 199, a.get_common_prefix(server_tokens(toks, false)));
+
+        // fork (modelai): the first tokens have the hash of a prompt that ends there
+        t.assert_true("start", a.get_hash(199) == server_tokens(make_tokens(199), false).get_hash());
+        t.assert_true("start, all tokens", a.get_hash(200) == a.get_hash() && a.get_hash(1000) == a.get_hash());
+        t.assert_true("start, no tokens", a.get_hash(0) == server_tokens(llama_tokens{}, false).get_hash());
     }
 
     {
@@ -207,7 +213,405 @@ static void test_server_tokens_get_hash(testing & t) {
         t.assert_true("text in place of the image", a.get_hash() != make_mtmd(false, 1).get_hash());
         t.assert_equal("common prefix, image", i_image + n_image, a.get_common_prefix(make_mtmd(true, 2)));
         t.assert_equal("common prefix, text in place of the image", i_image, a.get_common_prefix(make_mtmd(false, 1)));
+
+        // fork (modelai): only the images in the first tokens count
+        t.assert_true("start before the image", a.get_hash(i_image) == make_mtmd(false, 1).get_hash(i_image));
+        t.assert_true("start with the image", a.get_hash(i_image + n_image) == make_mtmd(true, 2).get_hash(i_image + n_image));
+        t.assert_true("start with text in place of the image", a.get_hash(i_image + n_image) != make_mtmd(false, 1).get_hash(i_image + n_image));
     }
+}
+
+//
+// hash_chat_messages, server_prompt_chat, server_prompt_compaction (fork)
+//
+
+static common_chat_msg make_msg(const std::string & role, const std::string & content) {
+    common_chat_msg res;
+    res.role    = role;
+    res.content = content;
+    return res;
+}
+
+static server_message_hashes make_hashes(const std::vector<common_chat_msg> & messages, const std::vector<common_chat_tool> & tools = {}, const std::map<std::string, std::string> & kwargs = {}) {
+    common_chat_templates_inputs inputs;
+    inputs.messages             = messages;
+    inputs.tools                = tools;
+    inputs.chat_template_kwargs = kwargs;
+    return hash_chat_messages(inputs);
+}
+
+static void test_hash_chat_messages(testing & t) {
+    const std::vector<common_chat_msg>  chat  = { make_msg("system", "Be brief."), make_msg("user", "Hello"), make_msg("assistant", "Hi"), make_msg("user", "Bye") };
+    const std::vector<common_chat_tool> tools = { { "add", "adds", "{}", false }, { "sub", "subtracts", "{}", false } };
+
+    t.test("one hash for each message", [&](testing & t) {
+        const auto hashes = make_hashes(chat);
+        t.assert_equal("size", chat.size(), hashes.size());
+        for (size_t n = 0; n <= chat.size(); n++) {
+            const auto part = make_hashes({ chat.begin(), chat.begin() + n });
+            t.assert_equal("the first messages, size", n == 3 ? 2 : n, part.size()); // the third one is an answer
+            t.assert_true("the first messages", std::equal(part.begin(), part.end(), hashes.begin()));
+        }
+
+        auto longer = chat;
+        longer.push_back(make_msg("assistant", "See you"));
+        longer.push_back(make_msg("assistant", "soon"));
+        t.assert_true("the answers at the end do not count", make_hashes(longer) == hashes);
+        longer.push_back(make_msg("user", "When?"));
+        t.assert_equal("they count when the chat goes on, size", (size_t) 7, make_hashes(longer).size());
+        t.assert_true("only an answer", make_hashes({ make_msg("assistant", "Hi") }).empty());
+    });
+
+    t.test("what counts", [&](testing & t) {
+        const auto is_same = [&](const std::vector<common_chat_msg> & a, const std::vector<common_chat_msg> & b) {
+            return make_hashes(a) == make_hashes(b);
+        };
+        const auto changed = [&](size_t i, const std::function<void(common_chat_msg &)> & change) {
+            auto res = chat;
+            change(res[i]);
+            return res;
+        };
+
+        t.assert_true("role",              !is_same(chat, changed(0, [](auto & msg) { msg.role = "user"; })));
+        t.assert_true("content",           !is_same(chat, changed(1, [](auto & msg) { msg.content = "hello"; })));
+        t.assert_true("an older answer",   !is_same(chat, changed(2, [](auto & msg) { msg.content = "Ho"; })));
+        t.assert_true("tool name",         !is_same(chat, changed(1, [](auto & msg) { msg.tool_name = "add"; })));
+        t.assert_true("tool call",         !is_same(chat, changed(2, [](auto & msg) { msg.tool_calls = { { "add", "{}", "1" } }; })));
+        t.assert_true("without a message", !is_same(chat, { chat[0], chat[1], chat[3] }));
+        t.assert_true("other order",       !is_same({ chat[1], chat[3] }, { chat[3], chat[1] }));
+        t.assert_true("one message, two",  !is_same({ make_msg("user", "ab") }, { make_msg("user", "a"), make_msg("user", "b") }));
+
+        t.assert_true("reasoning",         is_same(chat, changed(2, [](auto & msg) { msg.reasoning_content = "A greeting."; })));
+        t.assert_true("tool call id",      is_same(chat, changed(1, [](auto & msg) { msg.tool_call_id = "1"; })));
+        t.assert_true("other fields",      is_same(chat, changed(1, [](auto & msg) { msg.extra_json = "{\"a\":1}"; })));
+
+        const auto with_call = [&](const std::string & name, const std::string & args, const std::string & id) {
+            return changed(2, [&](auto & msg) { msg.tool_calls = { { "add", "{}", "1" }, { name, args, id } }; });
+        };
+        t.assert_true("tool call, name",      !is_same(with_call("sub", "{}", "2"), with_call("add", "{}", "2")));
+        t.assert_true("tool call, arguments", !is_same(with_call("sub", "{}", "2"), with_call("sub", "[]", "2")));
+        t.assert_true("tool call, its id",    is_same(with_call("sub", "{}", "2"), with_call("sub", "{}", "3")));
+
+        const auto with_parts = [&](const std::vector<common_chat_msg_content_part> & parts) {
+            return changed(1, [&](auto & msg) { msg.content.clear(); msg.content_parts = parts; });
+        };
+        t.assert_true("one text part is the same as its text", is_same(chat, with_parts({ { "text", "Hello", "" } })));
+        t.assert_true("two text parts",    !is_same(chat, with_parts({ { "text", "Hel", "" }, { "text", "lo", "" } })));
+        t.assert_true("the kind of part",  !is_same(chat, with_parts({ { "media_marker", "Hello", "" } })));
+        t.assert_true("the name of a part", !is_same(with_parts({ { "tool_reference", "", "add" } }), with_parts({ { "tool_reference", "", "sub" } })));
+
+        // each part of the data has its size: the same letters in other places are something else
+        t.assert_true("letters move between two messages", !is_same({ make_msg("user", "ab"), make_msg("user", "c") }, { make_msg("user", "a"), make_msg("user", "bc") }));
+        t.assert_true("letters move between two fields", !is_same(with_call("sub", "2", ""), with_call("sub2", "", "")));
+    });
+
+    t.test("tools", [&](testing & t) {
+        const auto hashes = make_hashes(chat, tools);
+        const auto is_same = [&](const std::vector<common_chat_tool> & other) {
+            return make_hashes(chat, other) == hashes;
+        };
+        t.assert_true("the same tools", is_same(tools));
+        t.assert_true("no tools",       !is_same({}));
+        t.assert_true("one of them",    !is_same({ tools[0] }));
+        t.assert_true("other order",    !is_same({ tools[1], tools[0] }));
+        t.assert_true("name",           !is_same({ tools[0], { "div", "subtracts", "{}", false } }));
+        t.assert_true("description",    !is_same({ tools[0], { "sub", "takes away", "{}", false } }));
+        t.assert_true("parameters",     !is_same({ tools[0], { "sub", "subtracts", "{\"a\":1}", false } }));
+        t.assert_true("loaded later",   !is_same({ tools[0], { "sub", "subtracts", "{}", true } }));
+        t.assert_true("a tool is no message", make_hashes({}, tools).empty());
+    });
+
+    t.test("values for the template", [&](testing & t) {
+        const auto is_same = [&](const std::map<std::string, std::string> & a, const std::map<std::string, std::string> & b) {
+            return make_hashes(chat, {}, a) == make_hashes(chat, {}, b);
+        };
+        t.assert_true("switches",          is_same({}, { { "enable_thinking", "false" }, { "reasoning_effort", "\"high\"" }, { "n", "2" }, { "x", "null" } }));
+        t.assert_true("the same documents", is_same({ { "documents", "[1]" } }, { { "documents", "[1]" }, { "enable_thinking", "true" } }));
+        t.assert_true("documents",         !is_same({}, { { "documents", "[1]" } }));
+        t.assert_true("other documents",   !is_same({ { "documents", "[1]" } }, { { "documents", "[2]" } }));
+        t.assert_true("other name",        !is_same({ { "documents", "[1]" } }, { { "files", "[1]" } }));
+        t.assert_true("an object",         !is_same({ { "user", "{\"a\":1}" } }, { { "user", "{\"a\":2}" } }));
+        t.assert_true("one more list",     !is_same({ { "a", "[1]" } }, { { "a", "[1]" }, { "b", "[1]" } }));
+        t.assert_true("a list is no message", make_hashes({}, {}, { { "documents", "[1]" } }).empty());
+        t.assert_true("a list is no tool",  make_hashes(chat, { { "a", "", "", false } }) != make_hashes(chat, {}, { { "a", "[]" } }));
+    });
+}
+
+// a chat request as the server gets it: a text with one token for each letter, and the hashes of the messages. As with the templates of
+// many models, a prompt ends with the start of the reasoning, and the older answers have none
+struct test_chat {
+    server_tokens         tokens;
+    server_message_hashes hashes;
+
+    test_chat(const std::vector<common_chat_msg> & messages) : tokens(llama_tokens{ 1 }, false), hashes(make_hashes(messages)) {
+        for (const auto & msg : messages) {
+            add(msg.role[0], msg.content);
+            tokens.push_back(2);
+        }
+        add('a', "<think>");
+    }
+
+    void add(llama_token mark, const std::string & text) {
+        tokens.push_back(1000 + mark);
+        for (const char c : text) {
+            tokens.push_back(c);
+        }
+    }
+};
+
+static void test_server_prompt_chat(testing & t) {
+    const auto system = [](const std::string & x) { return make_msg("system",    x); };
+    const auto user   = [](const std::string & x) { return make_msg("user",      x); };
+    const auto answer = [](const std::string & x) { return make_msg("assistant", x); };
+
+    t.test("messages", [&](testing & t) {
+        const test_chat cur({ system("S"), user("one"), answer("A"), user("two") });
+        const server_prompt_chat chat(nullptr, cur.tokens, cur.hashes);
+
+        const auto is_continued_by = [&](const std::vector<common_chat_msg> & messages) {
+            const test_chat next(messages);
+            return chat.is_continued_by(next.tokens, next.hashes);
+        };
+
+        t.assert_true("the same request",         is_continued_by({ system("S"), user("one"), answer("A"), user("two") }));
+        t.assert_true("next turn",                is_continued_by({ system("S"), user("one"), answer("A"), user("two"), answer("B"), user("three") }));
+        t.assert_true("the start of an answer",   is_continued_by({ system("S"), user("one"), answer("A"), user("two"), answer("B") }));
+
+        t.assert_true("another last message",     !is_continued_by({ system("S"), user("one"), answer("A"), user("twO") }));
+        t.assert_true("a longer last message",    !is_continued_by({ system("S"), user("one"), answer("A"), user("two!") }));
+        t.assert_true("a shorter last message",   !is_continued_by({ system("S"), user("one"), answer("A"), user("tw") }));
+        t.assert_true("another first message",    !is_continued_by({ system("S"), user("One"), answer("A"), user("two") }));
+        t.assert_true("another first answer",     !is_continued_by({ system("S"), user("one"), answer("C"), user("two") }));
+        t.assert_true("without the last message", !is_continued_by({ system("S"), user("one") }));
+        t.assert_true("one more message before",  !is_continued_by({ system("S"), user("one"), answer("A"), user("x"), answer("B"), user("two") }));
+        t.assert_true("without the first one",    !is_continued_by({ system("S"), user("two") }));
+        t.assert_true("another system prompt",    !is_continued_by({ system("T"), user("one"), answer("A"), user("two") }));
+        t.assert_true("without a system prompt",  !is_continued_by({ user("one"), answer("A"), user("two") }));
+
+        // the text of the next turn does not begin with the whole prompt, so only the messages can tell
+        const test_chat next({ system("S"), user("one"), answer("A"), user("two"), answer("B"), user("three") });
+        t.assert_true("next turn, only its text", !chat.is_continued_by(next.tokens, {}));
+        t.assert_true("the same request, only its text", chat.is_continued_by(cur.tokens, {}));
+
+        // a system prompt alone was compacted for all chats that begin with it
+        const test_chat first({ system("S") });
+        t.assert_true("only a system prompt", server_prompt_chat(nullptr, first.tokens, first.hashes).is_continued_by(next.tokens, next.hashes));
+    });
+
+    t.test("text", [&](testing & t) {
+        // shorter and longer than the tail, which is compared by its characters
+        for (const size_t n : { 1, 7, 8, 9, 30 }) {
+            llama_tokens toks(n);
+            for (size_t i = 0; i < n; i++) {
+                toks[i] = 100 + (llama_token) i;
+            }
+            const std::string name = std::to_string(n) + " tokens, ";
+            const server_prompt_chat chat(nullptr, server_tokens(toks, false));
+            const auto is_continued_by = [&](const llama_tokens & x) {
+                return chat.is_continued_by(server_tokens(x, false), {});
+            };
+
+            t.assert_true(name + "the same text", is_continued_by(toks));
+            t.assert_true(name + "no text", !is_continued_by({}));
+
+            auto longer = toks;
+            longer.push_back(50);
+            t.assert_true(name + "more text", is_continued_by(longer));
+            t.assert_true(name + "less text", !is_continued_by({ toks.begin(), toks.end() - 1 }));
+
+            for (size_t i = 0; i < n; i++) {
+                auto other = longer;
+                other[i] = 60;
+                t.assert_true(name + "another text at " + std::to_string(i), !is_continued_by(other));
+            }
+        }
+    });
+
+    t.test("not known", [&](testing & t) {
+        const test_chat cur({ user("one") });
+        const server_prompt_chat none;
+        t.assert_true("empty", none.empty());
+        t.assert_true("nothing goes on with it", !none.is_continued_by(cur.tokens, cur.hashes) && !none.is_continued_by(server_tokens(llama_tokens{}, false), {}));
+        t.assert_true("empty prompt", server_prompt_chat(nullptr, server_tokens(llama_tokens{}, false)).empty());
+    });
+}
+
+static server_prompt_compaction make_compaction(uint64_t id, llama_pos p0, llama_pos p1, const server_tokens & tokens, const server_message_hashes & hashes = {}) {
+    server_prompt_compaction res;
+    res.id   = id;
+    res.p0   = p0;
+    res.p1   = p1;
+    res.chat = server_prompt_chat(nullptr, tokens, hashes);
+    return res;
+}
+
+static void test_server_prompt_compaction(testing & t) {
+    const test_chat cur ({ make_msg("system", "S"), make_msg("user", "one"), make_msg("assistant", "A"), make_msg("user", "two") });
+    const test_chat next({ make_msg("system", "S"), make_msg("user", "one"), make_msg("assistant", "A"), make_msg("user", "two"), make_msg("assistant", "B"), make_msg("user", "x") });
+
+    t.test("serialize", [&](testing & t) {
+        const auto deserialize = [](const std::vector<char> & bytes) { return server_prompt_compaction::deserialize(bytes, nullptr); };
+
+        const auto data = make_compaction(7, 4, 12, cur.tokens, cur.hashes).serialize();
+        const auto res  = deserialize(data);
+        t.assert_true("active", res.active());
+        t.assert_equal("id is not valid in another process", (uint64_t) 0, res.id);
+        t.assert_equal("p0", 4,  res.p0);
+        t.assert_equal("p1", 12, res.p1);
+        t.assert_equal("messages", (size_t) 4, (size_t) res.chat.n_messages);
+        t.assert_equal("tokens", cur.tokens.size(), (size_t) res.chat.n_tokens);
+        t.assert_true("same bytes", res.serialize() == data);
+        t.assert_equal("size", (size_t) 112, data.size());
+        t.assert_true("goes on with its messages", res.chat.is_continued_by(next.tokens, next.hashes));
+        t.assert_true("goes on with its text", res.chat.is_continued_by(cur.tokens, {}) && !res.chat.is_continued_by(next.tokens, {}));
+
+        // a slot that is not compacted names its conversation too
+        server_prompt_compaction none;
+        none.chat = server_prompt_chat(nullptr, cur.tokens, cur.hashes);
+        const auto known = deserialize(none.serialize());
+        t.assert_true("not compacted", !known.active() && known.p0 == -1 && known.p1 == -1 && known.chat.is_continued_by(next.tokens, next.hashes));
+
+        const auto throws = [&](const std::vector<char> & bytes) {
+            try {
+                deserialize(bytes);
+            } catch (const std::exception &) {
+                return true;
+            }
+            return false;
+        };
+
+        auto longer = data;
+        longer.push_back(0);
+        t.assert_true("one byte too much", throws(longer));
+        t.assert_true("one byte too few", throws({ data.begin(), data.end() - 1 }));
+        t.assert_true("no bytes", throws({}));
+        t.assert_true("the range ends before its start", throws(make_compaction(0, 5, 4, cur.tokens).serialize()));
+        t.assert_true("negative start", throws(make_compaction(0, -2, 4, cur.tokens).serialize()));
+        t.assert_true("no conversation", throws(server_prompt_compaction().serialize()));
+    });
+
+    t.test("is_same", [&](testing & t) {
+        const server_prompt_compaction none;
+        const auto a = make_compaction(1, 0, 10, cur.tokens);
+
+        t.assert_true("both complete", none.is_same(none));
+        t.assert_true("the same tokens", a.is_same(make_compaction(1, 0, 10, cur.tokens)));
+        t.assert_true("compacted and complete", !a.is_same(none) && !none.is_same(a));
+        t.assert_true("another compaction", !a.is_same(make_compaction(2, 0, 10, cur.tokens)));
+        t.assert_true("another range", !a.is_same(make_compaction(1, 0, 9, cur.tokens)) && !a.is_same(make_compaction(1, 1, 10, cur.tokens)));
+        t.assert_true("from two files", !make_compaction(0, 0, 10, cur.tokens).is_same(make_compaction(0, 0, 10, cur.tokens)));
+    });
+
+    t.test("what a prompt can use", [&](testing & t) {
+        server_prompt prompt;
+        prompt.tokens = server_tokens(llama_tokens{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, false);
+
+        const server_tokens next (llama_tokens{ 1, 2, 3, 4, 5, 6, 7, 8, 20, 21 }, false);
+        const server_tokens other(llama_tokens{ 1, 2, 3, 4, 5, 20, 21 }, false);
+        const server_tokens far  (llama_tokens{ 1, 2, 20 }, false);
+
+        t.assert_equal("complete, n_complete", 9, prompt.get_n_complete());
+        t.assert_equal("complete, next turn", 8, prompt.get_usable_prefix(next, {}));
+        t.assert_equal("complete, other prompt", 5, prompt.get_usable_prefix(other, {}));
+        t.assert_true("complete, for every prompt", prompt.is_continued_by(other, {}));
+
+        // the request had 7 tokens, the other two were generated
+        prompt.compaction = make_compaction(1, 3, 8, server_tokens(llama_tokens{ 1, 2, 3, 4, 5, 6, 7 }, false));
+        t.assert_equal("compacted, n_complete", 3, prompt.get_n_complete());
+        t.assert_equal("compacted, next turn", 8, prompt.get_usable_prefix(next, {}));
+        t.assert_equal("compacted, other prompt", 3, prompt.get_usable_prefix(other, {}));
+        t.assert_equal("compacted, a prompt that parts before the range", 2, prompt.get_usable_prefix(far, {}));
+        t.assert_true("compacted, only for its conversation", prompt.is_continued_by(next, {}) && !prompt.is_continued_by(other, {}));
+
+        prompt.compaction.p0 = 0;
+        t.assert_equal("compacted from the start, n_complete", 0, prompt.get_n_complete());
+        t.assert_equal("compacted from the start, other prompt", 0, prompt.get_usable_prefix(other, {}));
+
+        prompt.chat = prompt.compaction.chat;
+        const auto copy = prompt.clone();
+        t.assert_true("clone", copy.compaction.is_same(prompt.compaction) && copy.is_continued_by(next, {}) && !copy.chat.empty());
+        prompt.clear();
+        t.assert_true("clear", !prompt.compaction.active() && prompt.compaction.chat.empty() && prompt.chat.empty());
+    });
+}
+
+//
+// server_prompt_cache (fork)
+//
+
+// a prompt of n_same tokens that all prompts have, and own ones
+static server_tokens make_cache_tokens(size_t n_same, size_t n, llama_token seed) {
+    llama_tokens res(n);
+    for (size_t i = 0; i < n; i++) {
+        res[i] = i < n_same ? (llama_token) (10 + i) : (llama_token) (seed + i);
+    }
+    return server_tokens(res, false);
+}
+
+static void test_server_prompt_cache_compacted(testing & t) {
+    const int n_ctx = 4096;
+
+    server_prompt chat;
+    chat.tokens = make_cache_tokens(300, 400, 1000);
+    server_prompt compacted = chat.clone();
+    compacted.compaction = make_compaction(1, 0, 350, chat.tokens);
+
+    server_prompt empty;
+    server_tokens next = make_cache_tokens(300, 400, 1000);
+    for (int i = 0; i < 20; i++) {
+        next.push_back(5000 + i);
+    }
+    const auto other = make_cache_tokens(300, 400, 2000);
+
+    t.test("only for its conversation", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+        t.assert_true("save", cache.alloc(compacted, 100, 0) != nullptr);
+        t.assert_true("next turn", cache.has_better(empty, next, {}, n_ctx, {}));
+        t.assert_true("another conversation", !cache.has_better(empty, other, {}, n_ctx, {}));
+
+        server_prompt_cache cache_complete(0, 0);
+        t.assert_true("complete, save", cache_complete.alloc(chat, 100, 0) != nullptr);
+        t.assert_true("complete, another conversation", cache_complete.has_better(empty, other, {}, n_ctx, {}));
+        // the slot has the start of the prompt, but its compacted tokens are not for this conversation
+        t.assert_true("complete, better than a compacted slot", cache_complete.has_better(compacted, other, {}, n_ctx, {}));
+        t.assert_true("complete, not better than the same complete slot", !cache_complete.has_better(chat, other, {}, n_ctx, {}));
+    });
+
+    t.test("the messages decide", [&](testing & t) {
+        const auto first = make_msg("user", std::string(200, 'x'));
+        const test_chat cur ({ first, make_msg("assistant", "A"), make_msg("user", "two") });
+        const test_chat turn({ first, make_msg("assistant", "A"), make_msg("user", "two"), make_msg("assistant", "B"), make_msg("user", "three") });
+        const test_chat fork({ first, make_msg("assistant", "A"), make_msg("user", "2") });
+
+        server_prompt prompt;
+        prompt.tokens     = cur.tokens.clone();
+        prompt.compaction = make_compaction(1, 0, 200, cur.tokens, cur.hashes);
+
+        server_prompt_cache cache(0, 0);
+        t.assert_true("save", cache.alloc(prompt, 100, 0) != nullptr);
+        t.assert_true("next turn", cache.has_better(empty, turn.tokens, {}, n_ctx, turn.hashes));
+        t.assert_true("next turn, messages not known", !cache.has_better(empty, turn.tokens, {}, n_ctx, {}));
+        t.assert_true("another second message", !cache.has_better(empty, fork.tokens, {}, n_ctx, fork.hashes));
+        // the slot has the same tokens for the next turn as the cache
+        t.assert_true("next turn, already in the slot", !cache.has_better(prompt, turn.tokens, {}, n_ctx, turn.hashes));
+    });
+
+    t.test("compacted and complete states of the same text", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+        t.assert_true("save complete", cache.alloc(chat, 100, 0) != nullptr);
+        t.assert_true("save complete again", cache.alloc(chat, 100, 0) == nullptr);
+        t.assert_true("save compacted", cache.alloc(compacted, 100, 0) != nullptr);
+        t.assert_true("the newest state stays", cache.states.size() == 1 && cache.states.front().prompt.compaction.active());
+        t.assert_true("save compacted again", cache.alloc(compacted, 100, 0) == nullptr);
+
+        server_prompt second = chat.clone();
+        second.compaction = make_compaction(2, 0, 380, chat.tokens);
+        t.assert_true("save after another compaction", cache.alloc(second, 100, 0) != nullptr);
+        t.assert_true("the newest compaction stays", cache.states.size() == 1 && cache.states.front().prompt.compaction.id == 2);
+
+        t.assert_true("save complete after compacted", cache.alloc(chat, 100, 0) != nullptr);
+        t.assert_true("the complete state stays", cache.states.size() == 1 && !cache.states.front().prompt.compaction.active());
+    });
 }
 
 //
@@ -564,6 +968,183 @@ static void test_server_prompt_cache_disk(testing & t) {
     fs::remove_all(dir);
 }
 
+// fork (modelai): a compacted state is only for the conversation that was compacted
+static void test_server_prompt_cache_disk_compacted(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir = fs::temp_directory_path() / ("test-server-cache-disk-compacted-" + std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+
+    const std::string compat = "0123456789abcdef";
+    const size_t      n_max  = 100000;
+
+    const auto complete = make_cache_state(138, 1, 1000);
+    auto compacted = make_cache_state(138, 1, 400);
+    compacted.data.main.assign(400, 9);
+    compacted.prompt.compaction = make_compaction(5, 3, 120, complete.prompt.tokens);
+
+    auto next = complete.prompt.tokens.clone();
+    next.push_back(3);
+    const auto other = make_cache_state(138, 2, 10).prompt.tokens.clone(); // all tokens but the last one are the same
+
+    const auto read_version = [&](const std::string & name) {
+        uint32_t res[2] = {};
+        std::ifstream(dir / name, std::ios::binary).read((char *) res, sizeof(res));
+        return res[1];
+    };
+
+    t.test("only for its conversation", [&](testing & t) {
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_true("save", disk.save(compacted));
+        t.assert_equal("size", (size_t) fs::file_size(dir / disk.get_entries().front().name), disk.size());
+
+        // the same process, and one that reads the directory
+        for (int i = 0; i < 2; i++) {
+            const std::string when = i == 0 ? "" : ", after a restart";
+            server_prompt_cache_disk restarted(dir.string(), compat, 0, false);
+            auto & cur = i == 0 ? disk : restarted;
+
+            server_prompt_cache_state loaded;
+            t.assert_true("another conversation" + when, !cur.has_better(other, 0, n_max, -1.0f) && !cur.load(other, 0, n_max, loaded));
+            t.assert_equal("the file stays" + when, (size_t) 1, cur.get_entries().size());
+            t.assert_true("next turn" + when, cur.has_better(next, 0, n_max, -1.0f) && cur.load(next, 0, n_max, loaded));
+            t.assert_true("state" + when, loaded.data.main == compacted.data.main && loaded.data.drft == compacted.data.drft);
+            t.assert_equal("checkpoints" + when, (size_t) 1, loaded.prompt.checkpoints.size());
+            t.assert_equal("p0" + when, 3,   loaded.prompt.compaction.p0);
+            t.assert_equal("p1" + when, 120, loaded.prompt.compaction.p1);
+            t.assert_true("only its conversation goes on" + when, loaded.prompt.is_continued_by(next, {}) && !loaded.prompt.is_continued_by(other, {}));
+        }
+    });
+
+    t.test("the messages decide", [&](testing & t) {
+        const fs::path dir_chat = dir / "chat";
+        fs::create_directories(dir_chat);
+        server_prompt_cache_disk disk(dir_chat.string(), compat, 0, false);
+
+        const auto first = make_msg("user", std::string(200, 'x'));
+        const test_chat cur ({ first, make_msg("assistant", "A"), make_msg("user", "two") });
+        const test_chat turn({ first, make_msg("assistant", "A"), make_msg("user", "two"), make_msg("assistant", "B"), make_msg("user", "three") });
+        const test_chat fork({ first, make_msg("assistant", "A"), make_msg("user", "2") });
+
+        server_prompt_cache_state state;
+        state.prompt.tokens     = cur.tokens.clone();
+        state.prompt.compaction = make_compaction(1, 0, 200, cur.tokens, cur.hashes);
+        state.data.main         = { 1, 2, 3 };
+        t.assert_true("save", disk.save(state));
+
+        server_prompt_cache_state loaded;
+        t.assert_true("another second message", !disk.has_better(fork.tokens, 0, n_max, -1.0f, fork.hashes) && !disk.load(fork.tokens, 0, n_max, loaded, -1.0f, fork.hashes));
+        t.assert_true("next turn, messages not known", !disk.has_better(turn.tokens, 0, n_max, -1.0f) && !disk.load(turn.tokens, 0, n_max, loaded));
+        t.assert_true("next turn", disk.has_better(turn.tokens, 0, n_max, -1.0f, turn.hashes) && disk.load(turn.tokens, 0, n_max, loaded, -1.0f, turn.hashes));
+        t.assert_true("next turn, loaded", loaded.prompt.is_continued_by(turn.tokens, turn.hashes) && !loaded.prompt.is_continued_by(fork.tokens, fork.hashes));
+
+        // the server asks its cache, which asks the disk
+        server_prompt_cache cache(0, 0);
+        cache.disk = std::make_unique<server_prompt_cache_disk>(dir_chat.string(), compat, 0, false);
+        t.assert_true("through the cache, messages not known", !cache.has_better({}, turn.tokens, {}, n_max, {}));
+        t.assert_true("through the cache, next turn", cache.has_better({}, turn.tokens, {}, n_max, turn.hashes));
+    });
+
+    t.test("another server replaces the state", [&](testing & t) {
+        const fs::path dir_two = dir / "two";
+        fs::create_directories(dir_two);
+
+        // the same text and size, compacted for two conversations
+        const auto hashes_a = make_hashes({ make_msg("user", "a") });
+        const auto hashes_b = make_hashes({ make_msg("user", "b") });
+        const auto make_state = [&](const server_message_hashes & hashes) {
+            auto res = make_cache_state(138, 1, 400);
+            res.prompt.compaction = make_compaction(5, 3, 130, server_tokens(llama_tokens{ 1 }, false), hashes);
+            return res;
+        };
+
+        server_prompt_cache_disk disk_a(dir_two.string(), compat, 0, false);
+        t.assert_true("save", disk_a.save(make_state(hashes_a)));
+        const size_t size = disk_a.size();
+
+        server_prompt_cache_disk disk_b(dir_two.string(), compat, 0, false);
+        t.assert_true("save, the other server", disk_b.save(make_state(hashes_b)));
+        t.assert_true("one file of the same size", disk_b.get_entries().size() == 1 && disk_b.size() == size);
+
+        server_prompt_cache_state loaded;
+        t.assert_true("not there any more", !disk_a.load(next, 0, n_max, loaded, -1.0f, hashes_a));
+        t.assert_true("the new one", disk_a.load(next, 0, n_max, loaded, -1.0f, hashes_b));
+    });
+
+    t.test("compacted and complete states of the same text", [&](testing & t) {
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        const std::string name = disk.get_entries().front().name;
+        t.assert_equal("version of a compacted state", (1u << 31) | 2u, read_version(name));
+
+        const auto check = [&](const std::string & what, const server_prompt_cache_state & state) {
+            t.assert_true(what + ", save", disk.save(state));
+            t.assert_equal(what + ", one file", (size_t) 1, disk.get_entries().size());
+            t.assert_equal(what + ", size", (size_t) fs::file_size(dir / name), disk.size());
+            server_prompt_cache_state loaded;
+            t.assert_true(what + ", load", disk.load(next, 0, n_max, loaded));
+            t.assert_true(what + ", the newest state", loaded.data.main == state.data.main);
+            t.assert_true(what + ", compacted", loaded.prompt.compaction.active() == state.prompt.compaction.active());
+        };
+
+        check("complete after compacted", complete);
+        // the file is the same as before the compacted states had one of their own
+        t.assert_equal("version of a complete state", 2u, read_version(name));
+        const uintmax_t size_complete = 56 + complete.prompt.tokens.serialize().size() + 1000 + 3 + 40 + 5;
+        t.assert_equal("size of a complete state", size_complete, fs::file_size(dir / name));
+        server_prompt_cache_state loaded;
+        t.assert_true("complete, another conversation", disk.load(other, 0, n_max, loaded));
+
+        check("compacted after complete", compacted);
+        t.assert_equal("size of a compacted state", size_complete - 600 + server_prompt_compaction::N_BYTES, fs::file_size(dir / name));
+
+        auto again = make_cache_state(138, 1, 300);
+        again.data.main.assign(300, 8);
+        again.prompt.compaction = make_compaction(6, 3, 130, complete.prompt.tokens);
+        check("compacted again", again);
+        t.assert_true("compacted again, another conversation", !disk.load(other, 0, n_max, loaded));
+    });
+
+    t.test("a broken file", [&](testing & t) {
+        const size_t size_tokens = complete.prompt.tokens.serialize().size();
+        const size_t size_chat   = server_prompt_compaction::N_BYTES;
+
+        const auto is_rejected = [&](const std::string & what, size_t pos, const std::vector<char> & bytes) {
+            std::string name;
+            {
+                server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+                t.assert_true(what + ", save", disk.save(compacted));
+                name = disk.get_entries().back().name;
+            }
+            {
+                std::fstream file(dir / name, std::ios::binary | std::ios::in | std::ios::out);
+                file.seekp(pos);
+                file.write(bytes.data(), bytes.size());
+            }
+            server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+            t.assert_true(what + ", removed", disk.get_entries().empty() && !fs::exists(dir / name));
+        };
+
+        const auto bytes_of = [](auto value) {
+            return std::vector<char>((const char *) &value, (const char *) &value + sizeof(value));
+        };
+
+        const size_t pos_chat = 56 + size_tokens;
+        is_rejected("negative start",        pos_chat,                          bytes_of((llama_pos) -1));
+        is_rejected("empty range",           pos_chat + sizeof(llama_pos),      bytes_of((llama_pos) 3));
+        is_rejected("range without an end",  pos_chat + sizeof(llama_pos),      bytes_of((llama_pos) -5));
+        is_rejected("no text",               pos_chat + 2 * sizeof(llama_pos) + sizeof(uint32_t) + 32, bytes_of((uint32_t) 0));
+        // one byte of the state counts as a part of the conversation, and the other way round
+        const size_t pos_size_main = 2 * sizeof(uint32_t) + 3 * sizeof(uint64_t);
+        is_rejected("the state is shorter",  pos_size_main, bytes_of((uint64_t) 399));
+        is_rejected("the state is longer",   pos_size_main, bytes_of((uint64_t) 401));
+        is_rejected("no conversation",       pos_size_main, bytes_of((uint64_t) (400 + size_chat)));
+        is_rejected("another version",       sizeof(uint32_t), bytes_of((uint32_t) ((1u << 31) | 3u)));
+        is_rejected("a complete state",      sizeof(uint32_t), bytes_of((uint32_t) 2));
+    });
+
+    fs::remove_all(dir);
+}
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -754,9 +1335,107 @@ static void test_server_slot_sched_save(testing & t) {
     t.assert_true("no message spans", !is_saved(600, 900));
 }
 
+// fork (modelai): the choice of a slot when one of them is compacted
+static void test_server_slot_sched_compacted(testing & t) {
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.1f;
+    sched.n_save_min = 64;
+
+    server_prompt_cache cache(0, 0);
+
+    // both have the first 600 tokens of the request, the compacted one has 100 more
+    server_prompt complete;
+    complete.tokens = make_cache_tokens(600, 1000, 5000);
+    server_prompt compacted;
+    compacted.tokens     = make_cache_tokens(700, 1000, 6000);
+    compacted.compaction = make_compaction(1, 0, 900, compacted.tokens);
+
+    server_slot_info slot0;
+    slot0.id          = 0;
+    slot0.prompt      = &compacted;
+    slot0.t_last_used = 1;
+    server_slot_info slot1;
+    slot1.id          = 1;
+    slot1.prompt      = &complete;
+    slot1.t_last_used = 2;
+
+    const auto select = [&](const std::vector<server_slot_info> & slots, const server_tokens & tokens) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = tokens.clone();
+        return sched.select(slots, task, {}, &cache);
+    };
+
+    const auto other = make_cache_tokens(700, 900, 7000);
+    t.assert_equal("another conversation goes to the complete slot", 1, select({ slot0, slot1 }, other).id_slot);
+
+    auto next = compacted.tokens.clone();
+    next.push_back(8000);
+    auto plan = select({ slot0, slot1 }, next);
+    t.assert_equal("the next turn goes to its slot", 0, plan.id_slot);
+    t.assert_true("the next turn, nothing to save", !plan.update_cache);
+
+    // the request has the messages of the compacted conversation, but not its text
+    {
+        const auto hashes = make_hashes({ make_msg("user", "Hello") });
+        const auto chat   = compacted.compaction.chat;
+        compacted.compaction.chat = server_prompt_chat(nullptr, compacted.tokens, hashes);
+
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = other.clone();
+        t.assert_equal("messages not known", 1, sched.select({ slot0, slot1 }, task, {}, &cache).id_slot);
+        task.params.message_hashes = hashes;
+        t.assert_equal("the same messages", 0, sched.select({ slot0, slot1 }, task, {}, &cache).id_slot);
+
+        compacted.compaction.chat = chat;
+    }
+
+    // the same conversation in the cache: the slot has a shorter start of the request, and nothing that has to be saved
+    {
+        const auto hashes = make_hashes({ make_msg("user", "Hello") });
+
+        server_prompt saved;
+        saved.tokens     = compacted.tokens.clone();
+        saved.compaction = make_compaction(1, 0, 900, saved.tokens, hashes);
+        server_prompt_cache cache_saved(0, 0);
+        t.assert_true("in the cache, save", cache_saved.alloc(saved, 100, 0) != nullptr);
+
+        server_prompt start;
+        start.tokens = make_cache_tokens(300, 500, 8000);
+        server_slot_info slot;
+        slot.id     = 0;
+        slot.prompt = &start;
+
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = other.clone();
+        t.assert_true("in the cache, messages not known", !sched.select({ slot }, task, {}, &cache_saved).update_cache);
+        task.params.message_hashes = hashes;
+        t.assert_true("in the cache, the same messages", sched.select({ slot }, task, {}, &cache_saved).update_cache);
+    }
+
+    // without the rule the request would take 700 of the 1000 tokens, and the compacted conversation would be lost
+    plan = select({ slot0 }, other);
+    t.assert_equal("only a compacted slot", 0, plan.id_slot);
+    t.assert_true("only a compacted slot, its conversation is saved", plan.update_cache);
+
+    compacted.compaction.p0 = 650;
+    t.assert_equal("650 complete tokens are more than 600", 0, select({ slot0, slot1 }, other).id_slot);
+    compacted.compaction.p0 = 550;
+    t.assert_equal("550 complete tokens are less than 600", 1, select({ slot0, slot1 }, other).id_slot);
+
+    // the task asks for the slot
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.tokens  = other.clone();
+    task.id_slot = 0;
+    compacted.compaction.p0 = 0;
+    plan = sched.select({ slot0, slot1 }, task, {}, &cache);
+    t.assert_equal("the slot of the task", 0, plan.id_slot);
+    t.assert_true("the slot of the task, its conversation is saved", plan.update_cache);
+}
+
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
     t.test("save", test_server_slot_sched_save);
+    t.test("compacted", test_server_slot_sched_compacted);
 }
 
 //
@@ -1958,6 +2637,11 @@ int main(int argc, char ** argv) {
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
+    t.test("hash_chat_messages",              test_hash_chat_messages);
+    t.test("server_prompt_chat",              test_server_prompt_chat);
+    t.test("server_prompt_compaction",        test_server_prompt_compaction);
+    t.test("server_prompt_cache_compacted",   test_server_prompt_cache_compacted);
+    t.test("server_prompt_cache_disk_compacted", test_server_prompt_cache_disk_compacted);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);
     t.test("json_helpers",                    test_json_helpers);

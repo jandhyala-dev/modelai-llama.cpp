@@ -21,6 +21,59 @@ struct server_prompt_reuse {
     std::shared_ptr<const common_prompt_checkpoint> ckpt;
 };
 
+// fork (modelai): names a conversation, to know whether a request goes on with it: what was sent to the model with one request
+struct server_prompt_chat {
+    // the messages, 0 if the request had none (a plain prompt)
+    uint32_t                   n_messages = 0;
+    server_tokens::prompt_hash messages   = {}; // see hash_chat_messages()
+
+    // the whole text, 0 if nothing is known. Its last tokens can be other ones when the text goes on ("in the tre" and "in the
+    // trees"), so they are compared by their characters
+    static constexpr size_t N_TAIL = 8;
+
+    uint32_t                        n_tokens = 0;
+    server_tokens::prompt_hash      head     = {}; // of the tokens before the tail
+    std::array<llama_token, N_TAIL> tail     = {}; // the last min(n_tokens, N_TAIL) tokens, then zeros
+
+    // that of the model, without it the last tokens have to be the same ones. Not saved
+    const llama_vocab * vocab = nullptr;
+
+    server_prompt_chat() = default;
+    server_prompt_chat(const llama_vocab * vocab, const server_tokens & tokens, const server_message_hashes & message_hashes = {});
+
+    bool empty() const { return n_tokens == 0; }
+
+    // the request has all of the messages, or all of the text, and goes on from there: with a next turn, with another answer to the
+    // last message, or not at all
+    bool is_continued_by(const server_tokens & tokens, const server_message_hashes & message_hashes) const;
+};
+
+// fork (modelai): the compacted tokens of a saved or live state. They are a lossy copy of the tokens at [p0, p1), so only the
+// conversation that was compacted reads them. Any other prompt with the same start would lose text that nobody asked to drop
+struct server_prompt_compaction {
+    // names the compacted tokens as long as the server runs, 0 if the state comes from a file
+    uint64_t id = 0;
+
+    llama_pos p0 = -1;
+    llama_pos p1 = -1;
+
+    // as it was when it was compacted, what comes later can change
+    server_prompt_chat chat;
+
+    bool active() const { return p1 > p0; }
+
+    // the same compacted tokens, or none in both
+    bool is_same(const server_prompt_compaction & other) const {
+        return active() == other.active() && (!active() || (id != 0 && id == other.id && p0 == other.p0 && p1 == other.p1));
+    }
+
+    // the form in files: always N_BYTES. Without the id, which means nothing to another server
+    static constexpr size_t N_BYTES = 2*sizeof(llama_pos) + 2*sizeof(uint32_t) + 2*sizeof(server_tokens::prompt_hash) + server_prompt_chat::N_TAIL*sizeof(llama_token);
+
+    std::vector<char> serialize() const;
+    static server_prompt_compaction deserialize(const std::vector<char> & data, const llama_vocab * vocab); // throws if the data is not valid
+};
+
 struct server_prompt {
     server_tokens tokens;
 
@@ -37,12 +90,20 @@ struct server_prompt {
     int32_t last_user_pos = -1;
     int32_t last_user_end = -1;
 
+    // fork (modelai): of the last request that was processed
+    server_prompt_chat chat;
+
+    // fork (modelai): the live state has the last word, see server_slot::update_compaction()
+    server_prompt_compaction compaction;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
         n_system = -1;
         last_user_pos = -1;
         last_user_end = -1;
+        chat = {};
+        compaction = {};
     }
 
     int n_tokens() const {
@@ -57,6 +118,8 @@ struct server_prompt {
             n_system,
             last_user_pos,
             last_user_end,
+            chat,
+            compaction,
         };
     }
 
@@ -68,6 +131,15 @@ struct server_prompt {
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
 
     int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
+
+    // fork (modelai): the tokens before the compacted ones, every prompt can go on from them
+    int32_t get_n_complete() const;
+
+    // fork (modelai): the request may read the whole state: it is not compacted, or the request goes on with its conversation
+    bool is_continued_by(const server_tokens & input, const server_message_hashes & message_hashes) const;
+
+    // fork (modelai): the tokens that the request can take from here: the common prefix, for another conversation at most n_complete
+    int32_t get_usable_prefix(const server_tokens & input, const server_message_hashes & message_hashes) const;
 };
 
 struct server_prompt_data {
@@ -106,12 +178,16 @@ struct server_prompt_cache_disk_entry {
 
     // empty for unreadable files and other compat ids, these still count towards the size limit
     server_tokens tokens;
+
+    // fork (modelai)
+    server_prompt_compaction compaction;
 };
 
 struct server_prompt_cache_disk {
     // compat: 16 hex chars, changes when the saved states can no longer be used (other model, mmproj, etc.)
     // limit_size: in bytes, 0 = no limit
-    server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd);
+    // vocab: for the conversations of the compacted states, see server_prompt_chat (fork)
+    server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd, const llama_vocab * vocab = nullptr);
 
     // the files as of the last operation, another server can change them at any time
     const std::list<server_prompt_cache_disk_entry> & get_entries() const { return entries; }
@@ -133,10 +209,11 @@ struct server_prompt_cache_disk {
     // n_prefix_min: the saved prompt must share over min_tokens more tokens than this
     // n_tokens_max: longer saved prompts are skipped
     // f_keep_min: fraction of the slot or RAM prompt kept by the best match so far
-    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f);
+    // message_hashes: the messages of the request, a compacted state is only for its own conversation (fork)
+    bool load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min = -1.0f, const server_message_hashes & message_hashes = {});
 
     // same match as load(), but only among the files that are already known: the directory is not accessed
-    bool has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
+    bool has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min, const server_message_hashes & message_hashes = {});
 
 private:
     using entry_list = std::list<server_prompt_cache_disk_entry>;
@@ -145,7 +222,7 @@ private:
     void refresh();
 
     // the prompts are compared by their tokens in RAM, no file is read
-    entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min);
+    entry_list::iterator find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min, const server_message_hashes & message_hashes);
 
     bool read(entry_list::iterator it, server_prompt_cache_state & state);
 
@@ -158,6 +235,7 @@ private:
     std::string compat;
     size_t limit_size;
     bool has_mtmd;
+    const llama_vocab * vocab;
 
     // oldest first
     entry_list entries;
@@ -197,14 +275,15 @@ struct server_prompt_cache {
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const;
+    // hashes_new: the messages of the new request, the compacted states of other conversations are skipped (fork)
+    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best, const server_message_hashes & hashes_new) const;
 
     // true if load() can find a better starting point than `prompt`, in the RAM or on disk
-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const;
+    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot, const server_message_hashes & hashes_new) const;
 
     // restore the result of find_better into the slot `id_slot`
     // n_ctx_slot: longer prompts are not loaded from the disk
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, const server_message_hashes & hashes_new);
 
     void update();
 

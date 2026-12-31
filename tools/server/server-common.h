@@ -270,7 +270,8 @@ public:
     size_t get_common_prefix(const server_tokens & b) const;
 
     // hash of the text tokens and the media ids
-    prompt_hash get_hash() const;
+    // fork (modelai): of all of them, or of the first n
+    prompt_hash get_hash(size_t n = SIZE_MAX) const;
 
     // split the tokens into message spans, skipping over media chunks
     common_chat_msg_spans find_message_spans(const common_chat_msg_delimiters & delims) const;
@@ -401,6 +402,15 @@ struct server_chat_params {
     std::string json_schema;
     bool prompt_hints = true;
 };
+
+// fork (modelai): names what a chat request has sent: at [i] the hash of its tools, its documents and the messages up to the i-th. The
+// answers at the end are left out, so the last hash is that of everything up to the last question or tool result. What does not count,
+// because a client can drop or change it in a later request: the reasoning, the ids of the tool calls, the switches of the template and
+// unknown fields of a message, which only the template of DeepSeek V4.1 reads (that model cannot be compacted). An image counts as an
+// image, whatever it shows: a slot that holds one cannot be compacted
+using server_message_hashes = std::vector<server_tokens::prompt_hash>;
+
+server_message_hashes hash_chat_messages(const common_chat_templates_inputs & inputs);
 
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);

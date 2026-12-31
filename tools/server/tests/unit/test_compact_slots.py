@@ -278,16 +278,18 @@ def test_moved_compacted_tokens(feature: str):
     server.enable_ctx_shift = feature == "context shift"
     server.start()
     prompt = make_prompt(1)
-    complete(prompt, n_predict=1)
-    compact(0)
     if feature == "context shift":
+        complete(prompt, n_predict=1)
+        compact(0)
         res = complete(prompt, n_predict=300, n_discard=16, n_probs=1)
         assert res["truncated"] is True
         assert res["tokens_predicted"] == 300
     else:
-        # without the tokens [20, 40): the ones after them move by -20
-        res = complete(prompt[:20] + prompt[40:], n_cache_reuse=64, n_probs=1)
-        assert res["timings"]["cache_n"] == len(prompt) - 20 - 1
+        # the next turn has the answer without its first 20 tokens (its reasoning, for example): the ones after them move by -20
+        answer = complete(prompt, n_predict=121)["tokens"][:-1]
+        compact(0, p0=len(prompt) + 30)
+        res = complete(prompt + answer[20:] + [7, 8, 9], n_cache_reuse=64, n_probs=1)
+        assert res["timings"]["cache_n"] == len(prompt) + len(answer) - 20
     assert all(p["logprob"] is not None for p in res["completion_probabilities"])
     assert n_compacted(0) > 0
     assert "applying K-shift to compacted tokens" in read_log()
@@ -421,11 +423,14 @@ def test_embeddings_next_to_a_compacted_slot(pooling: str):
         assert complete(prompt + [7, 8, 9], id_slot=0, n_predict=0)["timings"]["cache_n"] == 0
 
 
+@pytest.mark.parametrize("keep_system", [False, True])
 @pytest.mark.parametrize("model", ["small_test", "tinygemma3"])
-def test_compacted_chat_comes_back_from_the_prompt_cache(model: str):
+def test_compacted_chat_comes_back_from_the_prompt_cache(model: str, keep_system: bool):
     """Two chats with the same long system prompt take turns in one slot, on a hybrid model and on one with a sliding window.
-    More than half of the first chat stays in the slot, so only its last user message, which the second chat does not have,
-    tells the server to save it. It comes back with its compacted tokens and goes on as if the other chat was never there."""
+    The compacted tokens of the first chat are not for the second one, which computes its whole prompt. If the compaction leaves
+    the system prompt as it is, the second chat goes on from there: more than half of the first chat stays in the slot, so only
+    its last user message, which the second chat does not have, tells the server to save it. In both cases it comes back with
+    its compacted tokens and goes on as if the other chat was never there."""
     global server
     preset = getattr(ServerPreset, model)()
     server.model_hf_repo = preset.model_hf_repo
@@ -452,16 +457,33 @@ def test_compacted_chat_comes_back_from_the_prompt_cache(model: str):
         logprobs = [token["logprob"] for token in choice["logprobs"]["content"]]
         return choice["message"]["content"], logprobs, res.body["timings"]["cache_n"], n_compacted(0)
 
+    def tokenize(user: str) -> list[int]:
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        text = server.make_request("POST", "/apply-template", data={"messages": messages}).body["prompt"]
+        return server.make_request("POST", "/tokenize", data={"content": text, "parse_special": True}).body["tokens"]
+
+    n_same = len(os.path.commonprefix([tokenize(first), tokenize(second)]))
+    assert n_same > 900
+    n_system = n_same if keep_system else 0
+
     def two_turns(compacted: bool, other: bool):
         assert server.make_request("POST", "/slots/0?action=erase").status_code == 200
         answer, _, n_cached, _ = chat(first)
         assert n_cached == 0
         if compacted:
-            compact(0)
+            compact(0, p0=n_system)
         if other:
-            chat(second)
-            f_keep = float(re.findall(r"f_keep = ([0-9.]+)\n", read_log())[-1])
-            assert 0.5 < f_keep < 0.8, "this chat is saved by another rule, or not at all"
+            _, _, n_cached, n_replaced = chat(second)
+            assert n_replaced == 0
+            log = read_log()
+            if keep_system:
+                # these models go back to a checkpoint
+                assert 0 < n_cached <= n_system
+                f_keep = float(re.findall(r"f_keep = ([0-9.]+)\n", log)[-1])
+                assert 0.5 < f_keep < 0.8, "this chat is saved by another rule, or not at all"
+            else:
+                assert n_cached == 0
+                assert "only the first 0 of its" in log
         return chat(first, answer, "And then?")
 
     def max_diff(a: list[float], b: list[float]) -> float:
@@ -472,7 +494,7 @@ def test_compacted_chat_comes_back_from_the_prompt_cache(model: str):
     full  = two_turns(compacted=False, other=False)
     alone = two_turns(compacted=True,  other=False)
     again = two_turns(compacted=True,  other=True)
-    assert alone[2] > 1500 and alone[3] > 1500
+    assert alone[2] > 1500 and alone[3] > 1500 - n_system
     assert (again[0], again[2], again[3]) == (alone[0], alone[2], alone[3])
     assert max_diff(again[1], alone[1]) < 1e-3
     # the replaced tokens matter for this chat, otherwise the check above proves nothing

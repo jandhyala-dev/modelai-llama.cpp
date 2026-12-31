@@ -730,13 +730,16 @@ struct server_slot {
     // the checkpoints stay valid, the recompute makes the same tokens
     llama_tokens preempt_tokens;
     decltype(server_prompt::checkpoints) preempt_checkpoints;
+    server_prompt_chat preempt_chat; // fork (modelai)
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    bool prompt_save(server_prompt_cache & prompt_cache) {
         if (prompt.tokens.size() == 0) {
             return false;
         }
+
+        update_compaction();
 
         const int64_t t_start = ggml_time_us();
 
@@ -766,10 +769,10 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, const server_message_hashes & message_hashes) {
         renew_revision();
 
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, message_hashes);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1327,11 +1330,56 @@ struct server_slot {
         return get_compacted_prefix_state(get_kv_cache_base(ctx_tgt), id) != nullptr;
     }
 
+    // fork (modelai): the conversation that the slot holds: that of its last request. It is not known after a restore from the file of
+    // an older version, then the whole text of the slot has to be there
+    server_prompt_chat get_chat() const {
+        return prompt.chat.empty() ? server_prompt_chat(llama_model_get_vocab(llama_get_model(ctx_tgt)), prompt.tokens) : prompt.chat;
+    }
+
+    // fork (modelai): from here on the state belongs to the conversation of the request that the slot works on
+    void set_chat() {
+        prompt.chat = server_prompt_chat(llama_model_get_vocab(llama_get_model(ctx_tgt)), task->tokens, task->params.message_hashes);
+    }
+
+    // fork (modelai): takes the range of the compacted tokens from the memory, which changes it in many places. Call it before the
+    // prompt is compared with another one or leaves the slot
+    void update_compaction() {
+        auto & cur = prompt.compaction;
+
+        const auto * state = get_compacted_prefix_state(get_kv_cache_base(ctx_tgt), id);
+        if (state == nullptr || state->replaced.empty()) {
+            cur = {};
+            return;
+        }
+
+        cur.id = state->data_id;
+        cur.p0 = state->replaced.begin();
+        cur.p1 = state->replaced.end();
+
+        // it was compacted now, or comes from the file of an older version
+        if (cur.chat.empty()) {
+            cur.chat = get_chat();
+        }
+    }
+
+    // fork (modelai): the slot was compacted now. The tokens are for the conversation that it holds, and for no other
+    void set_compacted() {
+        prompt.compaction = {};
+        update_compaction();
+    }
+
     // fork (modelai): does the other slot read cells of this one, from position p0 on? The answers to one request share the
     // cells of their prompt (copy_state_to, copy_prompt_to), and the first of them can end and take a new request while the
     // others still generate. A shift moves the cells for all of them
     bool shares_cells_with(const server_slot & other, llama_pos p0) const {
         return other.id != id && llama_memory_seq_shares_cells(llama_get_memory(ctx_tgt), id, other.id, p0);
+    }
+
+    // fork (modelai): the tokens of the task that this slot has already. A task of another conversation cannot use the compacted ones
+    int32_t get_n_have(const server_task & task_new, bool exact) const {
+        return std::min(
+            prompt.get_shareable_prefix(task_new.tokens, exact),
+            prompt.get_usable_prefix   (task_new.tokens, task_new.params.message_hashes));
     }
 
     // the other slot continues from the tokens processed so far
@@ -1349,6 +1397,7 @@ struct server_slot {
 
         other.prompt.tokens = prompt.tokens.clone();
         other.prompt.checkpoints = prompt.checkpoints;
+        other.set_chat(); // fork (modelai): also if the request ends before it starts
 
         if (exact || n_tokens == prompt.n_tokens()) {
             // the receiving slot restores the checkpoint before trimming the KV
@@ -2238,7 +2287,7 @@ private:
                 const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
                 const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
-                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
+                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr, vocab);
                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
                 prompt_cache->disk->lora       = params_base.lora_adapters;
             }
@@ -2435,9 +2484,11 @@ private:
         return nullptr;
     }
 
-    std::vector<server_slot_info> get_slot_infos() const {
+    std::vector<server_slot_info> get_slot_infos() {
         std::vector<server_slot_info> res;
-        for (const server_slot & slot : slots) {
+        for (server_slot & slot : slots) {
+            slot.update_compaction();
+
             server_slot_info info = { slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx };
 
             info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
@@ -2490,7 +2541,7 @@ private:
         }
 
         // the cached tokens are kept only if the adapters do not change
-        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
+        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.get_n_have(task, share_prompt_exact) : 0;
 
         return slot_sched.select_donor(infos, task, slot.id, n_have);
     }
@@ -2525,7 +2576,7 @@ private:
                 continue;
             }
 
-            const int32_t n_have = slot.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact);
+            const int32_t n_have = slot.get_n_have(*slot.task, share_prompt_exact);
 
             if (n_donor > n_have) {
                 SLT_INF(slot, "copying the first %d tokens of the prompt from slot %d (n_have = %d, n_wait = %d)\n", n_donor, donor.id, n_have, slot.n_tokens_donor);
@@ -2607,7 +2658,7 @@ private:
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, task.params.message_hashes)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -2617,7 +2668,7 @@ private:
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                if (!slot.prompt_load(*prompt_cache, task.tokens, lora, task.params.message_hashes)) {
                     slot.prompt_clear();
                 }
             }
@@ -3862,6 +3913,77 @@ private:
         return n_read;
     }
 
+    // fork (modelai): the last part of a slot file names the conversation: the one that was compacted, or that of the last request if
+    // the slot is not compacted, for a compaction after the restore (see server_prompt_compaction). A server that does not know this
+    // part ignores it
+    static constexpr uint32_t SLOT_CHAT_MAGIC   = 0x54484353; // "SCHT"
+    static constexpr uint32_t SLOT_CHAT_VERSION = 1;
+
+    // returns false if this part could not be written completely
+    bool save_slot_chat(const std::string & filepath, server_slot & slot, size_t & n_written) const {
+        n_written = 0;
+        slot.update_compaction();
+        auto data = slot.prompt.compaction;
+        if (!data.active()) {
+            data.chat = slot.prompt.chat;
+        }
+        if (data.chat.empty()) {
+            return true; // not known
+        }
+        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append the conversation to '%s'\n", filepath.c_str());
+            return false;
+        }
+        const uint32_t magic   = SLOT_CHAT_MAGIC;
+        const uint32_t version = SLOT_CHAT_VERSION;
+        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+        ckpt_write(ofs, &version, sizeof(version), n_written);
+        ckpt_write_buf(ofs, data.serialize(), n_written);
+        ofs.close(); // see save_slot_checkpoints()
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append the conversation to '%s' - the part is incomplete\n", filepath.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    // returns the number of bytes consumed, 0 if there is no valid part: then the text of the slot names the conversation
+    size_t load_slot_chat(const std::string & filepath, size_t offset, server_slot & slot) const {
+        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
+        if (!ifs || file_size < offset || !ifs.seekg(offset)) {
+            return 0;
+        }
+        const size_t n_avail = file_size - offset;
+        size_t n_read = 0;
+        uint32_t magic   = 0;
+        uint32_t version = 0;
+        if (!ckpt_read(ifs, &magic, sizeof(magic), n_read) || magic != SLOT_CHAT_MAGIC) {
+            return 0;
+        }
+        server_prompt_compaction res;
+        try {
+            std::vector<char> data;
+            if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_CHAT_VERSION ||
+                !ckpt_read_buf(ifs, data, n_avail, n_read)) {
+                throw std::runtime_error("the part is incomplete or has another version");
+            }
+            res = server_prompt_compaction::deserialize(data, vocab);
+
+            // the memory has the last word: it can be that of another file
+            slot.update_compaction();
+            if (res.p0 != slot.prompt.compaction.p0 || res.p1 != slot.prompt.compaction.p1) {
+                throw std::runtime_error("the part does not belong to the state");
+            }
+        } catch (const std::exception & e) {
+            SLT_WRN(slot, "invalid conversation in '%s' (%s) - ignored\n", filepath.c_str(), e.what());
+            return 0;
+        }
+        (slot.prompt.compaction.active() ? slot.prompt.compaction.chat : slot.prompt.chat) = res.chat;
+        return n_read;
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -4129,6 +4251,7 @@ private:
                     size_t nwrite      = 0;
                     size_t nwrite_ckpt = 0;
                     size_t nwrite_dft  = 0;
+                    size_t nwrite_chat = 0;
 
                     // fork (modelai): the parts are written one after the other to a new version of the file, which replaces the
                     // file when it has all of them. A save that fails at any point leaves the last good one, and the new version is
@@ -4146,8 +4269,10 @@ private:
                             error = "Unable to save slot: incomplete context checkpoints";
                         } else if (!save_slot_draft(out.path(), *slot, nwrite_dft)) {
                             error = "Unable to save slot: incomplete draft state";
+                        } else if (!save_slot_chat(out.path(), *slot, nwrite_chat)) {
+                            error = "Unable to save slot: incomplete conversation";
                         } else {
-                            out.commit(nwrite + nwrite_ckpt + nwrite_dft);
+                            out.commit(nwrite + nwrite_ckpt + nwrite_dft + nwrite_chat);
                         }
                     } catch (const std::exception & err) {
                         error = std::string("Unable to save slot: ") + err.what();
@@ -4156,7 +4281,7 @@ private:
                         send_error(task, error, ERROR_TYPE_SERVER);
                         break;
                     }
-                    SLT_INF(*slot, "saved the slot (%.3f MiB) to '%s'\n", (nwrite + nwrite_ckpt + nwrite_dft) / (1024.0 * 1024.0), filepath.c_str());
+                    SLT_INF(*slot, "saved the slot (%.3f MiB) to '%s'\n", (nwrite + nwrite_ckpt + nwrite_dft + nwrite_chat) / (1024.0 * 1024.0), filepath.c_str());
 
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
@@ -4168,7 +4293,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft + nwrite_chat;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -4230,6 +4355,7 @@ private:
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    const size_t nread_chat = load_slot_chat(filepath, nread + nread_ckpt + nread_dft, *slot);
 
                     if (get_file_version(filepath) != version) {
                         slot->prompt_clear();
@@ -4247,7 +4373,7 @@ private:
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nread + nread_ckpt + nread_dft;
+                    res->n_bytes  = nread + nread_ckpt + nread_dft + nread_chat;
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -4674,6 +4800,8 @@ private:
                                 "The slot keeps its tokens, the server log has the details", ERROR_TYPE_SERVER);
                         break;
                     }
+
+                    slot->set_compacted();
 
                     // Warn if compaction produced non-zero beta under flash attention.
                     // Must be checked AFTER set_execution since has_compacted_prefix()
@@ -5103,6 +5231,7 @@ private:
                 slot.state = slot.preempt_state;
                 slot.preempt_tokens.clear();
                 slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
+                slot.prompt.chat        = slot.preempt_chat;
 
                 if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
@@ -5498,6 +5627,20 @@ private:
 
                             // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
+                                // fork (modelai): the compacted tokens are a lossy copy of the text, only the conversation that was
+                                // compacted goes on from them. Another one with the same start would read a text with holes that
+                                // nobody asked for, so it can have the tokens before the range, but none after them: neither as a
+                                // common prefix nor as a chunk below. The memory is cut to n_past, as always
+                                slot.update_compaction();
+                                if (!slot.prompt.is_continued_by(input_tokens, slot.task->params.message_hashes)) {
+                                    const int32_t n_complete = slot.prompt.get_n_complete();
+
+                                    SLT_INF(slot, "the prompt does not go on with the compacted conversation of the slot, only the first %d of its %d tokens can be reused\n",
+                                            n_complete, slot.prompt.n_tokens());
+
+                                    slot.prompt.tokens.keep_first(n_complete);
+                                }
+
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
@@ -5717,6 +5860,8 @@ private:
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+
+                        slot.set_chat(); // fork (modelai)
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -6117,6 +6262,7 @@ private:
         if (victim->state != SLOT_STATE_PREEMPTED) {
             victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
             victim->preempt_checkpoints = std::move(victim->prompt.checkpoints);
+            victim->preempt_chat        = victim->prompt.chat;
             victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
         }
 
@@ -6211,6 +6357,7 @@ private:
                                     ctx_tgt, slot.id, ctx_tgt->auto_compact_params());
                                 if (result > 0) {
                                     SRV_INF("auto-compact: success, %d tokens retained\n", result);
+                                    slot.set_compacted();
                                     auto_compacted = true;
                                 } else {
                                     SRV_WRN("auto-compact: %s\n", "compaction failed");

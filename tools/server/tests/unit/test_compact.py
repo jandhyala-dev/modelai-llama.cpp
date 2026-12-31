@@ -673,21 +673,25 @@ def test_compact_p0_counts_only_the_compacted_range():
     assert grown["logical_tokens"] == n_all + 2 + 5 - 1
     assert grown["active_n_kv_compacted"] == n_range
 
-    # a prompt that leaves the old one inside the replaced range, after the kept tokens: the range ends there
-    n_cut = p0 + n_kept + 2
-    assert n_cut < n_all
-    res = server.make_request("POST", "/completion", data={
-        "prompt": tokens[:n_cut] + [tokens[1], tokens[2]],
-        "id_slot": 1,
-        "cache_prompt": True,
-        "n_predict": 0,
-    })
-    assert res.status_code == 200
-    assert res.body["timings"]["cache_n"] == n_cut
-    cut = slot_kv(1)
-    assert cut["logical_tokens"] == n_cut + 2
-    assert cut["active_n_kv_compacted"] == n_cut - p0
-    assert cut["compacted_tokens"] == n_kept
+    def part_from_the_old_text(n_cut):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": tokens[:n_cut] + [tokens[1], tokens[2]],
+            "id_slot": 1,
+            "cache_prompt": True,
+            "n_predict": 0,
+        })
+        assert res.status_code == 200
+        kv = slot_kv(1)
+        assert kv["logical_tokens"] == n_cut + 2
+        return res.body["timings"]["cache_n"], kv["active_n_kv_compacted"], kv["compacted_tokens"]
+
+    # the same prompt with another answer leaves the old text inside the replaced range, after the kept tokens: the range ends there
+    n_prompt = n_all - 3
+    assert p0 + n_kept < n_prompt
+    assert part_from_the_old_text(n_prompt + 1) == (n_prompt + 1, n_prompt + 1 - p0, n_kept)
+
+    # another prompt with the same start did not ask to drop a part of it: it gets the tokens before the range and computes the rest
+    assert part_from_the_old_text(n_prompt - 1) == (p0, 0, 0)
 
     # the saved slot comes back with its numbers into a slot that now holds something else, and goes on as before
     res = server.make_request("POST", "/slots/1?action=restore", data={"filename": "range.bin"})

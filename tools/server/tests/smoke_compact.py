@@ -68,11 +68,16 @@ def ask(messages, question, **options):
     return answer, res
 
 
-def run(name, compact):
-    # the name keeps the two chats apart from the first word on
+def start(name):
+    # the name keeps two chats apart from the first word on
     messages = [{"role": "system", "content": f"{name}: answer in one short sentence."}]
     for user, assistant in CHAT:
         messages += [{"role": "user", "content": user}, {"role": "assistant", "content": assistant}]
+    return messages
+
+
+def run(name, compact):
+    messages = start(name)
 
     _, res = ask(messages, "Thank you!", cache_prompt=False)
 
@@ -102,3 +107,9 @@ print("known after a compaction   (start, middle, end):", compacted)
 
 assert full      == [True, True,  True], "the model does not know the text that it has just read"
 assert compacted == [True, False, True], "the default method keeps the start and the end, and drops the middle"
+
+# another chat with the same ten turns: nobody has compacted this one, so it knows all of its text
+question, fact = MIDDLE
+answer, res = ask(start("Second chat"), question)
+print(f"Another chat with the same start | {question} | {answer!r} | tokens computed: {res['timings']['prompt_n']}")
+assert fact in answer.lower(), "a chat has lost a part of its text to the compaction of another one"

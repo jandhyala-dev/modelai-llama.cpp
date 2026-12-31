@@ -899,18 +899,23 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     return max_idx; // all tokens are equal
 }
 
-server_tokens::prompt_hash server_tokens::get_hash() const {
+server_tokens::prompt_hash server_tokens::get_hash(size_t n) const {
+    n = std::min(n, tokens.size());
+
     std::string buf;
     const auto append = [&buf](const void * data, size_t len) {
         buf.append((const char *) data, len);
     };
 
     // the size first, so the media fields cannot pass for tokens
-    const uint64_t n_tokens = tokens.size();
+    const uint64_t n_tokens = n;
     append(&n_tokens, sizeof(n_tokens));
-    append(tokens.data(), tokens.size() * sizeof(llama_token));
+    append(tokens.data(), n * sizeof(llama_token));
 
     for (const auto & [idx, chunk] : map_idx_to_media) {
+        if (idx >= n) {
+            break;
+        }
         const std::string_view id = mtmd_input_chunk_get_id(chunk.get());
         const uint64_t fields[]   = { idx, mtmd_input_chunk_get_n_tokens(chunk.get()), id.size() };
         append(fields, sizeof(fields));
@@ -1542,6 +1547,76 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     return process_mtmd_prompt(mctx, prompt, files, init_opt);
 }
 
+server_message_hashes hash_chat_messages(const common_chat_templates_inputs & inputs) {
+    server_message_hashes res;
+
+    // each text with its size and each list with its length, so that no two requests give the same bytes
+    std::string buf;
+    const auto add_size = [&buf](uint64_t n) {
+        buf.append((const char *) &n, sizeof(n));
+    };
+    const auto add = [&](const std::string & text) {
+        add_size(text.size());
+        buf += text;
+    };
+
+    add_size(inputs.tools.size());
+    for (const auto & tool : inputs.tools) {
+        add(tool.name);
+        add(tool.description);
+        add(tool.parameters);
+        add_size(tool.defer_loading);
+    }
+
+    // a list or an object for the template is content too, for example "documents". The other values are switches
+    std::vector<std::string> content;
+    for (const auto & [name, value] : inputs.chat_template_kwargs) {
+        if (string_starts_with(value, '[') || string_starts_with(value, '{')) {
+            content.push_back(name);
+            content.push_back(value);
+        }
+    }
+    add_size(content.size());
+    for (const auto & text : content) {
+        add(text);
+    }
+
+    size_t n_res = 0;
+    for (const auto & msg : inputs.messages) {
+        add(msg.role);
+
+        // a client can send the same text as a string and as a list with one part
+        auto parts = msg.content_parts;
+        if (parts.empty()) {
+            parts.push_back({ "text", msg.content, "" });
+        }
+        add_size(parts.size());
+        for (const auto & part : parts) {
+            add(part.type);
+            add(part.text);
+            add(part.name);
+        }
+
+        add_size(msg.tool_calls.size());
+        for (const auto & call : msg.tool_calls) {
+            add(call.name);
+            add(call.arguments);
+        }
+        add(msg.tool_name);
+
+        res.push_back(hash_sha256(buf.data(), buf.size()));
+        if (msg.role != "assistant") {
+            n_res = res.size();
+        }
+
+        // the next one starts with this one
+        buf.assign((const char *) res.back().data(), res.back().size());
+    }
+    res.resize(n_res);
+
+    return res;
+}
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
@@ -1740,6 +1815,7 @@ json oaicompat_chat_params_parse(
     session_params.echo = json_value(body, "echo", false);
     session_params.media_marker = media_marker;
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+    out_session.message_hashes = hash_chat_messages(inputs); // fork (modelai)
 
     llama_params["prompt"] = out_session.prompt().str();
 

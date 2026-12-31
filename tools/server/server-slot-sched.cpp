@@ -14,8 +14,131 @@
 #include <regex>
 
 //
+// server_prompt_chat, server_prompt_compaction (fork)
+//
+
+server_prompt_chat::server_prompt_chat(const llama_vocab * vocab, const server_tokens & tokens, const server_message_hashes & message_hashes) :
+    n_messages(message_hashes.size()), n_tokens(tokens.size()), vocab(vocab) {
+    if (n_messages > 0) {
+        messages = message_hashes.back();
+    }
+
+    const size_t n_tail = std::min<size_t>(n_tokens, N_TAIL);
+
+    head = tokens.get_hash(n_tokens - n_tail);
+    for (size_t i = 0; i < n_tail; i++) {
+        tail[i] = tokens[n_tokens - n_tail + i];
+    }
+}
+
+bool server_prompt_chat::is_continued_by(const server_tokens & tokens, const server_message_hashes & message_hashes) const {
+    if (n_messages > 0 && n_messages <= message_hashes.size() && message_hashes[n_messages - 1] == messages) {
+        return true;
+    }
+
+    const size_t n_tail = std::min<size_t>(n_tokens, N_TAIL);
+    const size_t n_head = n_tokens - n_tail;
+    if (tokens.get_hash(n_head) != head) {
+        return false; // also if nothing is known: no text has this hash
+    }
+
+    // a token that is not text (a mark of the chat template, for example) stands for itself: its name in a text is something else
+    // the tokens of a request are looked at before they are checked
+    const auto to_text = [this](llama_token id) {
+        std::string res;
+        if (vocab != nullptr && 0 <= id && id < llama_vocab_n_tokens(vocab) &&
+                (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN)) == 0) {
+            res = common_token_to_piece(vocab, id);
+        }
+        return res.empty() ? '\0' + std::to_string(id) + '\0' : res;
+    };
+
+    std::string text;
+    for (size_t i = 0; i < n_tail; i++) {
+        text += to_text(tail[i]);
+    }
+
+    std::string text_new;
+    for (size_t i = n_head; i < tokens.size() && text_new.size() < text.size(); i++) {
+        text_new += to_text(tokens[i]);
+    }
+
+    return string_starts_with(text_new, text);
+}
+
+std::vector<char> server_prompt_compaction::serialize() const {
+    std::vector<char> res;
+    res.reserve(N_BYTES);
+
+    const auto append = [&res](const void * data, size_t size) {
+        res.insert(res.end(), (const char *) data, (const char *) data + size);
+    };
+
+    append(&p0, sizeof(p0));
+    append(&p1, sizeof(p1));
+    append(&chat.n_messages, sizeof(chat.n_messages));
+    append(chat.messages.data(), chat.messages.size());
+    append(&chat.n_tokens, sizeof(chat.n_tokens));
+    append(chat.head.data(), chat.head.size());
+    append(chat.tail.data(), chat.tail.size()*sizeof(llama_token));
+
+    GGML_ASSERT(res.size() == N_BYTES);
+    return res;
+}
+
+server_prompt_compaction server_prompt_compaction::deserialize(const std::vector<char> & data, const llama_vocab * vocab) {
+    if (data.size() != N_BYTES) {
+        throw std::runtime_error("the description of the conversation has a wrong size");
+    }
+
+    server_prompt_compaction res;
+
+    size_t pos = 0;
+    const auto read = [&](void * dst, size_t size) {
+        memcpy(dst, data.data() + pos, size);
+        pos += size;
+    };
+
+    read(&res.p0, sizeof(res.p0));
+    read(&res.p1, sizeof(res.p1));
+    read(&res.chat.n_messages, sizeof(res.chat.n_messages));
+    read(res.chat.messages.data(), res.chat.messages.size());
+    read(&res.chat.n_tokens, sizeof(res.chat.n_tokens));
+    read(res.chat.head.data(), res.chat.head.size());
+    read(res.chat.tail.data(), res.chat.tail.size()*sizeof(llama_token));
+
+    if (res.chat.empty() || res.p1 < res.p0 || (res.active() && res.p0 < 0)) {
+        throw std::runtime_error("the description of the conversation is not valid");
+    }
+
+    res.chat.vocab = vocab;
+
+    return res;
+}
+
+//
 // server_prompt
 //
+
+int32_t server_prompt::get_n_complete() const {
+    if (!compaction.active()) {
+        return n_tokens();
+    }
+
+    // size_up_to_pos(0) is not 0 with media
+    return compaction.p0 > 0 ? (int32_t) tokens.size_up_to_pos(compaction.p0) : 0;
+}
+
+bool server_prompt::is_continued_by(const server_tokens & input, const server_message_hashes & message_hashes) const {
+    return !compaction.active() || compaction.chat.is_continued_by(input, message_hashes);
+}
+
+int32_t server_prompt::get_usable_prefix(const server_tokens & input, const server_message_hashes & message_hashes) const {
+    const int32_t n          = tokens.get_common_prefix(input);
+    const int32_t n_complete = get_n_complete();
+
+    return (n <= n_complete || is_continued_by(input, message_hashes)) ? n : n_complete;
+}
 
 server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const {
     server_prompt_reuse res;
@@ -93,6 +216,10 @@ struct server_cache_disk_header {
 };
 static_assert(sizeof(server_cache_disk_header) == 56, "unexpected header size");
 
+// fork (modelai): set in the version of a file with a compacted state, the server_prompt_compaction follows the tokens
+// a server that does not know it must not load the state: it would give the compacted tokens to other conversations
+static constexpr uint32_t VERSION_COMPACTED = 1u << 31;
+
 struct server_cache_disk_checkpoint {
     int64_t n_tokens = 0;
     int32_t pos_min  = 0;
@@ -139,11 +266,13 @@ static void write_bytes(std::ofstream & out, const void * data, size_t size) {
 }
 
 // reads the header and the tokens, the stream is left at the start of the state
-static server_cache_disk_header read_header(std::ifstream & in, const std::string & compat, bool has_mtmd, server_prompt_cache_disk_entry & entry) {
+static server_cache_disk_header read_header(std::ifstream & in, const std::string & compat, bool has_mtmd, const llama_vocab * vocab, server_prompt_cache_disk_entry & entry) {
     server_cache_disk_header header;
     read_bytes(in, &header, sizeof(header));
 
-    if (header.magic != server_cache_disk_header().magic || header.version != server_cache_disk_header().version) {
+    const bool is_compacted = (header.version & VERSION_COMPACTED) != 0;
+
+    if (header.magic != server_cache_disk_header().magic || (header.version & ~VERSION_COMPACTED) != server_cache_disk_header().version) {
         throw std::runtime_error("unsupported file version");
     }
 
@@ -152,6 +281,9 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     consume_bytes(remaining, header.size_tokens);
     consume_bytes(remaining, header.size_main);
     consume_bytes(remaining, header.size_drft);
+    if (is_compacted) {
+        consume_bytes(remaining, server_prompt_compaction::N_BYTES);
+    }
     if (header.size_tokens % sizeof(llama_token) != 0 || header.size_checkpoints != remaining ||
             header.n_checkpoints > remaining / sizeof(server_cache_disk_checkpoint)) {
         throw std::runtime_error("invalid header");
@@ -166,11 +298,21 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
         throw std::runtime_error("the tokens do not match the file name");
     }
 
+    entry.compaction = {};
+    if (is_compacted) {
+        std::vector<char> data(server_prompt_compaction::N_BYTES);
+        read_bytes(in, data.data(), data.size());
+        entry.compaction = server_prompt_compaction::deserialize(data, vocab);
+        if (!entry.compaction.active()) {
+            throw std::runtime_error("the state is not compacted");
+        }
+    }
+
     return header;
 }
 
-server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd)
-        : dir(dir), compat(compat), limit_size(limit_size), has_mtmd(has_mtmd), lock_path((this->dir / ".lock").string()) {
+server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd, const llama_vocab * vocab)
+        : dir(dir), compat(compat), limit_size(limit_size), has_mtmd(has_mtmd), vocab(vocab), lock_path((this->dir / ".lock").string()) {
     common_file_lock lock(lock_path);
     if (!lock.acquire()) {
         return;
@@ -222,14 +364,15 @@ void server_prompt_cache_disk::refresh() {
                 return cur.name == entry.name && cur.size == entry.size;
             });
 
-            if (it != known.end() && !it->tokens.empty()) {
+            // fork (modelai): the file of a compacted state is always read, another server can replace it with one of the same size
+            if (it != known.end() && !it->tokens.empty() && !it->compaction.active()) {
                 // the header of a known file is not read again
                 entry.tokens = std::move(it->tokens);
                 known.erase(it);
             } else {
                 try {
                     std::ifstream in(file.path(), std::ios::binary);
-                    read_header(in, compat, has_mtmd, entry);
+                    read_header(in, compat, has_mtmd, vocab, entry);
                 } catch (const std::ios_base::failure & e) {
                     SRV_WRN("skipping '%s': %s\n", name.c_str(), e.what());
                 } catch (const std::bad_alloc & e) {
@@ -343,7 +486,17 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         return false;
     }
 
+    const bool is_compacted = state.prompt.compaction.active();
+
+    std::vector<char> compaction_data;
+    if (is_compacted) {
+        compaction_data = state.prompt.compaction.serialize();
+    }
+
     server_cache_disk_header header;
+    if (is_compacted) {
+        header.version |= VERSION_COMPACTED;
+    }
     header.n_tokens      = tokens.size();
     header.n_checkpoints = checkpoints.size();
     header.size_tokens   = tokens_data.size();
@@ -354,7 +507,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
     }
 
-    const size_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
+    const size_t size_file = sizeof(header) + header.size_tokens + compaction_data.size() + header.size_main + header.size_drft + header.size_checkpoints;
 
     if (limit_size > 0 && size_file > limit_size) {
         stats.n_skips_quota++;
@@ -370,7 +523,8 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     refresh();
 
     for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->name == name) {
+        // fork (modelai): a compacted state is not known by its tokens alone, the newest one replaces what is there
+        if (it->name == name && !is_compacted && !it->compaction.active()) {
             SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
             touch(it);
             return true;
@@ -388,6 +542,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
 
         write_bytes(out, &header, sizeof(header));
         write_bytes(out, tokens_data.data(), tokens_data.size());
+        write_bytes(out, compaction_data.data(), compaction_data.size());
         write_bytes(out, state.data.main.data(), state.data.main.size());
         write_bytes(out, state.data.drft.data(), state.data.drft.size());
 
@@ -430,11 +585,15 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     // same as what refresh() reads from the file, a clone would also copy the media data
     llama_tokens packed(tokens_data.size() / sizeof(llama_token));
     memcpy(packed.data(), tokens_data.data(), tokens_data.size());
-    entry.tokens = server_tokens::deserialize(packed, has_mtmd);
+    entry.tokens     = server_tokens::deserialize(packed, has_mtmd);
+    entry.compaction = state.prompt.compaction;
 
     for (auto it = entries.begin(); it != entries.end();) {
         const size_t n_cur = it->tokens.size();
-        if (0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(it->tokens) == n_cur) {
+        if (it->name == name) {
+            // fork (modelai): the file was replaced above
+            it = entries.erase(it);
+        } else if (0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(it->tokens) == n_cur) {
             SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", n_cur, it->name.c_str());
             it = remove(it);
         } else {
@@ -467,7 +626,7 @@ static bool is_better_match(size_t lcp, float f_keep, size_t lcp_best, float f_k
     return f_keep >= 0.25f && f_keep > f_keep_best && lcp > lcp_best;
 }
 
-server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {
+server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min, const server_message_hashes & message_hashes) {
     auto   it_best       = entries.end();
     size_t n_prefix_best = n_prefix_min + min_tokens;
 
@@ -480,6 +639,11 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
         const size_t n_prefix_cur = tokens.get_common_prefix(it->tokens);
 
         if (is_better_match(n_prefix_cur, float(n_prefix_cur) / n_cur, n_prefix_best, f_keep_min)) {
+            // fork (modelai): the state stays on disk for its own conversation
+            if (it->compaction.active() && !it->compaction.chat.is_continued_by(tokens, message_hashes)) {
+                continue;
+            }
+
             n_prefix_best = n_prefix_cur;
             it_best       = it;
         }
@@ -488,12 +652,12 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
     return it_best;
 }
 
-bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min) {
-    return find(tokens, n_prefix_min, n_tokens_max, f_keep_min) != entries.end();
+bool server_prompt_cache_disk::has_better(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, float f_keep_min, const server_message_hashes & message_hashes) {
+    return find(tokens, n_prefix_min, n_tokens_max, f_keep_min, message_hashes) != entries.end();
 }
 
-bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min) {
-    if (find(tokens, n_prefix_min, n_tokens_max, f_keep_min) == entries.end()) {
+bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefix_min, size_t n_tokens_max, server_prompt_cache_state & state, float f_keep_min, const server_message_hashes & message_hashes) {
+    if (find(tokens, n_prefix_min, n_tokens_max, f_keep_min, message_hashes) == entries.end()) {
         std::error_code ec;
         if (fs::last_write_time(dir, ec) == dir_mtime && !ec) {
             return false;
@@ -506,7 +670,7 @@ bool server_prompt_cache_disk::load(const server_tokens & tokens, size_t n_prefi
     }
     refresh();
 
-    const auto it = find(tokens, n_prefix_min, n_tokens_max, f_keep_min);
+    const auto it = find(tokens, n_prefix_min, n_tokens_max, f_keep_min, message_hashes);
     if (it == entries.end()) {
         return false;
     }
@@ -527,9 +691,10 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         server_prompt_cache_disk_entry cur;
         cur.name = it->name;
         cur.size = it->size;
-        const auto header = read_header(in, compat, has_mtmd, cur);
+        const auto header = read_header(in, compat, has_mtmd, vocab, cur);
 
-        res.prompt.tokens = std::move(cur.tokens);
+        res.prompt.tokens     = std::move(cur.tokens);
+        res.prompt.compaction = std::move(cur.compaction);
 
         res.data.main.resize(header.size_main);
         res.data.drft.resize(header.size_drft);
@@ -667,7 +832,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+        // fork (modelai): a compacted and a complete state do not stand for each other
+        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora) && it->prompt.compaction.is_same(prompt.compaction)) {
             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
             return nullptr;
         }
@@ -758,11 +924,11 @@ void server_prompt_cache::pop_oldest() {
     states.pop_front();
 }
 
-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best, const server_message_hashes & hashes_new) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
-    lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+    lcp = is_empty ? 0 : prompt.get_usable_prefix(tokens_new, hashes_new);
 
     f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size();
     float f_sim_best = float(lcp) / tokens_new.size();
@@ -786,6 +952,12 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
         if (is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
+            // fork (modelai): the state stays in the cache for its own conversation
+            if (!it->prompt.is_continued_by(tokens_new, hashes_new)) {
+                SRV_TRC("%s", "     skipping, the compacted state of another conversation\n");
+                continue;
+            }
+
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;
@@ -801,24 +973,24 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     return it_best;
 }
 
-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
+bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot, const server_message_hashes & hashes_new) const {
     int lcp = 0;
     float f_keep = -1.0f;
-    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep) != states.cend()) {
+    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep, hashes_new) != states.cend()) {
         return true;
     }
 
-    return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
+    return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep, hashes_new);
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, const server_message_hashes & hashes_new) {
     int lcp_best = 0;
     float f_keep_best = -1.0f;
-    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
+    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best, hashes_new);
 
     if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
         server_prompt_cache_state state;
-        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
+        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best, hashes_new)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk->lora;
             lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
@@ -999,10 +1171,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 continue;
             }
 
-            const auto & tokens = slot.prompt->tokens;
-
             // skip the slot if it does not contains cached tokens
-            if (tokens.empty()) {
+            if (slot.prompt->tokens.empty()) {
                 SLT_TRC(slot, "%s", " - skipping, slot is empty\n");
                 continue;
             }
@@ -1014,7 +1184,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
 
             // fraction of the Longest Common Prefix length with respect to the input prompt length
-            const size_t lcp_len = tokens.get_common_prefix(task.tokens);
+            // fork (modelai): of a compacted slot, only its own conversation gets more than the tokens before the range
+            const size_t lcp_len = slot.prompt->get_usable_prefix(task.tokens, task.params.message_hashes);
             const float f_sim_cur = float(lcp_len) / task.tokens.size();
 
             SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity);
@@ -1072,7 +1243,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // the checks above only tell if the outgoing state is worth saving
     // the cache can still hold a better start for this task, so ask it
-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
+    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx, task.params.message_hashes);
 
     return { ret->id, update_cache };
 }

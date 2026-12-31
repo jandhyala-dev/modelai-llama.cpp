@@ -129,6 +129,9 @@ struct task_params {
     // message spans for checkpointing
     common_chat_msg_spans message_spans;
 
+    // fork (modelai): the messages of a chat request, see hash_chat_messages(). Empty for a plain prompt
+    server_message_hashes message_hashes;
+
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
 
@@ -351,6 +354,7 @@ struct server_task {
         params.chat_format = session.format();
         params.antiprompt.insert(params.antiprompt.end(), session.additional_stops().begin(), session.additional_stops().end());
         params.message_spans = tokens.find_message_spans(session.message_delimiters());
+        params.message_hashes = session.message_hashes;
     }
 
     void add_child(int id_parent, int id_child) {
