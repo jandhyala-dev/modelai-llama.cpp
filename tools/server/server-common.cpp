@@ -360,7 +360,7 @@ bool are_lora_equal(
 std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_info> & loras) {
     std::vector<size_t> enabled_ids;
     for (size_t i = 0; i < loras.size(); ++i) {
-        if (loras[i].scale > 0) {
+        if (loras[i].scale != 0) {
             enabled_ids.push_back(i);
         }
     }

@@ -171,13 +171,14 @@ def find_limit(monkeypatch, part, room):
         "checkpoints":  other.find(struct.pack("<II", 0x504b4353, 1)),  # "SCKP"
         "draft":        other.rfind(struct.pack("<II", 0x54464453, 1)), # "SDFT"
         "conversation": other.rfind(struct.pack("<II", 0x54484353, 1)), # "SCHT"
+        "adapters":     other.rfind(struct.pack("<II", 0x41524c53, 1)), # "SLRA"
     }
-    assert 0 < offset["checkpoints"] < offset["draft"] < offset["conversation"], "the file does not have all parts"
+    assert 0 < offset["checkpoints"] < offset["draft"] < offset["conversation"] < offset["adapters"], "the file does not have all parts"
     if part == "state":
         return offset["checkpoints"] // 2
     if room == "its start":
-        return offset[part] + 20
-    return {"draft": offset["conversation"], "conversation": len(other)}[part] - 1
+        return offset[part] + 12
+    return {"draft": offset["conversation"], "conversation": offset["adapters"], "adapters": len(other)}[part] - 1
 
 
 # the last bytes of an appendix are written when the file is closed
@@ -187,6 +188,8 @@ def find_limit(monkeypatch, part, room):
     ("draft",        "all but the last byte", "incomplete draft state"),
     ("conversation", "its start",             "incomplete conversation"),
     ("conversation", "all but the last byte", "incomplete conversation"),
+    ("adapters",     "its start",             "incomplete adapters"),
+    ("adapters",     "all but the last byte", "incomplete adapters"),
 ])
 def test_failed_append_keeps_the_last_good_file(monkeypatch, part, room, message):
     use_checkpoints_and_draft()
@@ -200,6 +203,7 @@ def test_failed_append_keeps_the_last_good_file(monkeypatch, part, room, message
     ("draft",        "its start"),
     ("draft",        "all but the last byte"),
     ("conversation", "all but the last byte"),
+    ("adapters",     "all but the last byte"),
 ])
 def test_server_that_is_killed_during_a_save(monkeypatch, part, room):
     """The last good file is there, byte for byte, and a new server goes on from it. What was written has another name, does not

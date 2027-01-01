@@ -212,7 +212,7 @@ def test_text_that_goes_on_with_other_last_tokens(end: str, longer: str, other: 
         if way == "from a file" or is_old:
             size = slot_action("save")["n_written"]
             if is_old:
-                size -= CHAT_SIZE
+                size -= CHAT_SIZE + LORA_SIZE
                 os.truncate(os.path.join(server.slot_save_path, "slot.bin"), size)
             assert slot_action("restore")["n_read"] == size
         elif way == "from the disk":
@@ -430,10 +430,13 @@ def test_two_conversations_take_turns_in_one_slot(cache: str, kind: str, tmp_pat
     assert max_diff(res, alone) < SAME
 
 
-# the last part of a slot file names the conversation: magic, version, 8 bytes size, p0, p1, the number and the hash of the messages,
+# a part of a slot file names the conversation: magic, version, 8 bytes size, p0, p1, the number and the hash of the messages,
 # the number of tokens, the hash of all but the last 8, the last 8
 CHAT_MAGIC = b"SCHT"
 CHAT_SIZE  = 4 + 4 + 8 + 4 + 4 + 4 + 32 + 4 + 32 + 8 * 4
+
+# the last one names the adapters, here there are none: magic, version, 8 bytes size, the start of an aLoRA
+LORA_SIZE = 4 + 4 + 8 + 4
 
 
 @pytest.mark.parametrize("change", [
@@ -454,14 +457,15 @@ def test_slot_file_names_the_conversation(change: str):
     with open(path, "rb") as f:
         data = bytearray(f.read())
     assert saved["n_written"] == len(data)
-    pos = len(data) - CHAT_SIZE
+    pos = len(data) - LORA_SIZE - CHAT_SIZE
     assert data[pos:pos + 4] == CHAT_MAGIC
-    assert struct.unpack("<IQiiI32xI32x8i", data[pos + 4:]) == (1, CHAT_SIZE - 16, 0, len(first) + 8 - 1, 0, len(first), *first[-8:])
+    assert struct.unpack("<IQiiI32xI32x8i", data[pos + 4:pos + CHAT_SIZE]) == (1, CHAT_SIZE - 16, 0, len(first) + 8 - 1, 0, len(first), *first[-8:])
+    assert data[pos + CHAT_SIZE:] == b"SLRA" + struct.pack("<IQi", 1, 4, -1)
     n_read = len(data) if change == "none" else pos
     if change == "older version":
         del data[pos:]
     elif change == "without the last byte":
-        del data[-1:]
+        del data[pos + CHAT_SIZE - 1:]
     elif change != "none":
         offset, value = {
             "other magic": (0, 1), "other part version": (4, 2), "other size": (8, CHAT_SIZE - 15), "other start": (16, 1), "other end": (20, 99),
