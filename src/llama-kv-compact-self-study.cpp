@@ -16,9 +16,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <numeric>
 #include <random>
+#include <utility>
 
 // ---------------------------------------------------------------------------
 // llama_q_capture_state
@@ -27,6 +29,7 @@
 void llama_q_capture_state::reset(int32_t n_layers_, uint32_t n_embd_head_, uint32_t n_head_q_,
                                   uint32_t n_reserve) {
     active   = false;
+    error    = nullptr;
     n_layers = n_layers_;
     layers.resize(n_layers_);
     const size_t floats_per_token = (size_t)n_embd_head_ * n_head_q_;
@@ -120,6 +123,9 @@ void llama_q_capture_state::append_from_tensor(int32_t il, const struct ggml_ten
 }
 
 void llama_q_capture_state::finalize_step() {
+    if (error) {
+        std::rethrow_exception(std::exchange(error, nullptr));
+    }
     for (auto & lq : layers) {
         if (lq.has_pending) {
             // Commit: count the token(s) written in this step.
@@ -225,7 +231,7 @@ int32_t llama_kv_compact_decode(
         /*seq_id   =*/ seq_ids.data(),
         /*logits   =*/ nullptr,
     };
-    return llama_decode(ctx, batch);
+    return [&]() noexcept { return llama_decode(ctx, batch); }();
 }
 
 llama_token llama_kv_compact_first_token(struct llama_context * ctx, llama_token first_token) {
@@ -270,10 +276,14 @@ public:
     // false: the sequence could not be brought back, it is removed
     bool undo() {
         llama_memory_t mem = llama_get_memory(ctx);
-        if (llama_state_seq_set_data_ext(ctx, state.data(), state.size(), seq_id, flags) == state.size() &&
-            llama_memory_seq_rm(mem, seq_id, pos_max + 1, -1) &&
-            llama_memory_seq_pos_max(mem, seq_id) == pos_max) {
-            return true;
+        try {
+            if (llama_state_seq_set_data_ext(ctx, state.data(), state.size(), seq_id, flags) == state.size() &&
+                llama_memory_seq_rm(mem, seq_id, pos_max + 1, -1) &&
+                llama_memory_seq_pos_max(mem, seq_id) == pos_max) {
+                return true;
+            }
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
         }
         llama_memory_seq_rm(mem, seq_id, -1, -1);
         return false;
@@ -349,37 +359,42 @@ bool llama_kv_compact_self_study_generate(
     q_state.active = true;
     ctx->set_eval_callback(llama_q_capture_eval_callback, &q_state);
 
-    // 4. Autoregressive generation loop
+    // 4. Autoregressive generation loop. An exception has to wait for steps 5 and 6: q_state is gone with the caller
+    std::exception_ptr error;
     uint32_t n_generated = 0;
-    for (uint32_t i = 0; i < n_generate; i++) {
-        if (llama_kv_compact_decode(ctx, seq_id, pos_max + 1 + (llama_pos) i, &token, 1) != 0) {
-            LLAMA_LOG_ERROR("self-study: decode failed at step %u\n", i);
-            // Clear any pending state from partial cb_eval callbacks
-            // that may have fired before the decode failure.
-            for (auto & lq : q_state.layers) {
-                if (lq.has_pending) {
-                    // Discard uncommitted data: revert to pre-pending size
-                    lq.data.resize(lq.pending_off);
-                    lq.has_pending = false;
+    try {
+        for (uint32_t i = 0; i < n_generate; i++) {
+            if (llama_kv_compact_decode(ctx, seq_id, pos_max + 1 + (llama_pos) i, &token, 1) != 0) {
+                LLAMA_LOG_ERROR("self-study: decode failed at step %u\n", i);
+                // Clear any pending state from partial cb_eval callbacks
+                // that may have fired before the decode failure.
+                for (auto & lq : q_state.layers) {
+                    if (lq.has_pending) {
+                        // Discard uncommitted data: revert to pre-pending size
+                        lq.data.resize(lq.pending_off);
+                        lq.has_pending = false;
+                    }
                 }
+                break;
             }
-            break;
+
+            // cb_eval fires during decode, capturing Q tensors.
+            // Commit this step's pending data before the next decode.
+            q_state.finalize_step();
+            n_generated++;
+
+            // Sample next token
+            const float * logits = llama_get_logits_ith(ctx, -1);
+            if (!logits) {
+                LLAMA_LOG_ERROR("self-study: no logits at step %u\n", i);
+                break;
+            }
+            token = sample_with_temperature(logits, n_vocab, temperature, rng);
+
+            // Do NOT stop on EOS — continue for Q diversity (text is discarded)
         }
-
-        // cb_eval fires during decode, capturing Q tensors.
-        // Commit this step's pending data before the next decode.
-        q_state.finalize_step();
-        n_generated++;
-
-        // Sample next token
-        const float * logits = llama_get_logits_ith(ctx, -1);
-        if (!logits) {
-            LLAMA_LOG_ERROR("self-study: no logits at step %u\n", i);
-            break;
-        }
-        token = sample_with_temperature(logits, n_vocab, temperature, rng);
-
-        // Do NOT stop on EOS — continue for Q diversity (text is discarded)
+    } catch (...) {
+        error = std::current_exception();
     }
 
     // 5. Restore previous cb_eval
@@ -390,6 +405,9 @@ bool llama_kv_compact_self_study_generate(
     if (!undo.undo()) {
         LLAMA_LOG_ERROR("self-study: failed to remove the generated tokens, seq %d is removed\n", seq_id);
         return false;
+    }
+    if (error) {
+        std::rethrow_exception(error);
     }
 
     LLAMA_LOG_INFO("self-study: captured Q from %u tokens (temp=%.1f, seq %d)\n",
@@ -512,7 +530,11 @@ bool llama_q_capture_eval_callback(struct ggml_tensor * t, bool ask, void * user
 
     // Receive phase: copy tensor data into capture state
     if (il >= 0) {
-        state->append_from_tensor(il, t);
+        try {
+            state->append_from_tensor(il, t);
+        } catch (...) {
+            state->error = std::current_exception();
+        }
     }
 
     return true;  // continue graph computation

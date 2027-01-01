@@ -13,10 +13,12 @@
 //   4. a decode or encode without enough memory returns an error and changes nothing, and works as soon as there is enough;
 //   5. after each of these failures, all memory that was lost comes back at once, and not in a later decode. So it does after a decode
 //      or a reservation that failed because its graph is larger than the reserved ones;
-//   6. the weights take one row for each layer, and not one for each token of a ubatch.
+//   6. the weights take one row for each layer, and not one for each token of a ubatch;
+//   7. a compaction without enough memory of the host fails too, with every method: it throws nothing, and the sequences go on.
 //
 // For 2 to 4, a device with memory of its own runs the same thing again and again, and each time another allocation fails: only that
-// one, or all from that one on. For 1, it also runs with buffers of a limited size, and with some layers of the model on the CPU.
+// one, or all from that one on. For 1, it also runs with buffers of a limited size, and with some layers of the model on the CPU. For 7,
+// some of the calls of operator new fail.
 //
 // Without a model, it checks the MoE cache, which keeps experts in the part of the compute buffer that only large ubatches use: small
 // ubatches with compacted tokens need more of it than the ones without.
@@ -24,7 +26,9 @@
 // With --random, it decodes random ubatches in as many random contexts for each model, on the default device, on the test device and
 // with a part of the model on the CPU, some of them with samplers on the device, with the few outputs of the server, or with what a
 // draft model reads. The logits must be the ones of a context that has the kept tokens in cells. A failure prints the seed of its
-// context, which gives the same one again as the first of a run, on every platform.
+// context, which gives the same one again as the first of a run, on every platform. On a GPU, a model with experts can fail without a
+// defect: the two contexts split a batch differently, and rounding decides between two experts that are equally good (clover_moe-moe
+// with seed 91018: their scores are 1e-5 apart). Then the logits of a single output differ, and the ones after it do not.
 //
 // usage: test-kv-compact-memory [<model>...]
 //        test-kv-compact-memory --random <contexts> <first seed> <model>...
@@ -39,6 +43,9 @@
 #include "src/llama-context.h"
 #include "src/llama-ext.h"
 #include "src/llama-kv-cache.h"
+#include "src/llama-kv-compact-on-policy.h"
+#include "src/llama-kv-compact-prefill-q.h"
+#include "src/llama-kv-compact-self-study.h"
 #include "src/llama-kv-compact-utils.h"
 #include "src/llama-model.h"
 
@@ -48,12 +55,89 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
+#include <new>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
+
+// The memory of the host, in this thread. The libraries call these functions too, but the DLLs of Windows do not
+struct new_failure {
+    int    i     = 0; // this call fails, 0: none. The other fields say which calls count
+    size_t n_min = 0; // bytes
+    int    step  = 0; // of the compaction, 0: all
+
+    enum { ALWAYS, WITH_CALLBACK, AFTER_CALLBACK } when = ALWAYS; // while the context has an eval callback, or when it is gone again
+
+    bool rest = false; // all calls after it fail too
+};
+
+static thread_local new_failure           new_failing;
+static thread_local const llama_context * new_ctx          = nullptr;
+static thread_local int                   new_step         = 0;
+static thread_local bool                  new_had_callback = false;
+static thread_local int                   n_new            = 0; // calls that count, since the last fail_new()
+static thread_local int                   n_new_failed     = 0;
+
+static void fail_new(const new_failure & failure, const llama_context * ctx = nullptr) {
+    new_failing      = failure;
+    new_ctx          = ctx;
+    new_step         = 0;
+    new_had_callback = false;
+    n_new            = 0;
+    n_new_failed     = 0;
+}
+
+static bool counts_new(size_t size) {
+    if (new_ctx && new_failing.when != new_failure::ALWAYS) {
+        const bool has_callback = new_ctx->get_cparams().cb_eval != nullptr;
+        new_had_callback = new_had_callback || has_callback;
+        if (!new_had_callback || has_callback != (new_failing.when == new_failure::WITH_CALLBACK)) {
+            return false;
+        }
+    }
+    return size >= new_failing.n_min && (new_failing.step == 0 || new_failing.step == new_step);
+}
+
+void * operator new(size_t size) {
+    if (counts_new(size) && (++n_new == new_failing.i || (n_new_failed > 0 && new_failing.rest))) {
+        n_new_failed++;
+        throw std::bad_alloc();
+    }
+    if (void * ptr = std::malloc(std::max<size_t>(size, 1))) {
+        return ptr;
+    }
+    throw std::bad_alloc();
+}
+
+void * operator new(size_t size, const std::nothrow_t &) noexcept {
+    try {
+        return operator new(size);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+
+// not inlined: GCC would see memory from operator new that goes to free(), and warn
+LLAMA_ATTRIBUTE_NOINLINE static void free_memory(void * ptr) {
+    std::free(ptr);
+}
+
+void operator delete(void * ptr) noexcept {
+    free_memory(ptr);
+}
+
+void operator delete(void * ptr, size_t) noexcept {
+    free_memory(ptr);
+}
+
+void operator delete(void * ptr, const std::nothrow_t &) noexcept {
+    free_memory(ptr);
+}
 
 namespace {
 
@@ -1291,6 +1375,231 @@ void check_no_memory(llama_model * model, const setup & s) {
     }
 }
 
+struct compaction {
+    const char * name;
+    bool         decodes; // it generates text or computes the prompt again, and brings the sequence back or removes it
+
+    std::function<bool(const context &)> run;
+};
+
+// The methods, the way the server runs them
+std::vector<compaction> compactions(const llama_model * model, bool reclaim) {
+    constexpr int         n_keep      = 24; // few, the solver takes long for many
+    constexpr llama_pos   pos1        = n_prompt - n_live;
+    constexpr llama_token first_token = 5;
+
+    std::vector<llama_token> tokens;
+    for (llama_pos pos = 0; pos < n_prompt; ++pos) {
+        tokens.push_back(make_token(0, pos, llama_vocab_n_tokens(llama_model_get_vocab(model))));
+    }
+
+    const auto with_api = [=](llama_compact_method method) {
+        return [=](const context & c) {
+            llama_compact_params params = llama_compact_default_params();
+            params.method             = method;
+            params.target_tokens      = n_keep;
+            params.live_suffix_tokens = n_live;
+            params.reclaim            = reclaim;
+            return llama_kv_cache_compact(c.ctx.get(), 0, params) > 0;
+        };
+    };
+    const auto with_cache = [=](const std::function<bool(llama_context *, llama_kv_cache &)> & compact) {
+        return [=](const context & c) {
+            llama_context  * ctx = c.ctx.get();
+            llama_kv_cache & kv  = *c.kv();
+            if (!llama_kv_compact_settle_cache(ctx, &kv)) {
+                return false;
+            }
+            new_step = 1;
+            if (!compact(ctx, kv)) {
+                kv.compacted_prefix_clear(0, true);
+                return false;
+            }
+            new_step = 2;
+            if (!llama_kv_compact_put_into_use(ctx, &kv, 0)) {
+                return false;
+            }
+            new_step = 3;
+            return !reclaim || kv.compacted_prefix_reclaim_live_kv(0);
+        };
+    };
+
+    return {
+        { "select",     false, with_api(LLAMA_COMPACT_METHOD_SELECT)     },
+        { "solver",     false, with_api(LLAMA_COMPACT_METHOD_SOLVER)     },
+        { "omp",        false, with_api(LLAMA_COMPACT_METHOD_OMP)        },
+        { "nonuniform", false, with_api(LLAMA_COMPACT_METHOD_NONUNIFORM) },
+        { "chunked",    false, with_api(LLAMA_COMPACT_METHOD_CHUNKED)    },
+        { "self study", true,  with_cache([](llama_context * ctx, llama_kv_cache & kv) {
+            llama_kv_compact_self_study_config config;
+            config.n_generate  = n_keep/2; // with fewer queries than kept tokens it would be "select"
+            config.n_rounds    = 2;
+            config.first_token = first_token;
+            return kv.compacted_prefix_self_study_from_live_kv(ctx, 0, n_keep, pos1, config);
+        }) },
+        { "on policy", true, with_cache([](llama_context * ctx, llama_kv_cache & kv) {
+            llama_kv_compact_on_policy_config config;
+            config.n_generate  = 3;
+            config.first_token = first_token;
+            return kv.compacted_prefix_iterative_on_policy_from_live_kv(ctx, 0, n_keep, pos1, nullptr, 0, config);
+        }) },
+        { "sequential on policy", true, with_cache([](llama_context * ctx, llama_kv_cache & kv) {
+            llama_kv_compact_sequential_config config;
+            config.n_generate_q = 2;
+            config.first_token  = first_token;
+            return kv.compacted_prefix_sequential_on_policy_from_live_kv(ctx, 0, n_keep, pos1, nullptr, 0, config);
+        }) },
+        { "context prefill", true, with_cache([tokens](llama_context * ctx, llama_kv_cache & kv) {
+            return llama_kv_compact_prefill_q_from_live_kv(ctx, kv, 0, n_keep, pos1, tokens.data(), tokens.size(), {});
+        }) },
+        // the last one: more cells stay than go, so the reclaim writes some of them where others were
+        { "select of the first tokens", false, with_cache([](llama_context *, llama_kv_cache & kv) {
+            return kv.compacted_prefix_select_from_live_kv(0, n_keep, n_prompt/3);
+        }) },
+    };
+}
+
+// A compaction also needs memory of the host: for the compacted tokens of all layers, and for the queries that a method captures in all of
+// them. In each run one call of operator new fails, or also all calls after it. Nothing above a compaction catches an exception, so it must
+// not throw: it fails, and the sequences go on as they were. After the compacted tokens are in use, a reclaim without memory leaves the other
+// cells where they are. A method that decodes can also have lost its sequence, or it keeps the result of a step before. The small calls of a
+// decode, and of a state that is saved or loaded, end the process as they do for a request. So of its calls only the large ones fail, and a
+// few small ones around the decodes: while the context has the callback of the method, and where the sequence is brought back
+void check_no_host_memory(llama_model * model, const setup & s, const compaction & method, bool each_step) {
+    const std::string name = s.name() + ", " + method.name + " without memory of the host";
+
+    std::vector<logits> ref_other;
+    bytes state_0, state_1;
+    {
+        context c(model, s);
+        fill(c);
+        state_0 = c.save(0);
+        state_1 = c.save(1);
+        GGML_ASSERT(next(c, 1, &ref_other) == 0);
+    }
+
+    // some of the calls that count: the first ones, the last ones, and others between them
+    static int n_added = 0;
+    bytes               ref_state;
+    std::vector<logits> ref;
+    std::vector<std::pair<new_failure, std::string>> failures;
+    const auto add_failure = [&](new_failure failure, int i, const std::string & call, bool rest = false) {
+        failure.i    = i;
+        failure.rest = rest;
+        failures.emplace_back(failure, "call " + std::to_string(i) + call + (rest ? " and the rest" : ""));
+    };
+    const auto add = [&](const new_failure & calls, int n_first, int n_between, int n_last) {
+        context c(model, s);
+        fill(c);
+        fail_new(calls, c.ctx.get());
+        const bool ok    = method.run(c);
+        const int  n_all = n_new;
+        fail_new({});
+        ref_state = c.save(0);
+        check(ok && next(c, 0, &ref) == 0, name + ": works when no allocation fails");
+
+        const int n_rest = n_all - n_first - n_last;
+        if (n_rest < n_between) {
+            std::printf("%s: skipped, the library has an operator new of its own\n", name.c_str());
+            return;
+        }
+        const std::string call = " of " + std::to_string(n_all) + (calls.step > 0 ? " of step " + std::to_string(calls.step) : "");
+        for (int i = 1; i <= n_first; ++i) {
+            add_failure(calls, i, call);
+        }
+        for (int i = 0; i < n_between; ++i) {
+            add_failure(calls, 1 + n_first + (n_added*7 + i*n_rest)/n_between % n_rest, call, /*rest =*/ i % 2 == 1);
+        }
+        for (int i = n_all; i > n_all - n_last; --i) {
+            add_failure(calls, i, call);
+        }
+        if (n_first > 0) {
+            add_failure(calls, 1, call, /*rest =*/ true);
+        }
+        n_added++;
+    };
+    if (each_step) {
+        for (int step = 1; step <= 3; ++step) {
+            add({ 0, 0, step }, 2, 3, 3);
+        }
+    } else {
+        add({ 0, method.decodes ? size_t(64*1024) : 0 }, 0, 4, 2);
+    }
+    if (method.decodes && !failures.empty()) {
+        new_failure calls;
+        calls.when = new_failure::WITH_CALLBACK;
+        for (int i = 1; i <= 3; ++i) { // the batch of the first decode has three arrays
+            add_failure(calls, i, " with the callback");
+        }
+        add_failure(calls, 1, " with the callback", /*rest =*/ true);
+
+        if (const context c(model, s); c.kv() == c.mem()) { // other memories load a state there
+            calls.when = new_failure::AFTER_CALLBACK;
+            for (int i = 1; i <= 4; ++i) {
+                add_failure(calls, i, " after the callback");
+            }
+            add_failure(calls, 1, " after the callback", /*rest =*/ true);
+        }
+    }
+
+    for (const auto & [failure, call] : failures) {
+        const std::string what = name + ", " + call;
+
+        context c(model, s);
+        fill(c);
+        bool ok    = false;
+        bool threw = false;
+        fail_new(failure, c.ctx.get());
+        try {
+            ok = method.run(c);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        const int n_failing = n_new_failed;
+        fail_new({});
+
+        check(failure.rest ? n_failing > 0 : n_failing == 1, what + ": fails");
+        check(!threw,         what + ": no exception leaves the compaction");
+        check(c.ctx->get_cparams().cb_eval == nullptr, what + ": no callback stays in the context");
+
+        check(c.save(1) == state_1, what + ": the other sequence is as it was");
+        std::vector<logits> res;
+        if (!ok) {
+            check(!c.kv()->compacted_prefix_enabled(0), what + ": a compaction that fails leaves no compacted tokens");
+            if (method.decodes && llama_memory_seq_pos_max(c.mem(), 0) == -1) {
+                GGML_ASSERT(decode(c, { { 0, 0, n_prompt } }) == 0);
+            } else {
+                check(c.save(0) == state_0, what + ": a compaction that fails leaves the sequence as it was");
+            }
+            check(method.run(c), what + ": the next one works");
+        }
+        if (!method.decodes) {
+            check(c.save(0) == ref_state, what + ": the cells and the compacted tokens are the ones of the reference");
+        }
+        check(next(c, 0, &res) == 0, what + ": a decode after it works");
+        if (!ok || !method.decodes) {
+            check(same(res, ref), what + ": the decode gives the logits of the reference");
+        }
+        check(next(c, 1, &res) == 0 && same(res, ref_other), what + ": a decode of the other sequence gives its logits");
+    }
+}
+
+// "select" runs with each of the four caches, the other methods with one of them, and with another one for the next model
+void check_no_host_memory(llama_model * model, const setup & s) {
+    const std::vector<compaction> methods = compactions(model, s.reclaim);
+    for (size_t i = 0; i + 1 < methods.size(); ++i) {
+        if (i == 0 || (i + model->arch) % 4 == size_t(2*s.unified + s.flash)) {
+            check_no_host_memory(model, s, methods[i], /*each_step =*/ false);
+        }
+    }
+    if (!s.unified) {
+        // the reclaim moves the cells. Those of V need more memory than those of K
+        setup s_move = s;
+        s_move.type_k = GGML_TYPE_Q8_0;
+        check_no_host_memory(model, s_move, methods.back(), /*each_step =*/ true);
+    }
+}
+
 // A decode that needs more memory than was reserved, and does not get it, leaves no compute buffer. The next graph gets one of its own
 // size, and the plans that were saved are for a larger one.
 // With a K-shift before the decode, the reservation after the shift needs the memory. If a second try works, so does the decode, and
@@ -1510,7 +1819,7 @@ void check_encode(llama_model * model) {
 int main(int argc, char ** argv) {
     llama_backend_init();
     llama_log_set([](ggml_log_level, const char * text, void *) { // the failures log errors
-        n_banks_moved += std::string(text).find("the MoE cache banks moved") != std::string::npos;
+        n_banks_moved += std::strstr(text, "the MoE cache banks moved") != nullptr; // without operator new
     }, nullptr);
 
     ggml_backend_dev_t test_devices[] = { test_device(), nullptr };
@@ -1667,11 +1976,13 @@ int main(int argc, char ** argv) {
                     s.n_gpu_layers = flash == weights ? 1 : 2;
                     for (const int n_ubatch : { ::n_ubatch, n_small + 1 }) {
                         s.n_ubatch = n_ubatch;
-                        check_growth(models_part[s.n_gpu_layers].get(), s);
-                        check_full  (models_part[s.n_gpu_layers].get(), s);
+                        check_growth (models_part[s.n_gpu_layers].get(), s);
+                        check_full   (models_part[s.n_gpu_layers].get(), s);
+                        check_setting(models_part[s.n_gpu_layers].get(), s);
                     }
                 }
                 check_no_memory(model_test.get(), { unified, flash, /*.weights =*/ flash == unified, /*.reclaim =*/ flash });
+                check_no_host_memory(model_test.get(), { unified, flash, /*.weights =*/ false, /*.reclaim =*/ true });
                 setup s_many = { unified, flash, /*.weights =*/ flash, /*.reclaim =*/ true };
                 s_many.n_gpu_layers = unified ? 2 : 1; // with 2, a layer with attention is on the device for all ubatches
                 s_many.n_seq_max    = n_small + 9;

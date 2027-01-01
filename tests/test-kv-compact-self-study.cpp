@@ -401,6 +401,37 @@ int main() {
     }
 
     // -----------------------------------------------------------------------
+    // Test 8b: an exception in the callback does not pass through the decode, the next finalize_step() throws it
+    // -----------------------------------------------------------------------
+    {
+        const float data[] = {1.0f, 2.0f, 3.0f, 4.0f};
+        tensor_ctx tc;
+        if (!check(test_prefix, make_f32_tensor_3d(tc, "Qcur-0", 2, 2, 1, data),
+                   "callback exception: create tensor", rc)) return rc;
+        tc.t->ne[0] = tc.t->ne[1] = int64_t(1) << 31; // 2^62 floats, more than a std::vector can have
+
+        llama_q_capture_state state;
+        state.reset(1, 1u << 31, 1u << 31);
+        state.active = true;
+        const auto throws = [&]() {
+            try {
+                state.finalize_step();
+            } catch (const std::exception &) {
+                return true;
+            }
+            return false;
+        };
+
+        if (!check(test_prefix, llama_q_capture_eval_callback(tc.t, false, &state), "callback exception: should return true (continue)", rc)) return rc;
+        if (!check(test_prefix,  throws(), "callback exception: the step should throw it", rc)) return rc;
+        if (!check(test_prefix, !throws(), "callback exception: the next step should not throw it again", rc)) return rc;
+
+        llama_q_capture_eval_callback(tc.t, false, &state);
+        state.reset(1, 2, 2);
+        if (!check(test_prefix, !throws(), "callback exception: a reset should forget it", rc)) return rc;
+    }
+
+    // -----------------------------------------------------------------------
     // Test 9: GQA regrouping — non-GQA (n_rep == 1)
     // -----------------------------------------------------------------------
     {

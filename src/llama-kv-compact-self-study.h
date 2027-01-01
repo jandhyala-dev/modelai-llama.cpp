@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -79,6 +80,10 @@ struct llama_q_capture_state {
     };
     std::vector<layer_q> layers;    // indexed by il
 
+    // An exception in the callback, most likely because there is no memory for the queries. It must not pass through the decode, so
+    // finalize_step() throws it.
+    std::exception_ptr error;
+
     // Initialize per-layer storage for n_layers layers.
     // n_reserve: expected number of tokens (pre-allocates to avoid hot-path realloc).
     // Must be called before activating the callback.
@@ -94,7 +99,7 @@ struct llama_q_capture_state {
     void append_from_tensor(int32_t il, const struct ggml_tensor * t);
 
     // Finalize the current decode step: commit pending data across all layers.
-    // Must be called by the generation loop after each llama_decode().
+    // Must be called by the generation loop after each llama_decode(). Throws if the callback could not store the queries.
     void finalize_step();
 };
 
@@ -113,7 +118,8 @@ struct llama_context;
 struct llama_hparams;
 
 // llama_decode() of tokens that follow each other in any sequence (llama_batch_get_one() only knows sequence 0).
-// The last token has an output.
+// The last token has an output. An exception out of the decode ends the process, as in the decodes of the requests: it can have
+// interrupted a change of the cells, and a compaction that fails must not go on with them.
 int32_t llama_kv_compact_decode(
         struct llama_context * ctx,
         llama_seq_id seq_id,

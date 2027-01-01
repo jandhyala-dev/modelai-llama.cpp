@@ -45,19 +45,21 @@ void type_to_float(const void * src, ggml_type type, float * dst, int64_t n) {
 // Calls f(i, row) for each cells[i], with a host copy of its row. The rows of size row_size start at offset.
 // A read of device memory waits for the device, so cells that lie close together share one read: on an M2 Pro a read
 // takes 140 us with private buffers. With shared ones, where it is a copy, the largest gap adds 1.5 us.
-template <typename F>
-void for_each_cell_row(const ggml_tensor * t, size_t offset, size_t row_size, const std::vector<uint32_t> & cells, F f) {
-    constexpr size_t max_gap  = 64*1024;
-    constexpr size_t max_read = 4*1024*1024;
+// A read has at most CELL_ROWS_MAX_READ bytes, or one row: with that much capacity in buf nothing is allocated here.
+constexpr size_t CELL_ROWS_MAX_READ = 4*1024*1024;
 
-    std::vector<uint8_t> buf;
+template <typename F>
+void for_each_cell_row(
+        const ggml_tensor * t, size_t offset, size_t row_size, const std::vector<uint32_t> & cells, std::vector<uint8_t> & buf, F f) {
+    constexpr size_t max_gap = 64*1024;
+
     for (size_t i = 0; i < cells.size(); ) {
         const uint32_t first = cells[i];
 
         size_t end = i + 1;
         while (end < cells.size() && cells[end] > cells[end - 1] &&
                 size_t(cells[end] - cells[end - 1])*row_size <= max_gap &&
-                size_t(cells[end] - first + 1)*row_size <= max_read) {
+                size_t(cells[end] - first + 1)*row_size <= CELL_ROWS_MAX_READ) {
             ++end;
         }
 
@@ -659,9 +661,14 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
-    // fork (modelai)
+    // fork (modelai): a compaction that fails for lack of memory removes the sequence, if it cannot bring it back. So that needs none
     for (llama_seq_id s = 0; s < (llama_seq_id) seq_to_stream.size(); ++s) {
-        if (seq_id < 0 || seq_id == s) {
+        if ((seq_id >= 0 && seq_id != s) || !compacted_prefix.get_seq(s)->enabled) {
+            continue;
+        }
+        if (p0 == 0 && p1 == std::numeric_limits<llama_pos>::max()) {
+            compacted_prefix_clear(s, false);
+        } else {
             compacted_prefix_seq_rm(s, { p0, p1 });
         }
     }
@@ -1256,13 +1263,28 @@ void llama_kv_cache::compacted_prefix_pack_stream_tensors(
     const uint32_t n_live = live_cell_idxs.size();
     const uint32_t kv_size = get_size();
 
+    // all memory before the first row moves: an allocation that fails must not leave some of the layers moved and others not
+    size_t max_row_size = 0;
+    for (const auto & layer : layers) {
+        if (const auto * k = layer.k_stream[strm]) {
+            max_row_size = std::max(max_row_size, ggml_row_size(k->type, hparams.n_embd_k_gqa(layer.il)));
+        }
+        if (const auto * v = layer.v_stream[strm]) {
+            max_row_size = std::max(max_row_size, v_trans ? ggml_type_size(v->type) : ggml_row_size(v->type, hparams.n_embd_v_gqa(layer.il)));
+        }
+    }
+    std::vector<uint8_t> packed;
+    std::vector<uint8_t> rows;
+    packed.reserve(size_t(n_live) * max_row_size);
+    rows.reserve(std::max(max_row_size, CELL_ROWS_MAX_READ));
+
     for (const auto & layer : layers) {
         auto * k = layer.k_stream[strm];
         if (k) {
             const size_t row_size = ggml_row_size(k->type, hparams.n_embd_k_gqa(layer.il));
-            std::vector<uint8_t> packed(size_t(n_live) * row_size);
+            packed.resize(size_t(n_live) * row_size);
 
-            for_each_cell_row(k, 0, row_size, live_cell_idxs, [&](size_t i, const uint8_t * row) {
+            for_each_cell_row(k, 0, row_size, live_cell_idxs, rows, [&](size_t i, const uint8_t * row) {
                 std::memcpy(packed.data() + i * row_size, row, row_size);
             });
 
@@ -1278,9 +1300,9 @@ void llama_kv_cache::compacted_prefix_pack_stream_tensors(
 
         if (!v_trans) {
             const size_t row_size = ggml_row_size(v->type, hparams.n_embd_v_gqa(layer.il));
-            std::vector<uint8_t> packed(size_t(n_live) * row_size);
+            packed.resize(size_t(n_live) * row_size);
 
-            for_each_cell_row(v, 0, row_size, live_cell_idxs, [&](size_t i, const uint8_t * row) {
+            for_each_cell_row(v, 0, row_size, live_cell_idxs, rows, [&](size_t i, const uint8_t * row) {
                 std::memcpy(packed.data() + i * row_size, row, row_size);
             });
 
@@ -1294,11 +1316,11 @@ void llama_kv_cache::compacted_prefix_pack_stream_tensors(
         // F-M-33: Guard that V type is not a block-quantized type (element-wise access assumes blck_size==1).
         GGML_ASSERT(ggml_blck_size(v->type) == 1 && "compacted V copy assumes non-block-quantized type");
         const size_t v_size_el = ggml_type_size(v->type);
-        std::vector<uint8_t> packed(size_t(n_live) * v_size_el);
+        packed.resize(size_t(n_live) * v_size_el);
 
         for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
             const size_t offset = size_t(j) * kv_size * v_size_el;
-            for_each_cell_row(v, offset, v_size_el, live_cell_idxs, [&](size_t i, const uint8_t * row) {
+            for_each_cell_row(v, offset, v_size_el, live_cell_idxs, rows, [&](size_t i, const uint8_t * row) {
                 std::memcpy(packed.data() + i * v_size_el, row, v_size_el);
             });
 
@@ -1332,47 +1354,52 @@ bool llama_kv_cache::compacted_prefix_reclaim_live_kv(llama_seq_id seq_id) {
 
     compacted_prefix_free_hidden_cells(seq_id);
 
-    std::vector<uint32_t> keep_idxs;
-    keep_idxs.reserve(cells.get_used());
-    bool shared = false;
-    for (uint32_t idx = 0; idx < cells.used_max_p1(); ++idx) {
-        if (cells.is_empty(idx)) {
-            continue;
-        }
-        keep_idxs.push_back(idx);
-        shared = shared || cells.seq_count(idx) != 1 || !cells.seq_has(idx, seq_id);
-    }
-
-    // another sequence holds cells in this stream (a unified cache): free the cells in place. Moving
-    // that sequence's cells would race with a decode of it still in flight and copy every cell of the
-    // stream; the freed cells are reused by the next allocations instead.
-    if (shared) {
-        return true;
-    }
-
-    // the stream holds only this sequence: move its remaining cells to the front so that the active
-    // window shrinks
-    bool already_dense = true;
-    for (uint32_t i = 0; i < keep_idxs.size(); ++i) {
-        if (keep_idxs[i] != i) {
-            already_dense = false;
-            break;
-        }
-    }
-
-    if (!already_dense) {
-        compacted_prefix_pack_stream_tensors(strm, keep_idxs);
-
-        llama_kv_cells packed;
-        packed.resize(cells.size());
-        if (!keep_idxs.empty()) {
-            packed.set(0, cells.cp(keep_idxs));
+    // from here on the cells are free, also if there is no memory to move the other ones
+    try {
+        std::vector<uint32_t> keep_idxs;
+        keep_idxs.reserve(cells.get_used());
+        bool shared = false;
+        for (uint32_t idx = 0; idx < cells.used_max_p1(); ++idx) {
+            if (cells.is_empty(idx)) {
+                continue;
+            }
+            keep_idxs.push_back(idx);
+            shared = shared || cells.seq_count(idx) != 1 || !cells.seq_has(idx, seq_id);
         }
 
-        cells = std::move(packed);
-    }
+        // another sequence holds cells in this stream (a unified cache): free the cells in place. Moving
+        // that sequence's cells would race with a decode of it still in flight and copy every cell of the
+        // stream; the freed cells are reused by the next allocations instead.
+        if (shared) {
+            return true;
+        }
 
-    v_heads[strm] = keep_idxs.size();
+        // the stream holds only this sequence: move its remaining cells to the front so that the active
+        // window shrinks
+        bool already_dense = true;
+        for (uint32_t i = 0; i < keep_idxs.size(); ++i) {
+            if (keep_idxs[i] != i) {
+                already_dense = false;
+                break;
+            }
+        }
+
+        if (!already_dense) {
+            llama_kv_cells packed;
+            packed.resize(cells.size());
+            if (!keep_idxs.empty()) {
+                packed.set(0, cells.cp(keep_idxs));
+            }
+
+            compacted_prefix_pack_stream_tensors(strm, keep_idxs);
+
+            cells = std::move(packed);
+        }
+
+        v_heads[strm] = keep_idxs.size();
+    } catch (const std::bad_alloc &) {
+        LLAMA_LOG_WARN("%s: seq %d: no memory to move the remaining cells to the front, they stay where they are\n", __func__, seq_id);
+    }
     return true;
 }
 
@@ -1579,6 +1606,20 @@ void llama_kv_cache::compacted_prefix_hide_replaced_cells(
     }
 }
 
+template <typename F>
+bool llama_kv_cache::compacted_prefix_run(const char * method, F compact) {
+    try {
+        const bool ok = compact();
+        if (ok) {
+            compacted_prefix_last_method = method;
+        }
+        return ok;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: the compaction (%s) failed: %s\n", __func__, method, e.what());
+        return false;
+    }
+}
+
 bool llama_kv_cache::compacted_prefix_fit_from_live_kv(
         llama_seq_id seq_id,
         uint32_t target_tokens,
@@ -1588,9 +1629,9 @@ bool llama_kv_cache::compacted_prefix_fit_from_live_kv(
         uint32_t max_queries,
         int nnls_iters,
         float lambda) {
-    const bool ok = llama_kv_compact_fit_from_live_kv(*this, seq_id, target_tokens, live_suffix_pos0, stats, p0, max_queries, nnls_iters, lambda);
-    if (ok) { compacted_prefix_last_method = "fit"; }
-    return ok;
+    return compacted_prefix_run("fit", [&] {
+        return llama_kv_compact_fit_from_live_kv(*this, seq_id, target_tokens, live_suffix_pos0, stats, p0, max_queries, nnls_iters, lambda);
+    });
 }
 
 bool llama_kv_cache::compacted_prefix_select_from_live_kv(
@@ -1599,9 +1640,9 @@ bool llama_kv_cache::compacted_prefix_select_from_live_kv(
         llama_pos live_suffix_pos0,
         llama_kv_compact_pipeline_stats * stats,
         llama_pos p0) {
-    const bool ok = llama_kv_compact_select_from_live_kv(*this, seq_id, target_tokens, live_suffix_pos0, stats, p0);
-    if (ok) { compacted_prefix_last_method = "select"; }
-    return ok;
+    return compacted_prefix_run("select", [&] {
+        return llama_kv_compact_select_from_live_kv(*this, seq_id, target_tokens, live_suffix_pos0, stats, p0);
+    });
 }
 
 bool llama_kv_cache::compacted_prefix_omp_from_live_kv(
@@ -1613,9 +1654,9 @@ bool llama_kv_cache::compacted_prefix_omp_from_live_kv(
         uint32_t max_queries,
         int nnls_iters,
         float lambda) {
-    const bool ok = llama_kv_compact_omp_from_live_kv(*this, seq_id, target_tokens, live_suffix_pos0, stats, p0, max_queries, nnls_iters, lambda);
-    if (ok) { compacted_prefix_last_method = "omp"; }
-    return ok;
+    return compacted_prefix_run("omp", [&] {
+        return llama_kv_compact_omp_from_live_kv(*this, seq_id, target_tokens, live_suffix_pos0, stats, p0, max_queries, nnls_iters, lambda);
+    });
 }
 
 bool llama_kv_cache::compacted_prefix_self_study_from_live_kv(
@@ -1626,9 +1667,9 @@ bool llama_kv_cache::compacted_prefix_self_study_from_live_kv(
         const llama_kv_compact_self_study_config & config,
         llama_kv_compact_self_study_stats * stats,
         llama_pos p0) {
-    const bool ok = llama_kv_compact_self_study_from_live_kv(ctx, *this, seq_id, target_tokens, live_suffix_pos0, config, stats, p0);
-    if (ok) { compacted_prefix_last_method = "self-study"; }
-    return ok;
+    return compacted_prefix_run("self-study", [&] {
+        return llama_kv_compact_self_study_from_live_kv(ctx, *this, seq_id, target_tokens, live_suffix_pos0, config, stats, p0);
+    });
 }
 
 bool llama_kv_cache::compacted_prefix_chunked_self_study_from_live_kv(
@@ -1640,9 +1681,9 @@ bool llama_kv_cache::compacted_prefix_chunked_self_study_from_live_kv(
         llama_kv_compact_self_study_stats * stats,
         llama_pos p0,
         uint32_t chunk_size) {
-    const bool ok = llama_kv_compact_chunked_self_study_from_live_kv(ctx, *this, seq_id, target_tokens, live_suffix_pos0, config, stats, p0, chunk_size);
-    if (ok) { compacted_prefix_last_method = "chunked-self-study"; }
-    return ok;
+    return compacted_prefix_run("chunked-self-study", [&] {
+        return llama_kv_compact_chunked_self_study_from_live_kv(ctx, *this, seq_id, target_tokens, live_suffix_pos0, config, stats, p0, chunk_size);
+    });
 }
 
 bool llama_kv_cache::compacted_prefix_nonuniform_from_live_kv(
@@ -1655,9 +1696,9 @@ bool llama_kv_cache::compacted_prefix_nonuniform_from_live_kv(
         int nnls_iters,
         float lambda,
         uint32_t min_per_head) {
-    const bool ok = llama_kv_compact_nonuniform_from_live_kv(*this, seq_id, target_tokens, live_suffix_pos0, stats, p0, max_queries, nnls_iters, lambda, min_per_head);
-    if (ok) { compacted_prefix_last_method = "nonuniform"; }
-    return ok;
+    return compacted_prefix_run("nonuniform", [&] {
+        return llama_kv_compact_nonuniform_from_live_kv(*this, seq_id, target_tokens, live_suffix_pos0, stats, p0, max_queries, nnls_iters, lambda, min_per_head);
+    });
 }
 
 bool llama_kv_cache::compacted_prefix_chunked_from_live_kv(
@@ -1670,9 +1711,9 @@ bool llama_kv_cache::compacted_prefix_chunked_from_live_kv(
         int nnls_iters,
         float lambda,
         uint32_t chunk_size) {
-    const bool ok = llama_kv_compact_chunked_from_live_kv(*this, seq_id, target_tokens, live_suffix_pos0, stats, p0, max_queries, nnls_iters, lambda, chunk_size);
-    if (ok) { compacted_prefix_last_method = "chunked"; }
-    return ok;
+    return compacted_prefix_run("chunked", [&] {
+        return llama_kv_compact_chunked_from_live_kv(*this, seq_id, target_tokens, live_suffix_pos0, stats, p0, max_queries, nnls_iters, lambda, chunk_size);
+    });
 }
 
 bool llama_kv_cache::compacted_prefix_on_policy_from_live_kv(
@@ -1686,9 +1727,9 @@ bool llama_kv_cache::compacted_prefix_on_policy_from_live_kv(
         int nnls_iters,
         float lambda,
         uint32_t n_generate_q) {
-    const bool ok = llama_kv_compact_on_policy_from_live_kv(ctx, *this, seq_id, target_tokens, live_suffix_pos0, stats, p0, max_queries, nnls_iters, lambda, n_generate_q);
-    if (ok) { compacted_prefix_last_method = "on-policy"; }
-    return ok;
+    return compacted_prefix_run("on-policy", [&] {
+        return llama_kv_compact_on_policy_from_live_kv(ctx, *this, seq_id, target_tokens, live_suffix_pos0, stats, p0, max_queries, nnls_iters, lambda, n_generate_q);
+    });
 }
 
 bool llama_kv_cache::compacted_prefix_iterative_on_policy_from_live_kv(
@@ -1699,9 +1740,9 @@ bool llama_kv_cache::compacted_prefix_iterative_on_policy_from_live_kv(
         llama_kv_compact_pipeline_stats * stats,
         llama_pos p0,
         const llama_kv_compact_on_policy_config & config) {
-    const bool ok = llama_kv_compact_iterative_on_policy_from_live_kv(ctx, *this, seq_id, target_tokens, live_suffix_pos0, stats, p0, config);
-    if (ok) { compacted_prefix_last_method = "on-policy"; }
-    return ok;
+    return compacted_prefix_run("on-policy", [&] {
+        return llama_kv_compact_iterative_on_policy_from_live_kv(ctx, *this, seq_id, target_tokens, live_suffix_pos0, stats, p0, config);
+    });
 }
 
 bool llama_kv_cache::compacted_prefix_sequential_on_policy_from_live_kv(
@@ -1712,9 +1753,9 @@ bool llama_kv_cache::compacted_prefix_sequential_on_policy_from_live_kv(
         llama_kv_compact_pipeline_stats * stats,
         llama_pos p0,
         const llama_kv_compact_sequential_config & config) {
-    const bool ok = llama_kv_compact_sequential_on_policy_from_live_kv(ctx, *this, seq_id, target_tokens, live_suffix_pos0, stats, p0, config);
-    if (ok) { compacted_prefix_last_method = "sequential-on-policy"; }
-    return ok;
+    return compacted_prefix_run("sequential-on-policy", [&] {
+        return llama_kv_compact_sequential_on_policy_from_live_kv(ctx, *this, seq_id, target_tokens, live_suffix_pos0, stats, p0, config);
+    });
 }
 
 bool llama_kv_cache::compacted_prefix_layer_layout_for_solver(int32_t il, llama_compacted_prefix_layer_layout & out) const {
@@ -1815,7 +1856,8 @@ bool llama_kv_cache::compacted_prefix_copy_k_head_f32(
     }
 
     out.resize(size_t(positions.size()) * head_dim);
-    for_each_cell_row(k, 0, row_size, cell_indices, [&](size_t i, const uint8_t * row) {
+    std::vector<uint8_t> rows;
+    for_each_cell_row(k, 0, row_size, cell_indices, rows, [&](size_t i, const uint8_t * row) {
         type_to_float(row + head_offset, layout.type_k, out.data() + i * head_dim, head_dim);
     });
 
@@ -1875,7 +1917,8 @@ bool llama_kv_cache::compacted_prefix_copy_v_head_f32(
         const size_t row_size = ggml_row_size(layout.type_v, n_embd_v_gqa);
         const size_t head_offset = ggml_row_size(layout.type_v, size_t(head_kv) * head_dim);
 
-        for_each_cell_row(v, 0, row_size, cell_indices, [&](size_t i, const uint8_t * row) {
+        std::vector<uint8_t> rows;
+        for_each_cell_row(v, 0, row_size, cell_indices, rows, [&](size_t i, const uint8_t * row) {
             type_to_float(row + head_offset, layout.type_v, out.data() + i * head_dim, head_dim);
         });
         return true;

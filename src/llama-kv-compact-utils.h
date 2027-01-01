@@ -73,13 +73,13 @@ static inline bool llama_kv_compact_settle_cache(llama_context * ctx, const llam
 // cells would be gone.
 // Returns false if that is not possible. The compacted tokens are removed then, and the sequence is as it was.
 static inline bool llama_kv_compact_put_into_use(llama_context * ctx, llama_kv_cache * kv, llama_seq_id seq_id) {
-    if (kv->compacted_prefix_set_execution(seq_id, true)) {
-        try {
+    try {
+        if (kv->compacted_prefix_set_execution(seq_id, true)) { // needs memory too, if K or V are quantized
             ctx->sched_reserve();
             return true;
-        } catch (const std::exception & e) {
-            LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
         }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
     }
 
     kv->compacted_prefix_clear(seq_id, true);

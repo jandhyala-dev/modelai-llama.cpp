@@ -821,3 +821,26 @@ def test_quantized_k_cache_that_does_not_fit_the_heads_is_refused(fa: str, tmp_p
         server.start()
     with open(server.log_path) as f:
         assert "K cache type q8_0 with block size 32 does not divide n_embd_head_k=8" in f.read()
+
+
+@pytest.mark.parametrize("ctk,ctv", [("bf16", "f32"), ("f32", "bf16")])
+def test_compact_with_bf16_next_to_f32(ctk: str, ctv: str):
+    """One half of the cache in bf16, the other one in f32: /compact used to end the process."""
+    global server
+    server.ctk = ctk
+    server.ctv = ctv
+    server.start()
+    data = {"prompt": "Once upon a time there was a little cat who liked to play with a red ball in the garden", "id_slot": 0,
+            "cache_prompt": True, "n_predict": 4}
+    res = server.make_request("POST", "/completion", data=data)
+    assert res.status_code == 200
+    n_evaluated = res.body["tokens_evaluated"]
+
+    res = server.make_request("POST", "/compact", data={"id_slot": 0, "method": "select", "ratio": 2.0})
+    assert res.status_code == 200
+    assert res.body["applied"] is True
+    assert 0 < slot_kv(0)["compacted_tokens"] < n_evaluated
+
+    res = server.make_request("POST", "/completion", data=data)
+    assert res.status_code == 200
+    assert res.body["tokens_predicted"] == 4

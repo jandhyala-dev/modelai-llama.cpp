@@ -1072,6 +1072,35 @@ int test_negative_quantized_v_non_aligned() {
     return rc;
 }
 
+// Each type only has to work for its own tensor. F32 has no function that converts to it, which refused it next to BF16, and a
+// quantized type had to divide the head size of the other tensor too. The exception ended the process
+int test_type_pairs() {
+    int rc = 0;
+
+    const auto accepted = [](ggml_type type_k, uint32_t n_embd_head_k, ggml_type type_v, uint32_t n_embd_head_v) {
+        llama_compacted_prefix_store store({ { /*.layer_id =*/ 0, /*.n_head_kv =*/ 2, n_embd_head_k, n_embd_head_v, type_k, type_v } });
+        bool res = false;
+        const bool threw = expect_throw([&]() { res = store.configure_seq(1, 8, { 0, 4 }, -1); });
+        return !threw && res &&
+            store.get_seq(1)->layers[0].k_data.size() == 2*ggml_row_size(type_k, 2*n_embd_head_k) &&
+            store.get_seq(1)->layers[0].v_data.size() == 2*ggml_row_size(type_v, 2*n_embd_head_v);
+    };
+
+    const std::vector<ggml_type> types = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 };
+    for (const ggml_type type_k : types) {
+        for (const ggml_type type_v : types) {
+            const std::string name = std::string(ggml_type_name(type_k)) + " K and " + ggml_type_name(type_v) + " V";
+            const bool any_k = !ggml_is_quantized(type_k);
+            const bool any_v = !ggml_is_quantized(type_v);
+            if (!check(accepted(type_k, 32, type_v, 64),          name + ": blocks that divide both head sizes", rc)) return rc;
+            if (!check(accepted(type_k, 32, type_v, 17) == any_v, name + ": a head size of 17 for V", rc)) return rc;
+            if (!check(accepted(type_k, 17, type_v, 32) == any_k, name + ": a head size of 17 for K", rc)) return rc;
+        }
+    }
+
+    return rc;
+}
+
 // The cache keeps the compacted tokens of a sequence in the memory of the device, and does not copy them again while they have the
 // same name. So a name has to stand for the same K, V and weights for ever, whatever the sequence operations do
 int test_data_names() {
@@ -1314,6 +1343,9 @@ int main() {
         return rc;
     }
     if (const int rc = test_bf16_sentinel_and_validation()) {
+        return rc;
+    }
+    if (const int rc = test_type_pairs()) {
         return rc;
     }
     if (const int rc = test_negative_quantized_v_non_aligned()) {
