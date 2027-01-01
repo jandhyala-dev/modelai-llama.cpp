@@ -220,7 +220,7 @@ static int check_restore(const char * path, std::vector<ggml_backend_dev_t> devi
 
 // A quantized cache is read in complete blocks of each head, so a context must refuse a type whose block does not divide the head size. For
 // K also without flash attention: there the logits were not a number (head size 80) or the ones of an attention without scores, and a
-// compaction ended the process with an exception
+// compaction ended the process with an exception. So did one of a cache with BF16 next to F32
 static int check_cache_types(const char * path, uint32_t n_embd_head) {
     // without a GPU, which takes large ubatches also from layers on the CPU: Metal adds up V in BF16 if K and V have this type
     ggml_backend_dev_t devices[] = { nullptr };
@@ -278,6 +278,7 @@ static int check_cache_types(const char * path, uint32_t n_embd_head) {
     const cache_type types[] = {
         { GGML_TYPE_F32,  1e-5f, 1e-5f },
         { GGML_TYPE_F16,  1e-5f, 3e-4f },
+        { GGML_TYPE_BF16, 1e-4f, 2e-3f },
         { GGML_TYPE_Q8_0, 2e-4f, 5e-3f },
         { GGML_TYPE_Q4_0, 1e-3f, 1e-1f },
         { GGML_TYPE_Q4_K, 0.0f,  0.0f  }, // blocks of 256

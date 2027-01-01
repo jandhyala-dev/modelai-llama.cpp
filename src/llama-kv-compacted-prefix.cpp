@@ -16,7 +16,8 @@ namespace {
 // 3: range_pos0 after live_suffix_pos0 (a version 2 state loads only if it starts at position 0)
 constexpr uint32_t LLAMA_COMPACTED_PREFIX_STATE_VERSION = 4;
 
-bool is_supported_compacted_type(ggml_type type, uint32_t head_dim_k, uint32_t head_dim_v) {
+// head_dim is the one of the tensor with this type: K and V can have other types and other head sizes (0 for V: there is none)
+bool is_supported_compacted_type(ggml_type type, uint32_t head_dim) {
     // Scalar types always work.
     if (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_F32) {
         return true;
@@ -24,17 +25,7 @@ bool is_supported_compacted_type(ggml_type type, uint32_t head_dim_k, uint32_t h
     // Quantized types work when head_dim is a multiple of the block size
     // so that per-head data aligns on block boundaries.
     const int64_t blk = ggml_blck_size(type);
-    if (blk <= 0) {
-        return false;
-    }
-    // Check both K and V head dims (V may be 0 for V-less architectures).
-    if (head_dim_k > 0 && (head_dim_k % blk) != 0) {
-        return false;
-    }
-    if (head_dim_v > 0 && (head_dim_v % blk) != 0) {
-        return false;
-    }
-    return true;
+    return blk > 0 && head_dim % blk == 0;
 }
 
 size_t compacted_tensor_bytes(ggml_type type, size_t n_elem_per_head, uint32_t n_head_kv) {
@@ -260,18 +251,9 @@ void llama_compacted_prefix_store::layer_storage::configure(uint32_t n_tokens) {
         throw std::runtime_error("compacted-prefix layout has uninitialized type");
     }
 
-    if (!is_supported_compacted_type(layout.type_k, layout.n_embd_head_k, layout.n_embd_head_v) ||
-        !is_supported_compacted_type(layout.type_v, layout.n_embd_head_k, layout.n_embd_head_v)) {
+    if (!is_supported_compacted_type(layout.type_k, layout.n_embd_head_k) ||
+        !is_supported_compacted_type(layout.type_v, layout.n_embd_head_v)) {
         throw std::runtime_error(k_quantized_cache_error);
-    }
-
-    // BF16 trait validation: ensure conversion functions are available.
-    if (layout.type_k == GGML_TYPE_BF16 || layout.type_v == GGML_TYPE_BF16) {
-        const auto * traits_k = ggml_get_type_traits(layout.type_k);
-        const auto * traits_v = ggml_get_type_traits(layout.type_v);
-        if (traits_k->from_float_ref == nullptr || traits_v->from_float_ref == nullptr) {
-            throw std::runtime_error("compacted-prefix BF16 layout missing from_float_ref conversion");
-        }
     }
 
     n_compacted_tokens = n_tokens;

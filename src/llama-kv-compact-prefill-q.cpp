@@ -41,7 +41,7 @@ void llama_kv_compact_prepare_q_capture(
     q_state_out.reset((int32_t) n_layer, n_embd_head, n_head_q, 0);
 }
 
-bool llama_kv_compact_prefill_q_from_live_kv(
+static bool prefill_q_from_live_kv(
         struct llama_context * ctx,
         llama_kv_cache       & kv,
         llama_seq_id           seq_id,
@@ -82,7 +82,7 @@ bool llama_kv_compact_prefill_q_from_live_kv(
     llama_q_capture_state q_state;
     q_state.reset((int32_t) n_layer, n_embd_head, n_head_q, n_capture);
 
-    // Save and install Q-capture callback.
+    // Save and install Q-capture callback. No exception may leave this function before it is gone again, with q_state.
     const auto & cparams = ctx->get_cparams();
     auto prev_cb = cparams.cb_eval;
     auto prev_ud = cparams.cb_eval_user_data;
@@ -90,24 +90,30 @@ bool llama_kv_compact_prefill_q_from_live_kv(
     q_state.active = true;
     ctx->set_eval_callback(llama_q_capture_eval_callback, &q_state);
 
-    // First, remove the sequence so we can re-decode it. All of it: a recurrent state cannot go back to a position.
     llama_memory_t mem = llama_get_memory(ctx);
-    llama_memory_seq_rm(mem, seq_id, -1, -1);
 
     bool prefill_ok = true;
-    for (uint32_t ib = 0; ib < n_batches && prefill_ok; ++ib) {
-        const uint32_t i = ib * batch_size;
+    try {
+        // First, remove the sequence so we can re-decode it. All of it: a recurrent state cannot go back to a position.
+        llama_memory_seq_rm(mem, seq_id, -1, -1);
 
-        // evenly spread, the last batch is always one of them
-        q_state.active = uint64_t(ib + 1) * n_batches_capture / n_batches > uint64_t(ib) * n_batches_capture / n_batches;
+        for (uint32_t ib = 0; ib < n_batches && prefill_ok; ++ib) {
+            const uint32_t i = ib * batch_size;
 
-        prefill_ok = llama_kv_compact_decode(ctx, seq_id, (llama_pos) i, prefix_tokens + i,
-                                             std::min(batch_size, n_prefix_tokens_input - i)) == 0;
-        if (!prefill_ok) {
-            LLAMA_LOG_ERROR("prefill-Q: decode failed at offset %u, seq %d is removed\n", i, seq_id);
+            // evenly spread, the last batch is always one of them
+            q_state.active = uint64_t(ib + 1) * n_batches_capture / n_batches > uint64_t(ib) * n_batches_capture / n_batches;
+
+            prefill_ok = llama_kv_compact_decode(ctx, seq_id, (llama_pos) i, prefix_tokens + i,
+                                                 std::min(batch_size, n_prefix_tokens_input - i)) == 0;
+            if (!prefill_ok) {
+                LLAMA_LOG_ERROR("prefill-Q: decode failed at offset %u, seq %d is removed\n", i, seq_id);
+            }
+
+            q_state.finalize_step();
         }
-
-        q_state.finalize_step();
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("prefill-Q: %s, seq %d is removed\n", e.what(), seq_id);
+        prefill_ok = false;
     }
 
     // Restore callback.
@@ -126,6 +132,26 @@ bool llama_kv_compact_prefill_q_from_live_kv(
     return llama_kv_compact_prefill_q_with_captured_state(
         kv, seq_id, target_tokens, live_suffix_pos0,
         q_state, config, stats, p0);
+}
+
+bool llama_kv_compact_prefill_q_from_live_kv(
+        struct llama_context * ctx,
+        llama_kv_cache       & kv,
+        llama_seq_id           seq_id,
+        uint32_t               target_tokens,
+        llama_pos              live_suffix_pos0,
+        const llama_token    * prefix_tokens,
+        uint32_t               n_prefix_tokens_input,
+        const llama_kv_compact_prefill_q_config & config,
+        llama_kv_compact_prefill_q_stats * stats,
+        llama_pos p0) {
+    try {
+        return prefill_q_from_live_kv(ctx, kv, seq_id, target_tokens, live_suffix_pos0, prefix_tokens, n_prefix_tokens_input, config, stats, p0);
+    } catch (const std::exception & e) {
+        // like the other methods, see llama_kv_cache::compacted_prefix_run()
+        LLAMA_LOG_ERROR("%s: the compaction failed: %s\n", __func__, e.what());
+        return false;
+    }
 }
 
 bool llama_kv_compact_prefill_q_with_captured_state(

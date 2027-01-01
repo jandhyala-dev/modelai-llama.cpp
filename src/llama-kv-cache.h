@@ -518,6 +518,11 @@ private:
     // true if the heads of K and V are spread over several devices (split mode tensor): the compacted tokens are
     // graph inputs, which every device gets as a whole
     bool compacted_prefix_has_split_kv() const;
+    // one of the methods above. An exception (most likely the memory is full) must not end the process: the compaction fails, and
+    // its callers remove what it has stored. A method that decodes has brought the sequence back by then, or removed it
+    template <typename F>
+    bool compacted_prefix_run(const char * method, F compact);
+    // throws std::bad_alloc only before the first row has moved
     void compacted_prefix_pack_stream_tensors(uint32_t strm, const std::vector<uint32_t> & live_cell_idxs);
     // the part of a K-shift for the compacted tokens: rotates their K for the positions that they moved to
     bool compacted_prefix_apply_k_shift(llama_context * lctx);

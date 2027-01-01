@@ -21,7 +21,8 @@
 // With --decoding it tests the methods that decode instead. They change the memory of the sequence on the way:
 // - self_study and the on-policy methods write text into it. Afterwards both sequences have to give the logits that they give
 //   without the text. The text is longer than the room in a sliding window cache, and a recurrent state moves on with it.
-// - context_prefill evaluates the prompt again. The compaction has to be the one that the queries of the first prefill give.
+// - context_prefill evaluates the prompt again. The compaction has to be the one that the queries of the first prefill give. If a
+//   decode in the middle fails, nothing of the sequence may be left, and the other one has to go on as before.
 // - sequential_on_policy fits the layers a second time, with other queries. With the same queries nothing may change.
 // It also checks that a text which does not fit is refused, and the number of tokens that llama_kv_cache_compact() returns, with
 // the method that can keep fewer than asked.
@@ -202,7 +203,7 @@ logits_t run(llama_model * model, const config & cfg, variant v, int prompt) {
     return res;
 }
 
-enum class decoding { NOTHING, TEXT, ONE_FEWER, FIRST_PREFILL, SECOND_PREFILL };
+enum class decoding { NOTHING, TEXT, ONE_FEWER, FIRST_PREFILL, SECOND_PREFILL, FAILED_PREFILL };
 
 llama_context_ptr make_context_decoding(llama_model * model) {
     llama_context_params cparams = llama_context_default_params();
@@ -259,6 +260,11 @@ logits_t run_decoding(llama_model * model, llama_seq_id seq, decoding what) {
     decode_decoding(ctx.get(), 1 - seq, 0, 32);
     llama_synchronize(ctx.get());
 
+    std::vector<llama_token> tokens;
+    for (llama_pos pos = 0; pos < n_prompt; ++pos) {
+        tokens.push_back(token_decoding(model, seq, pos));
+    }
+
     const llama_kv_compact_prefill_q_config config;
     bool ok = true;
     switch (what) {
@@ -281,13 +287,20 @@ logits_t run_decoding(llama_model * model, llama_seq_id seq, decoding what) {
             ok = llama_kv_compact_prefill_q_with_captured_state(*kv, seq, n_keep, suffix_pos0, queries, config);
             break;
         case decoding::SECOND_PREFILL:
-            {
-                std::vector<llama_token> tokens;
-                for (llama_pos pos = 0; pos < n_prompt; ++pos) {
-                    tokens.push_back(token_decoding(model, seq, pos));
-                }
-                ok = llama_kv_compact_prefill_q_from_live_kv(ctx.get(), *kv, seq, n_keep, suffix_pos0, tokens.data(), tokens.size(), config);
-            } break;
+            ok = llama_kv_compact_prefill_q_from_live_kv(ctx.get(), *kv, seq, n_keep, suffix_pos0, tokens.data(), tokens.size(), config);
+            break;
+        case decoding::FAILED_PREFILL:
+            tokens[n_prompt/2] = -1; // no token: the batch with it fails
+            if (llama_kv_compact_prefill_q_from_live_kv(ctx.get(), *kv, seq, n_keep, suffix_pos0, tokens.data(), tokens.size(), config)) {
+                throw std::runtime_error("a prefill with an invalid token works");
+            }
+            if (llama_memory_seq_pos_max(mem, seq) != -1) {
+                throw std::runtime_error("a part of the sequence is left after a prefill that failed");
+            }
+            for (llama_pos pos = 0; pos < n_prompt; pos += 16) {
+                decode_decoding(ctx.get(), seq, pos, 16);
+            }
+            break;
     }
     if (ok && (what == decoding::FIRST_PREFILL || what == decoding::SECOND_PREFILL)) {
         ok = kv->compacted_prefix_set_execution(seq, true) && kv->compacted_prefix_reclaim_live_kv(seq);
@@ -446,6 +459,10 @@ result check_decoding(llama_model * model, bool verbose) {
         const logits_t second = run_decoding(model, seq, decoding::SECOND_PREFILL);
         check("compacted after a second prefill", second[0], first[0]);
         check("the other one after the second prefill", second[1], first[1]);
+
+        const logits_t failed = run_decoding(model, seq, decoding::FAILED_PREFILL);
+        check("after a prefill that failed", failed[0], nothing[0]);
+        check("the other one after a prefill that failed", failed[1], nothing[1]);
     }
     check_limits(model);
 
