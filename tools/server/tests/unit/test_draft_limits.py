@@ -6,6 +6,7 @@ import re
 import tempfile
 import threading
 from contextlib import contextmanager
+from itertools import takewhile
 
 import pytest
 from utils import *
@@ -288,6 +289,149 @@ def test_context_shift_with_a_draft_model_that_cannot_follow(draft: str):
     assert answer["tokens_predicted"] == 150
     assert answer["truncated"] is True
     assert answer["timings"]["draft_n"] > 0
+
+
+def draft_with_itself(kind: str):
+    """A draft model that is the main model: nearly every token is accepted. The kinds of memory: one that can drop any tokens, one that
+    needs a checkpoint for that, and one that can go back by a few steps, once."""
+    global server
+    if kind == "mtp":
+        log_path, server = server.log_path, ServerPreset.small_test()
+        server.log_path, server.debug = log_path, True
+        server.model_draft, server.spec_type, server.spec_draft_n_max = None, "draft-mtp", 3
+    elif kind == "recurrent":
+        use_generated_models("qwen35-dense", "qwen35-dense")
+    else:
+        server.model_draft, server.model_draft_hf_repo = None, server.model_hf_repo
+    server.cache_ram = 0
+    server.n_slots = 1
+
+
+@contextmanager
+def no_drafts():
+    names = ("model_draft", "model_draft_hf_repo", "spec_type")
+    saved = {name: getattr(server, name) for name in names}
+    for name in names:
+        setattr(server, name, None)
+    yield
+    for name, value in saved.items():
+        setattr(server, name, value)
+
+
+@pytest.mark.parametrize("kind", ["cells", "recurrent"])
+def test_answer_at_the_end_of_the_context(kind: str):
+    """The last draft ends where the context ends. An answer must not stop at its first token."""
+    draft_with_itself(kind)
+    server.n_ctx, server.n_predict = 256, None
+    lengths = range(150, 160)
+
+    def answers() -> tuple[list[int], int]:
+        start()
+        res = [complete([3 + (i * 7) % 110 for i in range(n)], n_predict=-1) for n in lengths]
+        server.stop()
+        assert all(answer["truncated"] and answer["tokens_cached"] == 255 for answer in res)
+        return [answer["tokens_predicted"] for answer in res], sum(answer["timings"].get("draft_n_accepted", 0) for answer in res)
+
+    with no_drafts():
+        expected, _ = answers()
+    assert expected == [256 - n for n in lengths]
+    found, n_accepted = answers()
+    assert found == expected
+    assert n_accepted > 500
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+@pytest.mark.parametrize("kind", ["cells", "recurrent", "mtp"])
+def test_slot_after_a_stop_inside_a_draft(kind: str, compacted: bool):
+    """An answer can end in front of tokens of a draft that are accepted already. They are not part of the conversation. If they stay in
+    the slot, the next turn does not go on from there, and the compaction of this slot is for nothing."""
+    draft_with_itself(kind)
+    server.endpoint_compact = True
+    server.n_ctx = 256
+
+    def get_prompt(seed: int) -> list[int]:
+        if kind != "mtp":
+            return [3 + (i * 7 + seed * (i % 5)) % 110 for i in range(40)]
+        text = f"<|im_start|>user\nTell me a long story about {['a cat', 'a dog', 'a red ball', 'two girls'][seed % 4]} in a big house with a garden.<|im_end|>\n"
+        return server.make_request("POST", "/tokenize", data={"content": text + "<|im_start|>assistant\n", "parse_special": True}).body["tokens"]
+
+    def find_stops() -> list[tuple[list[int], str]]:
+        """places in the answers where a text is the first of its kind. A model with random weights can repeat itself early, and gives
+        other answers in every build"""
+        start()
+        res = []
+        for seed in range(20):
+            tokens = get_prompt(seed)
+            answer = complete(tokens, n_predict=40, n_probs=2)
+            content = "".join(token["token"] for token in takewhile(is_clear, answer["completion_probabilities"]))
+            assert answer["content"].startswith(content)
+            res += [(tokens, content[i:i + 2]) for i in range(4, len(content) - 1) if content.find(content[i:i + 2]) == i][:12 if kind == "mtp" else 4]
+            if len(res) >= 12:
+                break
+        server.stop()
+        return res[:12]
+
+    def conversations(stops: list[tuple[list[int], str]]) -> list[dict]:
+        start()
+        res = []
+        for tokens, stop in stops:
+            first = complete(tokens, n_predict=40, stop=[stop], cache_prompt=False)
+            assert first["stop_type"] == "word"
+            if compacted:
+                # a hybrid model keeps more: only a part of its layers has cells
+                answer = server.make_request("POST", "/compact", data={"id_slot": 0, "method": "select", "ratio": 2.0 if kind == "cells" else 8.0})
+                assert answer.status_code == 200 and answer.body["applied"], answer.body
+            second = complete(tokens + first["tokens"][:-1] + [9, 30, 77], n_predict=4, n_probs=3)
+            # the last token of the answer is not in the slot
+            text = len(tokens) + first["tokens_predicted"] - 1
+            res.append({"text": text, "kept": first["tokens_cached"], "used": second["timings"]["cache_n"], "probs": second["completion_probabilities"],
+                        "accepted": first["timings"].get("draft_n_accepted", 0)})
+        server.stop()
+        return res
+
+    with no_drafts():
+        stops = find_stops()
+        assert len(stops) == 12
+        expected = conversations(stops)
+    found = conversations(stops)
+    assert all(a["text"] == a["kept"] == a["used"] for a in expected)
+    assert sum(b["accepted"] for b in found) > 10
+    # a checkpoint is from the time before the draft
+    n_missing = server.spec_draft_n_max + 1 if kind == "recurrent" else 0
+    for a, b in zip(expected, found):
+        assert b["text"] == a["text"]
+        assert a["kept"] - n_missing <= b["kept"] <= a["kept"]
+        assert b["used"] == b["kept"]
+        if not (compacted and n_missing):  # other tokens are compacted then
+            for x, y in zip(a["probs"], b["probs"]):
+                assert abs(x["logprob"] - y["logprob"]) < 0.05
+                if not is_clear(x):
+                    break
+                assert x["id"] == y["id"]
+
+
+@pytest.mark.parametrize("post_sampling", [True, False])
+def test_probabilities_with_drafts(post_sampling: bool):
+    """Of a whole draft the sampler only has the probabilities of the last token, so a request that asks for them gets none."""
+    draft_with_itself("cells")
+    name, top = ("prob", "top_probs") if post_sampling else ("logprob", "top_logprobs")
+
+    def answer() -> tuple[list[dict], int]:
+        start()
+        res = complete(PROMPTS[0], n_probs=4, post_sampling_probs=post_sampling, temperature=0.8, seed=1)
+        server.stop()
+        return res["completion_probabilities"], res["timings"].get("draft_n", 0)
+
+    with no_drafts():
+        expected, _ = answer()
+    found, n_draft = answer()
+    assert (n_draft == 0) == post_sampling
+    assert len(found) == len(expected) == 32
+    assert min(token[name] for token in expected) < (0.7 if post_sampling else -0.3), "nothing to compare"
+    for a, b in zip(expected, found):
+        assert a["id"] == b["id"]
+        assert abs(a[name] - b[name]) < 0.02
+        assert len(a[top]) == len(b[top]) > 0
 
 
 def test_full_cache():
