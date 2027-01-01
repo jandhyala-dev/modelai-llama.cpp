@@ -556,7 +556,10 @@ int main(int argc, char ** argv) {
             current_model = std::filesystem::path(paths[i]).stem().string();
             try {
                 llama_model_ptr model(llama_model_load_from_file(paths[i].c_str(), llama_model_default_params()));
+                // the server gives an encoder-decoder model one slot only, and decides it before it loads the model
+                const bool is_enc_dec = model && llama_model_has_encoder(model.get()) && llama_model_has_decoder(model.get());
                 results[i] = !model ? result { result::FAIL, "failed to load" } :
+                              common_get_gguf_info(paths[i]).is_enc_dec != is_enc_dec ? result { result::FAIL, "the file says something else about the encoder" } :
                               decoding ? check_decoding(model.get(), verbose) : check_model(model.get(), verbose);
             } catch (const std::exception & err) {
                 results[i] = { result::FAIL, err.what() };
