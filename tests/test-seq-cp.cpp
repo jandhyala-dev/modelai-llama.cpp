@@ -71,11 +71,11 @@ const char * name_of(compaction c) {
     return c == NONE ? "" : c == MASKED ? ", target compacted" : ", target compacted and reclaimed";
 }
 
-llama_context_ptr make_ctx(const model_info & m, bool unified, uint32_t n_seq = 2, uint32_t n_rs_seq = 0) {
+llama_context_ptr make_ctx(const model_info & m, bool unified, uint32_t n_seq = 2, uint32_t n_rs_seq = 0, uint32_t n_ubatch = 256) {
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx           = unified ? n_ctx_seq : n_ctx_seq*n_seq;
     cparams.n_batch         = 256;
-    cparams.n_ubatch        = 256;
+    cparams.n_ubatch        = n_ubatch;
     cparams.n_seq_max       = n_seq;
     cparams.n_rs_seq        = n_rs_seq;
     cparams.kv_unified      = unified;
@@ -376,6 +376,33 @@ void test_empty_source(const model_info & m) {
     }
 }
 
+// The tokens of a rollback have to be in one ubatch, so a small ubatch leaves room for fewer of them, or for none
+void test_rollback_small_ubatch(const model_info & m) {
+    constexpr int n_rs_seq = 4;
+    constexpr int n_first  = 11;
+    for (const int n_ubatch : { 1, 2, 3, 4, 5, 6, 7 }) {
+        const std::string where = " (ubatches of " + std::to_string(n_ubatch) + ")";
+
+        llama_context_ptr ctx = make_ctx(m, true, 2, n_rs_seq, n_ubatch);
+        llama_context_ptr ref = make_ctx(m, true, 2, n_rs_seq);
+
+        const int n_back = llama_n_rs_seq(ctx.get());
+        check(n_back == std::min(n_rs_seq, std::max(0, n_ubatch - 2)), "room for a rollback of " + std::to_string(n_back) + " tokens" + where);
+
+        for (llama_context * c : { ctx.get(), ref.get() }) {
+            decode(m, c, text(m, 0, n_first, 0, { 0 }));
+        }
+        if (n_back > 0) {
+            decode(m, ctx.get(), text(m, n_first, 1 + n_back, n_first, { 0 }));
+            decode(m, ref.get(), text(m, n_first, 1,          n_first, { 0 }));
+            check(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, n_first + 1, -1), "the rollback was refused" + where);
+        }
+        const llama_pos pos0 = end_of(ref.get(), 0) + 1;
+        const double d = diff(decode(m, ctx.get(), text(m, 300, 3, pos0, { 0 })), decode(m, ref.get(), text(m, 300, 3, pos0, { 0 })));
+        check(d <= 1e-4, "after a rollback of " + std::to_string(n_back) + " tokens: off by " + std::to_string(d) + where);
+    }
+}
+
 // The last n_back tokens of a sequence are removed. A recurrent state does this with a snapshot that the next decode takes, or
 // with tokens that the next decode replays, so until then the rollback is a part of the state
 void test_rollback(const model_info & m, int n_first, int n_back) {
@@ -578,6 +605,7 @@ int main(int argc, char ** argv) {
             for (const auto & [n_first, n_back] : std::vector<std::pair<int, int>> { { 40, 1 }, { 41, 2 }, { 46, 3 } }) {
                 test_rollback(m, n_first, n_back);
             }
+            test_rollback_small_ubatch(m);
         }
 
         std::printf("%-32s %4d checks, %d failed%s\n", name.c_str(), n_checks - n_checks_0, n_failed - n_failed_0, rolls_back ? ", with rollbacks" : "");

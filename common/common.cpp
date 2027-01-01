@@ -2206,12 +2206,16 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     tmp.push_back(0);
     tmp.push_back(0);
 
-    int ret;
+    int ret = 0;
     {
         common_batch batch = common_batch_get_one(ctx, tmp);
         std::vector<float> zeros;
         common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
-        ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        // fork (modelai): a batch can have room for one token only
+        const int32_t n_batch = llama_n_batch(ctx);
+        for (int32_t i = 0; i < batch.size() && ret == 0; i += n_batch) {
+            ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(i, std::min(n_batch, batch.size() - i)));
+        }
     }
     if (ret != 0) {
         COM_ERR("llama_process() failed: %d\n", ret);
@@ -2255,10 +2259,13 @@ void common_memory::init(llama_context * ctx_tgt, llama_context * ctx_dft) {
     this->ctx_dft = ctx_dft;
 }
 
+// fork (modelai): when the memory of the draft model cannot do what the one of the target does (a recurrent state cannot drop a part of a
+// sequence, M-RoPE positions cannot move), the draft context loses the whole sequence: the drafts get worse for a while, the answers do not
+
 void common_memory::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     common_context_seq_rm(ctx_tgt, seq_id, p0, p1);
-    if (ctx_dft) {
-        common_context_seq_rm(ctx_dft, seq_id, p0, p1);
+    if (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, p0, p1)) {
+        common_context_seq_rm(ctx_dft, seq_id, -1, -1);
     }
 }
 
@@ -2272,7 +2279,11 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
 void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
     common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
     if (ctx_dft) {
-        common_context_seq_add(ctx_dft, seq_id, p0, p1, delta);
+        if (llama_memory_can_shift(llama_get_memory(ctx_dft))) {
+            common_context_seq_add(ctx_dft, seq_id, p0, p1, delta);
+        } else {
+            common_context_seq_rm(ctx_dft, seq_id, -1, -1);
+        }
     }
 }
 
