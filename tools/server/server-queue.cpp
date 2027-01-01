@@ -95,7 +95,11 @@ void server_queue::pop_deferred_tasks(int id_slot) {
     const auto it = std::find_if(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), [&](const server_task & task) {
         return task.id_slot == id_slot;
     });
-    if (it != queue_tasks_deferred.end()) {
+    const bool is_passed = std::any_of(queue_tasks_deferred.begin(), it, [](const server_task & task) {
+        return task.n_passed >= N_PASSED_MAX;
+    });
+    if (it != queue_tasks_deferred.end() && !is_passed) {
+        std::for_each(queue_tasks_deferred.begin(), it, [](server_task & task) { task.n_passed++; });
         std::rotate(queue_tasks_deferred.begin(), it, std::next(it));
     }
 

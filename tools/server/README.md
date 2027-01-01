@@ -594,7 +594,7 @@ Note for `multimodal_data` in JSON object prompts. This should be an array of st
 `n_keep`: Specify the number of tokens from the prompt to retain when the context size is exceeded and tokens need to be discarded. The number excludes the BOS token.
 By default, this value is set to `0`, meaning no tokens are kept. Use `-1` to retain all tokens from the prompt.
 
-`n_cmpl`: Number of completions to generate from the current prompt. If input has multiple prompts, the output will have N prompts times `n_cmpl` entries. *(this fork)* With a unified KV cache, the completions read the same cells for their prompt. A request that gets the slot of a finished one while another still generates does not use `n_cache_reuse`, and waits before a context shift until the other one has ended. With `--backend-sampling`, a request for several completions samples on the CPU: they begin with the same logits, and the backend would give all of them the same first token.
+`n_cmpl`: Number of completions to generate from the current prompt. If input has multiple prompts, the output will have N prompts times `n_cmpl` entries. *(this fork)* With a unified KV cache, the completions read the same cells for their prompt. A request that gets the slot of a finished one while another still generates does not use `n_cache_reuse`, and waits before a context shift until the other one has ended. With `--backend-sampling`, a request for several completions samples on the CPU: they begin with the same logits, and the backend would give all of them the same first token. If there are not enough free slots, the request starts with those that are free, and the other completions start later and process the prompt themselves.
 
 `n_cache_reuse`: Min chunk size to attempt reusing from the cache via KV shifting. For more info, see `--cache-reuse` arg. Default: `0`, which is disabled. Ignored for recurrent and hybrid models.
 
@@ -649,7 +649,7 @@ These words will not be included in the completion, so make sure to add them to 
 
 `t_max_predict_ms`: Set a time limit in milliseconds for the prediction (a.k.a. text-generation) phase. The timeout will trigger if the generation takes more than the specified time (measured since the first token was generated) and if a new-line character has already been generated. Useful for FIM applications. Default: `0`, which is disabled.
 
-`id_slot`: Assign the completion task to an specific slot. If is -1 the task will be assigned to a Idle slot.  Default: `-1`
+`id_slot`: Assign the completion task to an specific slot. If is -1 the task will be assigned to a Idle slot.  Default: `-1` *(this fork)* Requests for a certain slot overtake a waiting request at most four times.
 
 `cache_prompt`: Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests. Because (depending on the backend) the logits are **not** guaranteed to be bit-for-bit identical for different batch sizes (prompt processing vs. token generation) enabling this option can cause nondeterministic results. Default: `true`
 

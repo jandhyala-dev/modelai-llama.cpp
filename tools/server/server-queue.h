@@ -63,8 +63,12 @@ public:
     // Get the next id for creating a new task
     int get_new_id();
 
+    // fork (modelai): younger tasks can go before a waiting one this many times, else it could wait without end
+    static constexpr int N_PASSED_MAX = 4;
+
     // Call when the state of one slot is changed, it will move all the deferred tasks to the front of the main queue
     // the first task that asks for the specified slot goes first, the others keep their order
+    // fork (modelai): but not before an older one that was passed too often
     // the tasks that still cannot start are deferred again in the same order
     void pop_deferred_tasks(int id_slot);
 
