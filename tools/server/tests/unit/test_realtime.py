@@ -5,6 +5,7 @@ import pytest
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect, ClientConnection
 from websockets.sync.connection import Connection
+from small_gguf import narrow_model
 from utils import *
 
 pytestmark = pytest.mark.reuse_server
@@ -168,6 +169,58 @@ def test_live_asr_invalid_events(preset: str, path: str):
         send_audio(ws, make_pcm16())
         send(ws, "input_audio_buffer.commit", final=True)
         assert len(get_transcripts(recv_all(ws))) == 1
+
+
+@pytest.mark.parametrize("n_batch", [32, 7])
+def test_live_asr_small_batch(n_batch: int):
+    # fork (modelai): the first step of this model has 39 rows
+    global server
+    server = ServerPreset.tinyvoxtralrt()
+    server.n_batch = server.n_ubatch = n_batch
+    server.start()
+    with ws_connect() as ws:
+        recv(ws)
+        send_audio(ws, make_pcm16())
+        send(ws, "input_audio_buffer.commit", final=True)
+        transcripts = get_transcripts(recv_all(ws))
+    assert len(transcripts) == 1
+    assert len(transcripts[0][1]) > 0
+
+
+@pytest.mark.parametrize("drafts", ["same model", "narrow model", "ngram-mod"])
+@pytest.mark.parametrize("preset,path", LIVE_ASR)
+def test_live_asr_with_drafts(preset: str, path: str, drafts: str, tmp_path):
+    # fork (modelai): the next input is a row of audio, so there is nothing to guess. The text is the same as without drafts
+    def transcribe() -> str:
+        with ws_connect(path) as ws:
+            recv(ws)
+            send_audio(ws, make_pcm16())
+            send(ws, "input_audio_buffer.commit", final=True)
+            transcripts = get_transcripts(recv_all(ws))
+        assert len(transcripts) == 1
+        return transcripts[0][1]
+
+    start_live_asr(preset)
+    text = transcribe()
+    assert len(text) > 0
+    model_path = server.make_request("GET", "/props").body["model_path"]
+    server.stop()
+
+    server.spec_type = "ngram-mod" if drafts == "ngram-mod" else "draft-simple"
+    if drafts == "same model":
+        server.model_draft = model_path
+    elif drafts == "narrow model":
+        server.model_draft = str(tmp_path / "draft.gguf")
+        with open(server.model_draft, "wb") as f:
+            f.write(narrow_model(model_path))
+    server.start()
+    assert transcribe() == text
+    if preset == "tinylfm3omni" and server.model_draft:
+        # the other requests get drafts
+        res = server.make_request("POST", "/completion", data={"prompt": "Hello", "n_predict": 16, "ignore_eos": True})
+        assert res.status_code == 200, res.body
+        assert res.body["timings"]["draft_n"] > 0
+        assert transcribe() == text
 
 
 def test_live_asr_depends_on_audio():

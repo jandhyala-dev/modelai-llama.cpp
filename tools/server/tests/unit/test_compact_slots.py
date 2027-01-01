@@ -497,6 +497,74 @@ def test_last_kept_token_is_evaluated_again(n_cache_reuse: int, tmp_path, monkey
     assert n_replaced_after(n_first, []) == 0
 
 
+def draft_state_size(data: bytes) -> int:
+    """the size of the state of the draft context in the file of a slot"""
+    begin = data.index(b"SDFT") + 8
+    return int.from_bytes(data[begin:begin + 8], "little")
+
+
+def old_slot_file(whole: bytes, compacted: bytes) -> bytes:
+    """A file of an older version, which did not free the cells of the draft model: the draft part of the whole text."""
+    def draft_part(data: bytes) -> slice:
+        begin = data.index(b"SDFT")
+        end = begin + 8
+        for _ in range(2):  # the state of the draft context and the one of the speculative decoding
+            end += 8 + int.from_bytes(data[end:end + 8], "little")
+        return slice(begin, end)
+
+    return compacted[:draft_part(compacted).start] + whole[draft_part(whole)] + compacted[draft_part(compacted).stop:]
+
+
+@pytest.mark.parametrize("p0,live_suffix_tokens", [(0, 0), (50, 0), (0, 40), (50, 40)])
+@pytest.mark.parametrize("file", [None, "new", "old"])
+def test_draft_model_of_a_compacted_slot(p0: int, live_suffix_tokens: int, file: str | None, tmp_path):
+    """A compaction frees the cells of the draft model, too: else the next conversation finds its cache full. What the draft
+    model keeps has no gap, whatever comes next: the rest of the conversation, or a cut in the text that was replaced."""
+    global server
+    server.model_draft_hf_repo = server.model_hf_repo
+    server.spec_type = "draft-simple"
+    server.slot_save_path = str(tmp_path)
+    server.n_ctx = 512
+    server.cache_ram = 0
+    server.start()
+
+    def slot_action(action: str, filename: str) -> bytes:
+        res = server.make_request("POST", f"/slots/0?action={action}", data={"filename": filename})
+        assert res.status_code == 200, res.body
+        return (tmp_path / filename).read_bytes()
+
+    first, second = make_prompt(3, 400 - N_SAME), [450 - i % 90 for i in range(360)]
+    complete(first, id_slot=0, n_predict=0)
+    whole = slot_action("save", "whole.bin")
+    compact(0, p0=p0, live_suffix_tokens=live_suffix_tokens)
+    if file is not None:
+        compacted = slot_action("save", "compacted.bin")
+        # the draft model keeps the live suffix, and nothing else
+        share = draft_state_size(compacted) / draft_state_size(whole)
+        assert share == pytest.approx(live_suffix_tokens / len(first), abs=0.01)
+        if file == "old":
+            (tmp_path / "compacted.bin").write_bytes(old_slot_file(whole, compacted))
+            assert len(compacted) < len((tmp_path / "compacted.bin").read_bytes())
+        slot_action("restore", "compacted.bin")
+
+    # 360 tokens need more than the 112 cells that the first text leaves
+    assert complete(second, id_slot=1, n_predict=8)["timings"]["draft_n"] > 0
+    complete([1], id_slot=1, cache_prompt=False, n_predict=0)
+
+    res = complete(first + [7, 8, 9], id_slot=0, n_predict=8)
+    assert res["timings"]["cache_n"] == len(first)
+    assert res["timings"]["draft_n"] > 0
+    assert n_compacted(0) > 0
+
+    # the end of the replaced text
+    res = complete(first[:399 - live_suffix_tokens] + [7, 8, 9], id_slot=0, n_predict=8)
+    assert res["timings"]["draft_n"] > 0
+
+    log = read_log()
+    assert "the draft context" not in log
+    assert "failed to decode draft batch" not in log
+
+
 def generated_model(name: str) -> str:
     """A model that ctest generates with random weights (test-llama-archs), next to the server binary."""
     binary = os.environ.get("LLAMA_SERVER_BIN_PATH", "../../../build/bin/llama-server")
