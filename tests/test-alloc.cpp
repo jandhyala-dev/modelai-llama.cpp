@@ -546,6 +546,46 @@ static void test_free_zero_size() {
     GGML_ASSERT(backend.context->allocated_total() <= 136);
 }
 
+// A graph can leave any number of free blocks: each of n tensors lies between two outputs, which stay. The samplers of many sequences
+// do that
+static void test_many_free_blocks() {
+    constexpr int n = 600; // the list of free blocks has to grow twice
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+
+    ggml_init_params params{};
+    params.mem_size = 4*n * ggml_tensor_overhead() + ggml_graph_overhead_custom(4*n, false);
+    params.no_alloc = true;
+    ggml_context_ptr ctx_ptr(ggml_init(params));
+    ggml_context * ctx   = ctx_ptr.get();
+    ggml_cgraph *  graph = ggml_new_graph_custom(ctx, 4*n, false);
+
+    ggml_tensor * x = make_input_with_size(ctx, 8);
+    std::vector<ggml_tensor *> tmp;
+    for (int i = 0; i < n; ++i) {
+        tmp.push_back(ggml_pad(ctx, x, 2, 0, 0, 0));      // 16 bytes
+        ggml_build_forward_expand(graph, tmp.back());
+        ggml_tensor * out = ggml_pad(ctx, x, 6, 0, 0, 0); // 32 bytes, stays
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+    }
+    ggml_tensor * sum = tmp[0];
+    for (int i = 1; i < n; ++i) {
+        sum = ggml_add(ctx, sum, tmp[i]); // in the place of the first tensor, frees the other one
+    }
+    ggml_tensor * last = nullptr;
+    for (int i = 1; i < n; ++i) {
+        last = ggml_scale(ctx, sum, float(i)); // each one fills a gap
+        ggml_set_output(last);
+        ggml_build_forward_expand(graph, last);
+    }
+    assign_names(ctx);
+
+    ggml_gallocr_ptr galloc = allocate_graph(graph, last, &backend.buffer_type);
+    check_all_allocated(graph);
+    check_no_overlap(graph);
+    GGML_ASSERT(backend.context->allocated_total() == 8 + n*(16 + 32));
+}
+
 // Check that previously allocated but freed memory is preferred over allocating
 // additional memory, even if the remaining space in a chunk would match tensor size better
 static void test_prefer_already_allocated_memory() {
@@ -1982,6 +2022,7 @@ int main() {
     run("test_merge_free_block(32)", []() { test_merge_free_block(32); });
     run("test_merge_free_block(SIZE_MAX)", []() { test_merge_free_block(SIZE_MAX); });
     run("test_free_zero_size", test_free_zero_size);
+    run("test_many_free_blocks", test_many_free_blocks);
     run("test_prefer_already_allocated_memory", test_prefer_already_allocated_memory);
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
