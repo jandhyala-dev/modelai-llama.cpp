@@ -1426,6 +1426,8 @@ The kept tokens are for the conversation that was compacted, and for no other. T
 
 Every other request, for example with a changed message, gets the tokens before `p0` at most and computes the rest of its prompt. With the default `p0` of `0` that is all of it. For chats that share a long system prompt, set `p0` to the number of its tokens: every chat goes on from there. The server cannot tell two chats with the same messages apart, so they are one conversation. A request with `"cache_prompt": false` always computes its whole prompt.
 
+`modelai.capabilities.features.compaction_per_conversation` in `GET /props` tells that the server has this rule. Older servers do not: there, a request of another conversation with the same start can be answered without a part of its text. A client should not compact on such a server.
+
 The dropped tokens are only known together with the kept ones. If a context shift (`--context-shift`) removes the last kept token, it discards all dropped ones as well, also if that is more than `n_discard`. `--cache-reuse` moves a part of the old prompt only if that has some of the kept tokens or no dropped ones. Otherwise the part is computed.
 
 The server needs the option `--endpoint-compact`. A router forwards the request to the server of the model, which needs the option (`llama serve -m model.gguf --endpoint-compact`). `GET /props` shows whether the route is there (`endpoint_compact`), and whether this model and its KV cache can be compacted (`modelai.capabilities.compacted_prefix.available`).

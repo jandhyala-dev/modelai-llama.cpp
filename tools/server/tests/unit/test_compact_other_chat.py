@@ -118,6 +118,13 @@ def read_log() -> str:
     raise AssertionError("the server does not write its log")
 
 
+def test_props_tell_that_the_rule_is_there():
+    """An older server has the same contract version and the flag slot_revision, so a client needs a flag for this rule."""
+    server.start()
+    res = server.make_request("GET", "/props")
+    assert res.body["modelai"]["capabilities"]["features"]["compaction_per_conversation"] is True
+
+
 @pytest.mark.parametrize("reclaim", [True, False])
 @pytest.mark.parametrize("n_same", [40, 200, 330])  # among the tokens that are kept, among those that are dropped, behind the range
 def test_another_prompt_computes_its_text(n_same: int, reclaim: bool):

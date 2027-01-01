@@ -248,6 +248,9 @@ static json build_modelai_server_capabilities(const common_params & params, cons
             { "slot_save_restore", params.endpoint_slots },
             // results name the state of the slot, /compact and the slot actions take that name and refuse any other state
             { "slot_revision",     true },
+            // only the conversation that was compacted goes on from the compacted tokens. A server without this field can give them
+            // to another one with the same start, so a client should not compact there
+            { "compaction_per_conversation", true },
             { "metrics_endpoint",  params.endpoint_metrics },
             { "slots_endpoint",    params.endpoint_slots },
         } },
