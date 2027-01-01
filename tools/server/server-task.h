@@ -185,6 +185,8 @@ struct server_task {
 
     // used by parallel sampling (multiple completions from same prompt)
     int id_parent  = -1;
+    // fork (modelai): how often a younger task went before this one while it waited for a slot, see server_queue::N_PASSED_MAX
+    int n_passed   = 0;
     // temporary store of child tasks for scheduling
     // note: accessing to elements is invalid after the task is moved to server_slot
     std::vector<server_task> child_tasks;

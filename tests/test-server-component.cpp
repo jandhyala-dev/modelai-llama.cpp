@@ -1831,6 +1831,47 @@ static void test_server_queue_deferred_order(testing & t) {
     t.assert_true("the task of the released slot first, the others in order", order == std::vector<int>({ 3, 0, 1, 2, 4 }));
 }
 
+// fork (modelai): one slot, and always a younger task that asks for it
+static void test_server_queue_deferred_limit(testing & t) {
+    for (const int id_slot : { -1, 7 }) {
+        server_queue queue;
+
+        std::vector<int> order;
+        bool is_free = false;
+
+        queue.on_new_task([&](server_task && task, bool) {
+            if (is_free) {
+                is_free = false;
+                order.push_back(task.id);
+            } else {
+                queue.defer(std::move(task));
+            }
+            return true;
+        });
+
+        queue.on_update_slots([&]() {
+            if (order.size() == 8) {
+                queue.terminate();
+                return;
+            }
+            is_free = true;
+            queue.pop_deferred_tasks(0);
+        });
+
+        for (int id = 0; id < 8; id++) {
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id      = id;
+            task.id_slot = id == 1 ? id_slot : 0;
+            queue.post(std::move(task));
+        }
+
+        queue.start_loop();
+
+        // task 0 is older and asks for the slot too
+        t.assert_true("a task that waits is passed a limited number of times", order == std::vector<int>({ 0, 2, 3, 4, 5, 1, 6, 7 }));
+    }
+}
+
 //
 // server_decision_escape_special_tokens
 //
@@ -2651,6 +2692,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);
+    t.test("server_queue_deferred_limit",     test_server_queue_deferred_limit);
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);

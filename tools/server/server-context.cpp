@@ -821,6 +821,11 @@ struct server_slot {
     // realtime transcription, see SERVER_TASK_TYPE_TRANSCRIBE_RT
     mtmd::audio_stream_ptr audio_stream;
     bool audio_wait = false; // the stream needs more audio before it can produce rows
+
+    // fork (modelai): batches in a row that had no place for this slot, because they were for another kind of request
+    int  n_batches_missed = 0;
+    bool missed_batch     = false; // the one that is being built
+
     std::deque<int64_t> audio_commit_rows; // end row of each non-final commit not yet completed
 
     // realtime conversation, see SERVER_TASK_TYPE_REALTIME
@@ -900,6 +905,8 @@ struct server_slot {
 
         audio_stream.reset();
         audio_wait = false;
+        n_batches_missed = 0;
+        missed_batch     = false;
         audio_commit_rows.clear();
         inp_embd.clear();
         rt.reset();
@@ -4107,9 +4114,15 @@ private:
                         size_t n_child_tasks = task.child_tasks.size();
                         child_slots = get_free_slots(n_child_tasks, slot->id);
                         if (child_slots.size() < n_child_tasks) {
-                            SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
-                            queue_tasks.defer(std::move(task));
-                            break;
+                            SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer the others, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
+
+                            // fork (modelai): next to other requests, so many slots may never be free at once. The tasks without a slot
+                            // wait like any other request. They have the whole prompt, so they do not need the parent
+                            for (size_t i = child_slots.size(); i < n_child_tasks; ++i) {
+                                task.child_tasks[i].id_parent = -1;
+                                queue_tasks.defer(std::move(task.child_tasks[i]));
+                            }
+                            task.child_tasks.resize(child_slots.size());
                         }
                     }
 
@@ -5074,6 +5087,35 @@ private:
         return false;
     }
 
+    // fork (modelai): requests that cannot share a batch (chats, embeddings, decisions, other adapters, live audio) take turns. A slot that
+    // missed this many batches in a row gets the next one, else it would wait as long as the others overlap
+    static constexpr int N_BATCHES_TURN = 4;
+
+    const server_slot * get_slot_turn() const {
+        const server_slot * res = nullptr;
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && slot.n_batches_missed >= N_BATCHES_TURN && (res == nullptr ||
+                    std::make_pair(-slot.n_batches_missed, slot.task->id) < std::make_pair(-res->n_batches_missed, res->task->id))) {
+                res = &slot;
+            }
+        }
+        return res;
+    }
+
+    // fork (modelai): the slots with a prompt to process, the oldest request first. In the order of the slots, a client that sends one long
+    // prompt after the other would keep all slots behind its own waiting
+    std::vector<server_slot *> get_prompt_slots() {
+        std::vector<server_slot *> res;
+        for (auto & slot : slots) {
+            if (slot.is_processing() && slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME &&
+                    slot.state != SLOT_STATE_GENERATING) {
+                res.push_back(&slot);
+            }
+        }
+        std::stable_sort(res.begin(), res.end(), [](const server_slot * a, const server_slot * b) { return a->task->id < b->task->id; });
+        return res;
+    }
+
     // fork (modelai): the batch has room for a token of each slot, but not always for their drafts too. Leaves the slots that fit, the
     // others wait for the next batch. Those with more than one entry go first: a draft that is used again cannot get shorter.
     // Returns how many tokens all new drafts together can have
@@ -5462,10 +5504,21 @@ private:
         });
 
         // start populating the batch for this iteration
+        const server_slot * slot_last = batch.slot_batched;
         batch.clear();
 
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
+
+        // fork (modelai): the slot whose turn it is, if another kind of request had the last batches
+        const server_slot * slot_turn = get_slot_turn();
+
+        const auto can_join = [&](server_slot & slot) {
+            const server_slot * other = slot_batched ? slot_batched : slot_turn;
+            // the request of slot_turn can end with an error before it has anything in the batch
+            slot.missed_batch = other != nullptr && other != &slot && other->is_processing() && !other->can_batch_with(slot);
+            return !slot.missed_batch;
+        };
 
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
@@ -5484,15 +5537,20 @@ private:
                 return; // waiting for audio, or the stream ended
             }
 
-            // check if we can batch this slot with the previous one
-            if (!slot_batched) {
-                slot_batched = &slot;
-            } else if (!slot_batched->can_batch_with(slot)) {
-                return;
-            }
-
             generating.push_back(&slot);
         });
+
+        // fork (modelai): live audio goes first, it has to keep up with the speaker. Else the kind of request of the last batch goes on
+        if (!generating.empty() && slot_turn == nullptr) {
+            const auto rank = [&](const server_slot * slot) { return slot->audio_stream ? 0 : slot == slot_last ? 1 : 2; };
+            slot_batched = *std::min_element(generating.begin(), generating.end(), [&](const auto * a, const auto * b) { return rank(a) < rank(b); });
+        }
+
+        // the slots that can be in one batch
+        generating.erase(std::remove_if(generating.begin(), generating.end(), [&](auto * slot) { return !can_join(*slot); }), generating.end());
+        if (!generating.empty() && !slot_batched) {
+            slot_batched = generating.front();
+        }
 
         // fork (modelai): the number of tokens that all new drafts together can have
         const int32_t n_draft_room = fit_generating(generating);
@@ -5626,20 +5684,9 @@ private:
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
-                    return; // batch is full, skip remaining slots
-                }
+            auto prompt_slots = get_prompt_slots();
 
-                if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
-                    return;
-                }
-
-                // check if we can batch this slot with the previous one
-                if (slot_batched && !slot_batched->can_batch_with(slot)) {
-                    return;
-                }
-
+            iterate(prompt_slots, [&](server_slot & slot) {
                 // check if this is a child slot, or a slot that waits for a donor
                 if (slot.state == SLOT_STATE_WAIT_OTHER) {
                     if (slot.id_slot_donor == -1) {
@@ -5654,12 +5701,21 @@ private:
                     return;
                 }
 
+                if (slot.state == SLOT_STATE_PREEMPTED && !slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
+                    return;
+                }
+
+                // check if we can batch this slot with the previous one
+                if (!can_join(slot)) {
+                    return;
+                }
+
+                if (!add_ok || batch.size() >= n_batch) {
+                    return; // batch is full, skip remaining slots
+                }
+
                 // paused because the KV cache was full: recompute the tokens it had, then go on where it was
                 if (slot.state == SLOT_STATE_PREEMPTED) {
-                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
-                        return;
-                    }
-
                     // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
                     while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
                         const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
@@ -6309,6 +6365,12 @@ private:
                     slot_batched = &slot;
                 }
             });
+        }
+
+        // fork (modelai): the turns count in a row, so a slot that has nothing for its own batch does not get the next one too
+        for (auto & slot : slots) {
+            slot.n_batches_missed = slot.missed_batch ? slot.n_batches_missed + 1 : 0;
+            slot.missed_batch     = false;
         }
     }
 
