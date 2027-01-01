@@ -383,9 +383,21 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    // fork (modelai): the tokens that a rollback can take back have to be in one ubatch, see split_equal(). With less room the server
+    // makes checkpoints for the longer drafts
+    if (cparams.n_rs_seq > 0 && cparams.n_rs_seq + 2 > cparams.n_ubatch) {
+        const uint32_t n_rs_seq = cparams.n_ubatch > 2 ? cparams.n_ubatch - 2 : 0;
+        LLAMA_LOG_WARN("%s: n_rs_seq = %u does not fit into n_ubatch = %u, using %u\n", __func__, cparams.n_rs_seq, cparams.n_ubatch, n_rs_seq);
+        cparams.n_rs_seq  = n_rs_seq;
+        cparams.rs_replay = cparams.rs_replay && n_rs_seq > 0;
+    }
+
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
+
+    // fork (modelai): output_reserve() has room for an output of each sequence, also if a batch has fewer tokens than that
+    cparams.n_outputs_max = std::max(cparams.n_outputs_max, cparams.n_seq_max);
 
     // Initialize backend samplers here so they are part of the sampling graph
     // before the reserve passes run later in this function. This avoids a later
