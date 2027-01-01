@@ -26,8 +26,10 @@ server = ServerPreset.tinyllama2()
 @pytest.fixture(autouse=True)
 def create_server(tmp_path, monkeypatch):
     global server
-    # the limits for the size of a file would also stop the driver of a GPU, which writes caches of its own
+    # the limits for the size of a file would also stop the driver of a GPU, which writes caches of its own. Metal's does so at the
+    # start of every process that looks at the device, also if nothing runs on it
     monkeypatch.setenv("LLAMA_ARG_DEVICE", "none")
+    monkeypatch.setenv("GGML_METAL_DEVICES", "0")
     server = ServerPreset.tinyllama2()
     server.slot_save_path = str(tmp_path)
     server.temperature = 0.0
