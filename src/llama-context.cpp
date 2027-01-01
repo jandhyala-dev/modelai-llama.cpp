@@ -5611,7 +5611,9 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
+    // fork (modelai): also without flash attention, ggml_mul_mat() reads complete blocks of each head too: with a head size of 80 the
+    // logits were not a number, and with 8 the scores were 0. A quantized V cache always has flash attention, see above
+    if (ggml_is_quantized(params.type_k)) {
         const uint32_t blck_size = ggml_blck_size(params.type_k);
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
             if (model->hparams.n_embd_head_k(il) % blck_size != 0) {

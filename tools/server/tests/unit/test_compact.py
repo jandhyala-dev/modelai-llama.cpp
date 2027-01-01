@@ -807,3 +807,17 @@ def test_compact_live_suffix_covering_the_prompt_is_a_noop():
     assert res.body["reclaimed"] is False
     assert res.body["applied"] is False
     assert res.body["outcome"] == "empty_range"
+
+
+@pytest.mark.parametrize("fa", ["off", "on", "auto"])
+def test_quantized_k_cache_that_does_not_fit_the_heads_is_refused(fa: str, tmp_path):
+    """A head of this model has 8 numbers, a block of q8_0 has 32. Without flash attention the server used to start: all scores of the
+    attention were 0, and /compact ended the process."""
+    global server
+    server.ctk = "q8_0"
+    server.fa = fa
+    server.log_path = str(tmp_path / "server.log")
+    with pytest.raises(RuntimeError, match="return code 1$"):
+        server.start()
+    with open(server.log_path) as f:
+        assert "K cache type q8_0 with block size 32 does not divide n_embd_head_k=8" in f.read()
