@@ -399,6 +399,7 @@ def test_completion_parallel_slots(n_slots: int, n_requests: int):
     global server
     server.n_slots = n_slots
     server.temperature = 0.0
+    server.server_slots = True  # fork (modelai): without it, the check of the slots got an error, which nobody noticed
     server.start()
 
     PROMPTS = [
@@ -410,14 +411,14 @@ def test_completion_parallel_slots(n_slots: int, n_requests: int):
         ("Write a very long joke.", "(cat|Whiskers)+"),
     ]
     def check_slots_status():
-        should_all_slots_busy = n_requests >= n_slots
-        time.sleep(0.1)
-        res = server.make_request("GET", "/slots")
-        n_busy = sum([1 for slot in res.body if slot["is_processing"]])
-        if should_all_slots_busy:
-            assert n_busy == n_slots
-        else:
-            assert n_busy <= n_slots
+        # fork (modelai): wait for the state, after a fixed time the requests can be done
+        deadline = time.time() + 30
+        while True:
+            res = server.make_request("GET", "/slots")
+            assert res.status_code == 200, res.body
+            if sum([1 for slot in res.body if slot["is_processing"]]) == min(n_slots, n_requests):
+                return
+            assert time.time() < deadline, "the requests were never in the slots at the same time"
 
     tasks = []
     for i in range(n_requests):
