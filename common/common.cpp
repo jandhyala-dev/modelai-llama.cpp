@@ -1269,7 +1269,10 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     // same key as llama_model_chat_template(model, nullptr)
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
 
-    info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
+    // fork (modelai): llama_model_save_to_file() writes this key for every model, as LLAMA_TOKEN_NULL if there is no such token
+    const int64_t dec_id = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str());
+    info.is_enc_dec = dec_id >= 0 && !(gguf_get_kv_type(gguf_ctx.get(), dec_id) == GGUF_TYPE_INT32 &&
+                                       gguf_get_val_i32(gguf_ctx.get(), dec_id) == LLAMA_TOKEN_NULL);
 
     return info;
 }
