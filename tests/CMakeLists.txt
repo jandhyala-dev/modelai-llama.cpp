@@ -289,7 +289,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         LABEL main
         ARGS "${MODEL_DIR}/qwen4exp-moe.gguf" "${MODEL_DIR}/qwen35-dense.gguf" "${MODEL_DIR}/deepseek2-moe.gguf"
              "${MODEL_DIR}/inkling2-moe.gguf" "${MODEL_DIR}/qwen4exp-qsa-no-ple.gguf" "${MODEL_DIR}/qwen4exp-dense-no-ple.gguf"
-             "${MODEL_DIR}/lfm2-dense.gguf" "${MODEL_DIR}/llama-dense.gguf"
+             "${MODEL_DIR}/lfm2-dense.gguf" "${MODEL_DIR}/llama-dense.gguf" "${MODEL_DIR}/laguna-moe.gguf"
     )
     set_tests_properties(test-kv-compact-arch-gate PROPERTIES
         FIXTURES_REQUIRED generate-models
