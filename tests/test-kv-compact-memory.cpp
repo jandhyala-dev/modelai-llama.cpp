@@ -239,13 +239,17 @@ struct setup {
     size_t    moe_cache    = 0;     // bytes
     int       n_more       = 0;     // cells of each stream
     bool      few_outputs  = false; // the graphs have room for one output of each sequence, as in the server
+    bool      embeddings   = false; // the context is for embeddings, with this pooling
+
+    enum llama_pooling_type pooling = LLAMA_POOLING_TYPE_UNSPECIFIED;
 
     std::string name() const {
+        static const char * poolings[] = { "embeddings", "mean embeddings", "embeddings of the first token", "embeddings of the last token" };
         return std::string(unified ? "one stream" : "one stream per sequence") + (flash ? ", flash attention" : ", no flash attention") +
                (weights ? ", weights" : ", no weights") + (reclaim ? "" : ", no reclaim") + (parts ? ", buffers in parts" : "") +
                (n_gpu_layers < 0 ? "" : ", " + std::to_string(n_gpu_layers) + " of the layers on the device") +
                (n_ubatch == ::n_ubatch ? "" : ", ubatches of " + std::to_string(n_ubatch)) + (n_seq_max == ::n_seq_max ? "" : ", " + std::to_string(n_seq_max) + " sequences") +
-               (few_outputs ? ", few outputs" : "");
+               (few_outputs ? ", few outputs" : "") + (embeddings ? std::string(", ") + poolings[pooling] : "");
     }
 };
 
@@ -262,6 +266,8 @@ struct context {
         cparams.type_k          = s.type_k;
         cparams.moe_cache_size  = s.moe_cache;
         cparams.kv_unified      = s.unified;
+        cparams.embeddings      = s.embeddings;
+        cparams.pooling_type    = s.pooling;
         cparams.flash_attn_type = s.flash ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_DISABLED;
         cparams.no_perf         = false;
         cparams.n_threads       = 2;
@@ -327,14 +333,20 @@ struct part {
     int          n_outputs = 1; // of the last tokens
 };
 
+llama_token make_token(llama_seq_id seq, llama_pos pos, int n_vocab) {
+    return 5 + (pos*(7 + 2*seq) + 3*seq) % (n_vocab - 5);
+}
+
 // The parts in one batch. Returns the logits of the last token of each part with outputs, or its next token if the device samples it. A
-// device without argmax (the virtual GPU of a hosted Mac) returns the candidates that the other samplers leave: then it is the best of them
+// device without argmax (the virtual GPU of a hosted Mac) returns the candidates that the other samplers leave: then it is the best of them.
+// Or returns the embeddings of each part, if the context computes these
 int decode(const context & c, const std::vector<part> & parts, std::vector<logits> * res = nullptr) {
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(c.ctx.get())));
+    const int n_embd  = llama_model_n_embd_out(llama_get_model(c.ctx.get()));
     common_batch batch(c.ctx.get());
     for (const part & p : parts) {
         for (int i = 0; i < p.n; ++i) {
-            batch.add(5 + ((p.pos + i)*(7 + 2*p.seq) + 3*p.seq) % (n_vocab - 5), p.pos + i, p.seq, i >= p.n - p.n_outputs);
+            batch.add(make_token(p.seq, p.pos + i, n_vocab), p.pos + i, p.seq, i >= p.n - p.n_outputs);
         }
     }
     const int ret = llama_process(c.ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
@@ -344,6 +356,12 @@ int decode(const context & c, const std::vector<part> & parts, std::vector<logit
         for (const part & p : parts) {
             i_batch += p.n;
             if (p.n_outputs == 0) {
+                continue;
+            }
+            if (c.ctx->get_cparams().embeddings) {
+                const float * embd = llama_pooling_type(c.ctx.get()) == LLAMA_POOLING_TYPE_NONE ?
+                    llama_get_embeddings_ith(c.ctx.get(), i_batch) : llama_get_embeddings_seq(c.ctx.get(), p.seq);
+                res->emplace_back(embd, embd + n_embd);
                 continue;
             }
             llama_token t = llama_get_sampled_token_ith(c.ctx.get(), i_batch);
@@ -682,6 +700,59 @@ void check_outputs(llama_model * model, int n_gpu_layers, bool flash) {
     }
 }
 
+// In a context for embeddings every token is an output, and the graph of their mean needs the rows of all of them. So do the reserved
+// graphs, also if their tokens are rounded up to as many of each sequence, and if a part of the model is on the CPU, where small ubatches
+// have plans of their own
+void check_embeddings(llama_model * model, bool on_test_device, int n_gpu_layers) {
+    for (const auto pooling : { LLAMA_POOLING_TYPE_MEAN, LLAMA_POOLING_TYPE_NONE, LLAMA_POOLING_TYPE_CLS, LLAMA_POOLING_TYPE_LAST }) {
+        for (int i = 0; i < (pooling == LLAMA_POOLING_TYPE_MEAN ? 10 : 2); ++i) {
+            const int n_seqs = pooling == LLAMA_POOLING_TYPE_MEAN ? 1 + i/2 : 3; // 3 and 5 do not divide n_ubatch
+            setup s = { /*.unified =*/ i % 2 == 0, /*.flash =*/ i % 4 < 2, /*.weights =*/ false, /*.reclaim =*/ true };
+            s.n_seq_max    = n_seqs;
+            s.n_gpu_layers = n_gpu_layers;
+            s.embeddings   = true;
+            s.pooling      = pooling;
+            const std::string what = s.name();
+
+            // the other one has the kept tokens in cells
+            setup s_ref = s;
+            s_ref.n_more = 256;
+            context c(model, s), ref(model, s_ref);
+            const auto next = [&](const std::vector<llama_seq_id> & seqs, int n) {
+                std::vector<part> parts;
+                for (const llama_seq_id seq : seqs) {
+                    parts.push_back({ seq, llama_memory_seq_pos_max(c.mem(), seq) + 1, n });
+                }
+                std::vector<logits> res, res_ref;
+                const bool ok = decode(c, parts, &res) == 0 && decode(ref, parts, &res_ref) == 0;
+                check(ok && (on_test_device ? same(res, res_ref, max_diff_test, &largest_diff_test) : same(res, res_ref, max_diff, &largest_diff)),
+                        what + ": " + std::to_string(n) + " tokens of each of " + std::to_string(seqs.size()) +
+                        " sequences give the embeddings of a context with the tokens in cells");
+            };
+            next({ 0 }, n_prompt);
+            if (n_seqs > 1) {
+                next({ 1 }, n_other);
+            }
+            check(compact(c, s) == n_target, what + ": the compaction works");
+            GGML_ASSERT(ref.kv()->seq_rm(0, n_target, n_prompt - n_live));
+
+            const sizes size = c.compute();
+            plan_counter plans(c);
+            std::vector<llama_seq_id> all(n_seqs);
+            std::iota(all.begin(), all.end(), 0);
+            for (const int n : { 1, n_small/n_seqs, n_copied, n_ubatch/n_seqs, n_ubatch, 1 }) {
+                next({ 0 }, n);
+                if (n_seqs > 1) {
+                    next(all, std::min(n, n_ubatch/n_seqs));
+                    next({ n_seqs - 1 }, n);
+                }
+            }
+            check(plans.n == 0,        what + ": no decode needs another plan");
+            check(c.compute() == size, what + ": the buffers do not grow");
+        }
+    }
+}
+
 // Random ubatches after a compaction, in a random context: no decode needs another plan or more memory, and the logits are the ones of a
 // context that has the kept tokens in cells and never uses a saved plan. Returns the number of new plans. There can be some where the
 // device takes all operations: Q and K have a row for each head, so for a model that normalizes them, it already does so with few tokens
@@ -695,6 +766,15 @@ int check_random(llama_model * model, bool on_test_device, int n_gpu_layers, uin
     s.n_seq_max    = one_of({ 2, 3, 4, 5, 6, 8, 40 });
     s.few_outputs  = range(0, 2) == 0;
     s.n_gpu_layers = n_gpu_layers;
+
+    // Some contexts are for embeddings, and take turns with logits as in the server. These numbers are from another generator, so the
+    // other contexts do not depend on them
+    std::mt19937 rng_embd(~seed);
+    if (rng_embd() % 4 == 0) {
+        s.embeddings  = true;
+        s.pooling     = (enum llama_pooling_type) (rng_embd() % 4);
+        s.few_outputs = false; // every token is one
+    }
 
     // The one known exception: several sequences of a ubatch have n_copied tokens or more, and all of them together have fewer each. The
     // device copies the K and V of each, and the reserved graphs have the copies for one
@@ -739,7 +819,7 @@ int check_random(llama_model * model, bool on_test_device, int n_gpu_layers, uin
     // the sequences that the device samples: a ubatch can have one output of each
     std::vector<llama_sampler_ptr> samplers(s.n_seq_max);
     std::string names;
-    if (range(0, 2) == 0) {
+    if (range(0, 2) == 0 && !s.embeddings) {
         for (llama_seq_id seq = 0; seq < s.n_seq_max; ++seq) {
             if (range(0, 1) == 0) {
                 samplers[seq].reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
@@ -757,7 +837,7 @@ int check_random(llama_model * model, bool on_test_device, int n_gpu_layers, uin
             check(llama_set_sampler(c.ctx.get(), seq, samplers[seq].get()), what + ": the device can sample");
         }
     }
-    if (model->arch == LLM_ARCH_LLAMA || model->arch == LLM_ARCH_GEMMA4) { // what a draft model reads
+    if ((model->arch == LLM_ARCH_LLAMA || model->arch == LLM_ARCH_GEMMA4) && !s.embeddings) { // what a draft model reads
         const int kind = range(0, 3);
         if (kind == 0) {
             c.ctx->set_embeddings_layer_inp(range(0, llama_model_n_layer(model) - 1), true);
@@ -783,8 +863,19 @@ int check_random(llama_model * model, bool on_test_device, int n_gpu_layers, uin
 
     sizes size = c.compute();
     plan_counter plans(c);
-    int n_plans = 0;
+    int  n_plans    = 0;
+    bool embeddings = s.embeddings;
+    bool is_new     = false; // the next decode reserves all graphs again
     for (int step = 0; step < 60; ++step) {
+        if (s.embeddings && rng_embd() % 8 == 0) {
+            embeddings = !embeddings;
+            is_new     = true;
+            llama_set_embeddings(c.ctx.get(), embeddings);
+            if (ref) {
+                llama_set_embeddings(ref->ctx.get(), embeddings);
+            }
+        }
+
         std::vector<llama_seq_id> seqs(s.n_seq_max);
         for (llama_seq_id seq = 0; seq < s.n_seq_max; ++seq) {
             seqs[seq] = seq;
@@ -800,7 +891,7 @@ int check_random(llama_model * model, bool on_test_device, int n_gpu_layers, uin
         const bool equal  = range(0, 2) > 0;
         const bool no_end = range(0, 7) == 0; // each sequence has more tokens to come, so there are no outputs
         std::vector<part> parts;
-        std::string desc = ", step " + std::to_string(step) + ":";
+        std::string desc = ", step " + std::to_string(step) + (s.embeddings && !embeddings ? " (logits)" : "") + ":";
         int n_tokens = 0;
         for (const llama_seq_id seq : seqs) {
             const int n         = equal ? n_each : range(1, n_most);
@@ -815,6 +906,10 @@ int check_random(llama_model * model, bool on_test_device, int n_gpu_layers, uin
 
         std::vector<logits> res, res_ref;
         const int ret = decode(c, parts, &res);
+        if (is_new) {
+            size   = c.compute();
+            is_new = false;
+        }
         if (ret == 1) { // no room
             for (llama_seq_id seq = 1; seq < s.n_seq_max; ++seq) {
                 llama_memory_seq_rm(c.mem(), seq, -1, -1);
@@ -917,10 +1012,17 @@ void check_two(llama_model * model, const setup & s) {
 
 // A setting that changes the graphs gives the context a new scheduler, which has plans and memory for compacted tokens from the start
 void check_setting(llama_model * model, const setup & s) {
-    for (const bool sampler : { false, true }) {
-        const std::string what = s.name() + ": " + (sampler ? "a sampler for a compacted sequence" : "embeddings of compacted sequences");
+    struct { const char * name; bool sampler; enum llama_pooling_type pooling; } settings[] = {
+        { "embeddings of compacted sequences",      false, LLAMA_POOLING_TYPE_UNSPECIFIED },
+        { "mean embeddings of compacted sequences", false, LLAMA_POOLING_TYPE_MEAN },
+        { "a sampler for a compacted sequence",     true,  LLAMA_POOLING_TYPE_UNSPECIFIED },
+    };
+    for (const auto & [name, sampler, pooling] : settings) {
+        const std::string what = s.name() + ": " + name;
         llama_sampler_ptr smpl = make_sampler(/*large =*/ false); // more nodes, and no memory
-        context c(model, s);
+        setup s_cur = s;
+        s_cur.pooling = pooling;
+        context c(model, s_cur);
         fill(c);
         for (const llama_seq_id seq : { 0, 1 }) {
             GGML_ASSERT(compact(c, s, seq) == n_target);
@@ -1577,6 +1679,8 @@ int main(int argc, char ** argv) {
             }
             check_shift(model_test.get(), unified);
         }
+        check_embeddings(models_part[1].get(), /*on_test_device =*/ true,   1);
+        check_embeddings(model.get(),          /*on_test_device =*/ false, -1);
         check_random_contexts();
         std::printf("  allocations that failed, for each operation:%s\n", failures.c_str());
         std::printf("  %d checks, %d failed\n", n_checks, n_failed - n_failed_before);

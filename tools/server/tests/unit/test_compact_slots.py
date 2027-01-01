@@ -303,6 +303,46 @@ def max_diff(a, b) -> float:
     return max(abs(x.get(id, min(x.values())) - y.get(id, min(y.values()))) for x, y in zip(a, b) for id in x.keys() | y.keys())
 
 
+def run_next_to_compacted_chat(compacted_chat, prompt: list[int], work, n_work: int, same: float):
+    """Runs work(0) to work(n_work - 1) in slot 1, each time next to a compacted chat in slot 0. The request comes while the chat
+    writes an answer, and gets a batch of its own in between: the server does not mix the two kinds. After that the chat still has
+    all of its text, and the same question gets the same answer. The order of the cells can be another one, so the log
+    probabilities of equal answers differ, by less than this."""
+    def ask(n_predict: int = 20, **kwargs):
+        res = complete(prompt + [7, 8, 9], **{"id_slot": 0, "n_predict": n_predict, "n_probs": 4, **kwargs})
+        res["completion_probabilities"] = res["completion_probabilities"][:20]
+        return res
+
+    compacted_chat()
+    alone = ask()
+    assert alone["timings"]["cache_n"] == len(prompt)
+    # the replaced tokens matter for this answer, otherwise the checks below prove nothing
+    assert max_diff(ask(id_slot=1, cache_prompt=False), alone) > 20 * same
+
+    for n in range(n_work):
+        for _ in range(10):
+            compacted_chat()
+            with ThreadPoolExecutor(1) as pool:
+                running = pool.submit(ask, 100)
+                while not running.done() and get_metric("requests_processing") == 0:
+                    pass
+                work(n)
+            res = running.result()
+            assert max_diff(res, alone) < same
+            # a slot is free as soon as its request is done, before the client has the answer. So a request that comes late can
+            # take the slot of the chat, and the state there has another name then
+            slot = next(slot for slot in server.make_request("GET", "/slots").body if slot["id"] == 0)
+            if slot["slot_revision"] == res["modelai"]["slot_revision"]:
+                break
+        else:
+            pytest.fail("the request always came too late and took the slot of the chat")
+        assert slot["kv"]["logical_tokens"] == res["tokens_cached"]
+        assert n_replaced() == len(prompt)
+        again = ask()
+        assert again["timings"]["cache_n"] == len(prompt) + 2  # the last token is computed again
+        assert max_diff(again, alone) < same
+
+
 def n_replaced() -> int:
     """The replaced positions of slot 0. Each of its other positions has a cell: a token that is nowhere would be missing, and
     neither a client nor the server would know."""
@@ -523,13 +563,15 @@ def test_hybrid_slot_counts_positions(tmp_path):
     assert kv() == after
 
 
-@pytest.mark.parametrize("pooling", ["none", "mean", "cls", "last"])
-def test_embeddings_next_to_a_compacted_slot(pooling: str):
+@pytest.mark.parametrize("pooling,n_gpu_layer", [("none", None), ("mean", None), ("cls", None), ("last", None), ("mean", 2)])
+def test_embeddings_next_to_a_compacted_slot(pooling: str, n_gpu_layer: int | None):
     """An embedding request never reads the compacted tokens: not those of the slot next to it, which can share a cache with it,
     and not those of the chat that had its slot before. The chat goes on as if the embedding request was not there."""
     global server
     server.server_embeddings = True
     server.pooling = pooling
+    if n_gpu_layer is not None:
+        server.n_gpu_layer = n_gpu_layer
     server.n_batch = server.n_ubatch = 512
     server.cache_ram = 0  # so a chat only finds what is in its slot
     server.start()
@@ -558,24 +600,8 @@ def test_embeddings_next_to_a_compacted_slot(pooling: str):
         compact(0)
         complete([1], id_slot=1, cache_prompt=False, n_predict=0)
 
-    compacted_chat()
-    reference = complete(prompt + [7, 8, 9], id_slot=0, n_predict=200)["tokens"]
-    # the replaced tokens matter for this chat, otherwise the checks below prove nothing
-    assert reference != complete(prompt + [7, 8, 9], id_slot=1, n_predict=200, cache_prompt=False)["tokens"]
-
-    # the chat is running: the embedding requests take the other slot
-    n = 0
-    while n < 2 * len(inputs):
-        compacted_chat()
-        with ThreadPoolExecutor(1) as pool:
-            chat = pool.submit(complete, prompt + [7, 8, 9], id_slot=0, n_predict=200)
-            while get_metric("requests_processing") == 0 and not chat.done():
-                pass
-            while not chat.done():
-                check(n % len(inputs))
-                n += 1
-            assert chat.result()["tokens"] == reference
-        assert n_compacted(0) > 0
+    # the chat has its slot: the embedding requests take the other one
+    run_next_to_compacted_chat(compacted_chat, prompt, lambda n: check(n % len(inputs)), 2 * len(inputs), same=5e-2)
 
     # the chat is idle: the embedding request takes its slot, and the chat does not find anything of this request there
     for i in range(len(inputs)):
@@ -583,6 +609,38 @@ def test_embeddings_next_to_a_compacted_slot(pooling: str):
         check(i)
         assert n_compacted(0) == 0
         assert complete(prompt + [7, 8, 9], id_slot=0, n_predict=0)["timings"]["cache_n"] == 0
+
+
+@pytest.mark.parametrize("n_slots", [2, 3, 5])
+def test_compaction_after_an_embedding_request(n_slots: int):
+    """A compaction reserves the memory for the graphs that come after it. After an embedding request these are graphs for embeddings,
+    and the mean needs the rows of all tokens. With a part of the model on the CPU, the small batches have graphs of their own. The
+    number of tokens in a batch is not a multiple of 3 or 5 slots: such a server did not even start."""
+    global server
+    server.server_embeddings = True
+    server.pooling = "mean"
+    server.n_gpu_layer = 2
+    server.n_slots = n_slots
+    server.n_batch = server.n_ubatch = 512
+    server.start()
+    prompt = make_prompt(3)
+
+    def embed():
+        """in the slot that was not in use for the longest time, which is not the one of the chat"""
+        res = server.make_request("POST", "/embedding", data={"content": [300 + i * 11 % 200 for i in range(200)], "embd_normalize": -1})
+        assert res.status_code == 200, res.body
+        return res.body[0]["embedding"][0]
+
+    want = embed()
+    complete(prompt, id_slot=0, n_predict=0)
+    embed()
+    compact(0)
+    out = embed()
+    assert len(out) == len(want)
+    assert max(abs(x - y) for x, y in zip(out, want)) < 0.01 * max(abs(y) for y in want)
+    res = complete(prompt + [7, 8, 9], id_slot=0)
+    assert res["timings"]["cache_n"] == len(prompt)
+    assert n_replaced() == len(prompt)
 
 
 @pytest.mark.parametrize("keep_system", [False, True])

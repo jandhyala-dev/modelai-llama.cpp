@@ -1519,6 +1519,7 @@ bool llama_context::sched_plan_add(llama_kv_cache & kv, llama_seq_id seq_id) {
     params.seq_rows       = llama_model_is_hybrid(&model);
     params.pads_outputs   = graph_pads_outputs(/*compacted =*/ seq_id >= 0);
     params.no_outputs     = model.hparams.n_expert_groups > 1; // the last layer does not choose groups then
+    params.all_outputs    = cparams.embeddings;
     // where the sequences share a stream, on a device that copies the K and V of a sequence for flash attention, but only if the ubatch has
     // enough tokens of it (Metal: 20)
     params.one_seq        = kv.get_n_stream() == 1;
@@ -3884,6 +3885,10 @@ ggml_cgraph * llama_context::graph_build_reserve(
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
+    }
+    if (cparams.embeddings) {
+        // fork (modelai): every token is an output then, see output_all in decode(). The graph of a mean needs the rows of all of them
+        n_outputs = n_tokens;
     }
 
     // store the n_outputs as it is, and restore it afterwards
