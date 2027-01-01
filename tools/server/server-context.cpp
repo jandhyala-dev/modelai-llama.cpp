@@ -1056,6 +1056,11 @@ struct server_slot {
             return 0;
         }
 
+        // fork (modelai): the sampler only has the probabilities of the last token that it took, not those of a whole draft
+        if (task->params.sampling.n_probs > 0 && task->params.post_sampling_probs) {
+            return 0;
+        }
+
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
@@ -5087,6 +5092,16 @@ private:
         return false;
     }
 
+    // whether the slot has to go back to the checkpoint from before a draft of this length when it cannot keep the whole draft
+    // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+    // fork (modelai): it is enough that the draft context cannot drop tokens
+    bool needs_spec_ckpt(size_t n_draft) const {
+        const auto needs = [&](const llama_context * ctx, common_context_seq_rm_type type) {
+            return ctx && (type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || (type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx)));
+        };
+        return needs(ctx_tgt, ctx_tgt_seq_rm_type) || needs(ctx_dft, ctx_dft_seq_rm_type);
+    }
+
     // fork (modelai): requests that cannot share a batch (chats, embeddings, decisions, other adapters, live audio) take turns. A slot that
     // missed this many batches in a row gets the next one, else it would wait as long as the others overlap
     static constexpr int N_BATCHES_TURN = 4;
@@ -5641,9 +5656,8 @@ private:
             }
 
             if (!draft.empty()) {
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                // fork (modelai): both contexts go back together, so a recurrent target has to follow a draft context that needs its checkpoint
+                const bool use_ckpt_tgt = ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART && needs_spec_ckpt(draft.size());
 
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
@@ -6868,6 +6882,23 @@ private:
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
+            bool use_ckpt = false;
+            const auto restore_ckpt = [&]() {
+                const auto & ckpt = slot.spec_ckpt;
+
+                SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
+
+                GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+
+                if (slot.ctx_dft) {
+                    GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                }
+
+                slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+
+                slot.prompt.tokens.keep_first(ckpt.n_tokens);
+            };
+
             // verify and try to accept the draft
             {
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
@@ -6897,12 +6928,7 @@ private:
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                // fork (modelai): it is enough that the draft context cannot drop the rejected tokens
-                const auto needs_ckpt = [&](const llama_context * ctx, common_context_seq_rm_type type) {
-                    return ctx && (type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || (type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx)));
-                };
-                const bool use_ckpt = needs_ckpt(ctx_tgt, ctx_tgt_seq_rm_type) || needs_ckpt(ctx_dft, ctx_dft_seq_rm_type);
+                use_ckpt = needs_spec_ckpt(n_draft);
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -6915,19 +6941,7 @@ private:
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
 
-                        const auto & ckpt = slot.spec_ckpt;
-
-                        SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
-
-                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-
-                        if (slot.ctx_dft) {
-                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                        }
-
-                        slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
-
-                        slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                        restore_ckpt();
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
 
                         return;
@@ -6965,36 +6979,54 @@ private:
                 n_accepted_per_pos[i]++;
             }
 
-            // add accepted tokens to the prompt
+            // fork (modelai): the accepted tokens come into the prompt one after the other, so the answer ends where it ends without a
+            // draft: at the limit of the context, and without the tokens behind its last one
             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
-            slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
-            slot.sampled = ids.back(); // last accepted token
+            const int32_t n_accepted_end = slot.prompt.n_tokens() + (int32_t) ids.size() - 1;
+
+            bool has_next = true;
+            try {
+                for (size_t i = 0; i < ids.size() && has_next; ++i) {
+                    if (i > 0) {
+                        slot.prompt.tokens.push_back(ids[i - 1]);
+                    }
+
+                    completion_token_output result;
+
+                    result.tok          = ids[i];
+                    result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+                    result.prob         = 1.0f; // set later
+
+                    // a request with post_sampling_probs has no drafts, see get_n_draft_max()
+                    if (slot.task->params.sampling.n_probs > 0) {
+                        populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
+                    }
+
+                    slot.stats.n_gen += 1;
+
+                    has_next = process_token(result, slot);
+                }
+            } catch (...) {
+                slot.prompt_clear(); // the memory has more tokens than the prompt
+                throw;
+            }
+
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            if (use_ckpt && slot.prompt.n_tokens() < n_accepted_end) {
+                restore_ckpt(); // the next turn computes these few tokens again
+            } else {
+                // once: a recurrent memory cannot go back a second time
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            }
 
-            for (size_t i = 0; i < ids.size(); ++i) {
-                completion_token_output result;
+            if (!has_next) {
+                slot.print_timings();
+                send_final_response(slot);
+                slot.release();
 
-                result.tok          = ids[i];
-                result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
-                result.prob         = 1.0f; // set later
-
-                // post_sampling_probs is not supported with speculative decoding
-                if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
-                    populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
-                }
-
-                slot.stats.n_gen += 1;
-
-                if (!process_token(result, slot)) {
-                    slot.print_timings();
-                    send_final_response(slot);
-                    slot.release();
-
-                    return;
-                }
+                return;
             }
 
             slot.print_timings_tg();
