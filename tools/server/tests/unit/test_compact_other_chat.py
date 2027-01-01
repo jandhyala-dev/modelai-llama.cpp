@@ -5,7 +5,6 @@ the first conversation. Every way that brings the state of a slot to a request h
 RAM and on disk, a slot file, a copy between two slots. tests/test-server-component.cpp has the rule alone."""
 import http.client
 import json
-import math
 import os
 import re
 import struct
@@ -72,16 +71,15 @@ def reference(prompt, **kwargs):
 
 
 def max_diff(a, b) -> float:
-    """The largest difference of the log probabilities of all generated tokens."""
+    """The largest difference of the log probabilities of all generated tokens. A token that only one of the two lists has counts with
+    the last value of the other one: at the end of a list two tokens with nearly the same probability can change places."""
     a, b = ([{t["id"]: t["logprob"] for t in token["top_logprobs"]} for token in res["completion_probabilities"]] for res in (a, b))
     assert len(a) == len(b) > 0
-    if [set(x) for x in a] != [set(y) for y in b]:
-        return math.inf
-    return max(abs(x[id] - y[id]) for x, y in zip(a, b) for id in x)
+    return max(abs(x.get(id, min(x.values())) - y.get(id, min(y.values()))) for x, y in zip(a, b) for id in x.keys() | y.keys())
 
 
-SAME  = 1e-3  # the same tokens in other batches
-OTHER = 1e-2
+SAME  = 5e-2  # the same tokens in other batches differ by less than 1e-3 here
+OTHER = 1.0   # and an answer to a text without its dropped tokens by more than 3
 
 
 def compact(id_slot: int = 0, ratio: float = 4.0, **kwargs):

@@ -145,12 +145,16 @@ def test_checkpoint_of_a_text_that_moved(n_same: int, moved: slice, n_cached: in
     prompts.append(prompts[-1] + text[420:1020])                         # the window is at the end of this text now
     prompts.append(prompts[-1][:n_same] + prompts[-1][moved] + text[1020:1040])
 
-    for prompt in prompts:
-        res = complete(prompt, n_predict=1, n_cache_reuse=16, n_probs=5)
-    assert res["timings"]["cache_n"] == n_cached
+    def answer_last(**kwargs) -> dict:
+        complete(prompts[0], n_predict=1, cache_prompt=False)
+        for prompt in prompts[1:-1]:
+            complete(prompt, n_predict=1, n_cache_reuse=16)
+        res = complete(prompts[-1], n_predict=1, n_probs=5, **kwargs)
+        assert res["timings"]["cache_n"] == n_cached
+        return res["completion_probabilities"][0]
 
-    # the same answer when everything is computed. Not with the tokens before the checkpoint: some of them moved with the second prompt
-    want = complete(prompts[-1], n_predict=1, n_probs=5, cache_prompt=False)
-    probs, probs_want = ([(t["id"], t["logprob"]) for t in r["completion_probabilities"][0]["top_logprobs"]] for r in (res, want))
-    assert [i for i, _ in probs] == [i for i, _ in probs_want]
-    assert [p for _, p in probs] == pytest.approx([p for _, p in probs_want], abs=1e-3 if n_cached == 0 else 0.2)
+    # nothing that has moved is left, so the last request computes the same tokens as one that does not look for moved parts
+    actual   = answer_last(n_cache_reuse=16)
+    expected = answer_last()
+    assert [t["id"] for t in actual["top_logprobs"]] == [t["id"] for t in expected["top_logprobs"]]
+    assert [t["logprob"] for t in actual["top_logprobs"]] == pytest.approx([t["logprob"] for t in expected["top_logprobs"]], abs=1e-3)

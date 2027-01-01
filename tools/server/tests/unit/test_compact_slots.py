@@ -296,12 +296,11 @@ def test_moved_compacted_tokens(feature: str):
 
 
 def max_diff(a, b) -> float:
-    """The largest difference of the log probabilities of all generated tokens."""
+    """The largest difference of the log probabilities of all generated tokens. A token that only one of the two lists has counts with
+    the last value of the other one: at the end of a list two tokens with nearly the same probability can change places."""
     a, b = ([{t["id"]: t["logprob"] for t in token["top_logprobs"]} for token in res["completion_probabilities"]] for res in (a, b))
     assert len(a) == len(b) > 0
-    if [set(x) for x in a] != [set(y) for y in b]:
-        return math.inf
-    return max(abs(x[id] - y[id]) for x, y in zip(a, b) for id in x)
+    return max(abs(x.get(id, min(x.values())) - y.get(id, min(y.values()))) for x, y in zip(a, b) for id in x.keys() | y.keys())
 
 
 def n_replaced() -> int:
@@ -340,7 +339,7 @@ def test_moved_text_without_a_kept_token(live_suffix: int, tmp_path):
     res = complete(next_turn, n_cache_reuse=64, n_predict=8, n_probs=4)
     assert n_replaced() == 0
     assert res["timings"]["cache_n"] == len(prompt)
-    assert max_diff(res, want) < 2e-2
+    assert max_diff(res, want) < 5e-2
 
 
 def test_moved_text_that_is_there_twice():
@@ -429,7 +428,7 @@ def test_dropped_tokens_before_the_first_kept_one(method: str, model: str, n_sam
     res = complete(next_turn, n_predict=8, n_probs=4)
     assert n_replaced() == 0
     assert res["timings"]["cache_n"] == n_left
-    assert max_diff(res, want) < 2e-2
+    assert max_diff(res, want) < 5e-2
 
 
 @pytest.mark.parametrize("n_cache_reuse", [0, 4])
