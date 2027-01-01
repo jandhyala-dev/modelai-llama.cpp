@@ -328,16 +328,17 @@ static common_speculative_output_limits server_output_limits(const common_params
         }
     }
 
-    if (params.embedding ||
-            (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
-        return { params.n_batch, 1 };
-    }
-
     auto result = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
+
+    if (params.embedding ||
+            (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
+        // fork (modelai): the limit for a sequence stays, such a server writes text with drafts too
+        result.total = params.n_batch;
+    }
     return result;
 }
 
@@ -545,6 +546,12 @@ struct server_batch {
 
     int32_t size() const {
         return (int32_t)tokens.size();
+    }
+
+    // fork (modelai): remove n entries from index i on, only for entries that are tokens, not embeddings
+    void remove(int32_t i, int32_t n) {
+        GGML_ASSERT(i >= 0 && n >= 0 && i + n <= size());
+        tokens.erase(tokens.begin() + i, tokens.begin() + i + n);
     }
 
     // remove the entries after the first n
@@ -1012,6 +1019,14 @@ struct server_slot {
         return !!spec;
     }
 
+    void clear_draft() {
+        spec_draft.clear();
+        spec_draft_q.clear();
+        spec_i_batch.clear();
+        spec_ckpt.clear();
+        spec_is_replay = false;
+    }
+
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
     bool use_spec_rejection() const {
         return task && task->params.sampling.temp > 0.0f;
@@ -1029,7 +1044,8 @@ struct server_slot {
     int get_n_draft_max() const {
         GGML_ASSERT(task);
 
-        if (!can_speculate()) {
+        // fork (modelai): the next input of an audio stream is a row of audio, not the last token, and before the first one there is none
+        if (!can_speculate() || audio_stream) {
             return 0;
         }
 
@@ -1045,6 +1061,14 @@ struct server_slot {
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
         return n_draft_max;
+    }
+
+    // fork (modelai): the number of entries that handle_last_sampled_token() adds to the batch
+    int32_t get_n_last_sampled(const server_batch & batch) const {
+        if (!spec_draft.empty()) {
+            return 1 + (int32_t) spec_draft.size();
+        }
+        return inp_embd.empty() ? 1 : (int32_t) inp_embd.size() / batch.n_embd;
     }
 
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
@@ -1370,6 +1394,21 @@ struct server_slot {
     void set_compacted() {
         prompt.compaction = {};
         update_compaction();
+        compact_draft();
+    }
+
+    // fork (modelai): a compaction frees cells of the target only. The draft context has to follow: when it is full before the target
+    // is, the requests of all slots fail. It keeps what comes after the compacted tokens, and nothing before them: the prompt can
+    // be cut anywhere, and a context does not take a batch that leaves a gap. Call it after update_compaction()
+    void compact_draft() {
+        if (ctx_dft == nullptr || !prompt.compaction.active()) {
+            return;
+        }
+
+        auto * mem_dft = llama_get_memory(ctx_dft);
+        if (!llama_memory_seq_rm(mem_dft, id, 0, prompt.compaction.p1)) {
+            llama_memory_seq_rm(mem_dft, id, -1, -1);
+        }
     }
 
     // fork (modelai): the memory knows which tokens a compaction has dropped as long as it has one of those that it kept. Has the text
@@ -4386,6 +4425,10 @@ private:
                         break;
                     }
 
+                    // the file of an older version has the whole text for the draft context
+                    slot->update_compaction();
+                    slot->compact_draft();
+
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
 
@@ -5008,6 +5051,8 @@ private:
             const float * rows = mtmd_audio_stream_get_output_embd(slot.audio_stream.get());
             slot.inp_embd.assign(rows, rows + (size_t) n * batch.n_embd);
             slot.audio_wait = false;
+            // fork (modelai): the rows of a step stay together. A batch that is larger than n_batch is decoded in parts
+            batch.n_tokens_alloc = std::max(batch.n_tokens_alloc, n);
             return true;
         }
         if (n == 0) {
@@ -5027,6 +5072,55 @@ private:
         send_final_response(slot);
         slot.release();
         return false;
+    }
+
+    // fork (modelai): the batch has room for a token of each slot, but not always for their drafts too. Leaves the slots that fit, the
+    // others wait for the next batch. Those with more than one entry go first: a draft that is used again cannot get shorter.
+    // Returns how many tokens all new drafts together can have
+    int32_t fit_generating(std::vector<server_slot *> & generating) const {
+        std::stable_sort(generating.begin(), generating.end(), [&](const server_slot * a, const server_slot * b) {
+            return a->get_n_last_sampled(batch) > b->get_n_last_sampled(batch);
+        });
+
+        // the batch can be larger than that, then it is decoded in parts. All drafts have to be in the first one, see post_decode()
+        const int32_t n_batch = llama_n_batch(ctx_tgt);
+
+        std::vector<server_slot *> res;
+        int32_t n_used = 0;
+        for (auto * slot : generating) {
+            const int32_t n_add = slot->get_n_last_sampled(batch);
+            if (!res.empty() && n_used + n_add > (slot->spec_draft.empty() ? batch.n_tokens_alloc : n_batch)) {
+                SLT_DBG(*slot, "no room for %d tokens in the batch, waiting for the next one\n", n_add);
+                continue;
+            }
+            n_used += n_add;
+            res.push_back(slot);
+        }
+        std::swap(generating, res);
+
+        // no new draft while a slot waits. And half of the room is for the prompts: behind the drafts of a long answer they would wait
+        // for its end
+        const bool is_waiting = generating.size() < res.size();
+        const bool has_prompt = std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_PREEMPTED;
+        });
+        return is_waiting ? 0 : std::max(0, n_batch - n_used) / (has_prompt ? 2 : 1);
+    }
+
+    // fork (modelai): takes the last tokens of the longest drafts until all of them have room
+    static void fit_drafts(const std::vector<server_slot *> & drafting, int32_t n_draft_room) {
+        int32_t n_excess = -n_draft_room;
+        for (const auto * slot : drafting) {
+            n_excess += (int32_t) slot->spec_draft.size();
+        }
+        for (; n_excess > 0; --n_excess) {
+            auto & slot = **std::max_element(drafting.begin(), drafting.end(), [](const server_slot * a, const server_slot * b) {
+                return a->spec_draft.size() < b->spec_draft.size();
+            });
+            GGML_ASSERT(slot.spec_draft.size() > 1);
+            slot.spec_draft.pop_back();
+            slot.spec_draft_q.resize(std::min(slot.spec_draft_q.size(), slot.spec_draft.size()));
+        }
     }
 
     void update_slots() {
@@ -5376,7 +5470,7 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
-        // determine which slots are generating and drafting
+        // determine which slots are generating
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
@@ -5398,7 +5492,13 @@ private:
             }
 
             generating.push_back(&slot);
+        });
 
+        // fork (modelai): the number of tokens that all new drafts together can have
+        const int32_t n_draft_room = fit_generating(generating);
+
+        // determine which slots are drafting
+        iterate(generating, [&](server_slot & slot) {
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
@@ -5407,7 +5507,8 @@ private:
 
                 const int n_draft_max = slot.get_n_draft_max();
 
-                if (n_draft_max > 0) {
+                // fork (modelai): there has to be room for a token of each new draft
+                if (n_draft_max > 0 && (!slot.spec_draft.empty() || (int32_t) drafting.size() < n_draft_room)) {
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them
@@ -5457,6 +5558,8 @@ private:
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+
+            fit_drafts(drafting, n_draft_room);
         }
 
         // make checkpoints if needed
@@ -6270,6 +6373,45 @@ private:
         return true;
     }
 
+    // fork (modelai): the KV cache is full: the requests go on without their drafts
+    // returns false when the batch has no draft that is not decoded yet
+    bool drop_drafts() {
+        bool res = false;
+
+        for (auto & slot : slots) {
+            if (slot.spec_i_batch.empty()) {
+                continue;
+            }
+
+            const int32_t n_draft = (int32_t) slot.spec_draft.size();
+            const int32_t i_draft = slot.spec_i_batch[0] + 1;
+
+            SLT_DBG(slot, "the KV cache is full, dropping %d draft tokens\n", n_draft);
+
+            batch.remove(i_draft, n_draft);
+
+            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+            slot.i_batch = slot.spec_i_batch[0];
+            slot.clear_draft();
+
+            // fix the batch index of the other slots
+            for (auto & other : slots) {
+                if (other.i_batch >= i_draft) {
+                    other.i_batch -= n_draft;
+                }
+                for (auto & i : other.spec_i_batch) {
+                    if (i >= i_draft) {
+                        i -= n_draft;
+                    }
+                }
+            }
+
+            res = true;
+        }
+
+        return res;
+    }
+
     // the KV cache is full: pause the request that the scheduler picks so that the others can go on
     // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
     // returns false when no request can be paused to make room
@@ -6314,11 +6456,7 @@ private:
 
         // the drafts were in the entries removed above, they are made again after resuming
         if (victim->can_speculate()) {
-            victim->spec_draft.clear();
-            victim->spec_draft_q.clear();
-            victim->spec_i_batch.clear();
-            victim->spec_ckpt.clear();
-            victim->spec_is_replay = false;
+            victim->clear_draft();
         }
 
         if (victim->state != SLOT_STATE_PREEMPTED) {
@@ -6359,15 +6497,6 @@ private:
             n_empty_consecutive = 0;
         }
 
-        // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
-        // this case is not currently used by any models, but may need to be supported in the future
-        if (spec && batch.has_embd()) {
-            if (llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
-                SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
-                throw std::runtime_error("unsupported batch.has_embd + spec case");
-            }
-        }
-
         bool has_output = false;
         for (int i = off; i < off + batch.view.size(); ++i) {
             has_output |= batch.tokens[i].output;
@@ -6384,6 +6513,11 @@ private:
         });
 
         if (ret != 0) {
+            // fork (modelai): drafts are only a help, so they go before a request has to pause, and before a smaller batch splits one
+            if (ret == 1 && spec && (try_clear_idle_slots() || drop_drafts())) {
+                return false; // retry, cells were freed or fewer are needed
+            }
+
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
             // get a cell and no smaller batch can fit: make room by pausing a request.
             // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
@@ -6488,6 +6622,14 @@ private:
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
+
+                // fork (modelai): the draft context can be full when the target is not, for example next to a recurrent target.
+                // It starts anew then: the drafts get worse for a while, but no request fails
+                if (!ok && ctx_dft && llama_get_ctx_other(ctx_dft) == nullptr) {
+                    SRV_WRN("%s", "failed to process the batch with the draft context, it starts anew\n");
+                    llama_memory_clear(llama_get_memory(ctx_dft), true);
+                    ok = common_speculative_process(spec.get(), batch.view);
+                }
             });
 
             if (!ok) {
@@ -6694,13 +6836,15 @@ private:
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                // fork (modelai): it is enough that the draft context cannot drop the rejected tokens
+                const auto needs_ckpt = [&](const llama_context * ctx, common_context_seq_rm_type type) {
+                    return ctx && (type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || (type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx)));
+                };
+                const bool use_ckpt = needs_ckpt(ctx_tgt, ctx_tgt_seq_rm_type) || needs_ckpt(ctx_dft, ctx_dft_seq_rm_type);
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
-                    if (use_ckpt_tgt) {
+                    if (use_ckpt) {
                         if (trace > 0) {
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }

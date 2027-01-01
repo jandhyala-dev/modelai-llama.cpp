@@ -94,23 +94,33 @@ def read_log() -> str:
         return f.read()
 
 
-def check_that_it_was_crowded():
+def use_drafts():
+    """The drafts of all slots do not fit into a batch, and both models have a cache that is too small."""
+    server.model_draft_hf_repo = server.model_hf_repo
+    server.spec_type = "draft-simple"
+    server.spec_draft_n_max = 32
+
+
+def check_that_it_was_crowded(drafts: bool):
     log = read_log()
     # else the test says nothing
-    assert log.count("retrying with smaller batch size") > 0, "no batch was decoded in parts"
+    assert drafts or log.count("retrying with smaller batch size") > 0, "no batch was decoded in parts"
     assert log.count("resuming the request") > 0, "no request was paused"
 
 
+@pytest.mark.parametrize("drafts", [False, True])
 @pytest.mark.parametrize("ctx_shift", [False, True])
-def test_no_request_fails(ctx_shift: bool):
+def test_no_request_fails(ctx_shift: bool, drafts: bool):
     global server
     server.enable_ctx_shift = ctx_shift
     server.endpoint_compact = True
+    if drafts:
+        use_drafts()
     server.start()
 
     def client(rng: random.Random) -> list:
         failed = []
-        for _ in range(N_REQUESTS):
+        for _ in range(N_REQUESTS // 2 if drafts else N_REQUESTS):
             kind = rng.choice(["answers", "answers", "answer", "answer", "reuse", "compact", "erase", "leave"])
             path, allowed = "/completion", [200]
             data = {"prompt": make_prompt(rng, 240), "n_predict": rng.randrange(5, 90), "cache_prompt": True, "seed": rng.randrange(1000)}
@@ -139,17 +149,20 @@ def test_no_request_fails(ctx_shift: bool):
         return failed
 
     assert run_clients(client) == []
-    check_that_it_was_crowded()
+    check_that_it_was_crowded(drafts)
 
 
-def test_every_answer_is_right():
+@pytest.mark.parametrize("drafts", [False, True])
+def test_every_answer_is_right(drafts: bool):
     """Without the operations that are not exact by design: /compact, n_cache_reuse and the context shift."""
     global server
+    if drafts:
+        use_drafts()
     server.start()
 
     def client(rng: random.Random) -> list:
         answers, chat = [], []
-        for _ in range(N_REQUESTS):
+        for _ in range(N_REQUESTS // 2 if drafts else N_REQUESTS):
             if rng.random() < 0.5:   # some answers to one prompt
                 prompt, n_cmpl = make_prompt(rng, 190), rng.choice([1, 2, 3])  # up to 370 cells
             else:                    # the next turn of a chat, sometimes with a part of the last one taken back
@@ -168,7 +181,8 @@ def test_every_answer_is_right():
         return {p["id"]: math.exp(p["logprob"]) for p in body["completion_probabilities"][i]["top_logprobs"]}
 
     answers = run_clients(client)
-    check_that_it_was_crowded()
+    check_that_it_was_crowded(drafts)
+    assert any(body["timings"].get("draft_n", 0) > 0 for _, body in answers) == drafts
 
     for prompt, body in answers:
         i = len(body["completion_probabilities"]) - 1
@@ -268,14 +282,15 @@ def test_old_text_of_requests_that_wait(same_start: bool):
     assert log.count("to process the first 280 tokens of the prompt") == (2 if same_start else 0)
 
 
-def test_slots_without_a_request_are_cleared_first():
-    """With speculative decoding a batch is not decoded in parts, and here no request is paused either. The text of a slot without a
-    request is given up before the one that a waiting request goes on from."""
+@pytest.mark.parametrize("spec_type", [None, "ngram-simple"])
+def test_slots_without_a_request_are_cleared_first(spec_type: str | None):
+    """No request is paused here. The text of a slot without a request is given up before the one that a waiting request goes on from.
+    With drafts, a batch is not decoded in parts, so this happens at another place in the code."""
     global server
     server.n_slots = 3
     server.override_kv = None
     server.cache_ram = 0
-    server.spec_type = "ngram-simple"
+    server.spec_type = spec_type
     server.no_kv_unified_preempt = True
     server.start()
     prompts = [text_of(0, 300), text_of(1, 100)]
