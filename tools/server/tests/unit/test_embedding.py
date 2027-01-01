@@ -175,6 +175,28 @@ def test_embedding_pooling_mean_multiple():
         assert len(d['embedding']) > 1
 
 
+def test_embedding_pooling_mean_any_number_of_slots():
+    """the tokens in a batch are not a multiple of 3 or 5 slots: such a server did not start"""
+    global server
+    embeddings = []
+    for n_slots in [2, 3, 5]:
+        server.pooling = 'mean'
+        server.n_slots = n_slots
+        server.n_ctx = 256 * n_slots
+        server.start()
+        res = server.make_request("POST", "/v1/embeddings", data={
+            "input": ["I believe the meaning of life is", "Write a joke about AI", "This is a test"],
+        })
+        assert res.status_code == 200
+        embeddings.append([d['embedding'] for d in res.body['data']])
+        server.stop()
+    assert len(embeddings[0]) == 3
+    for other in embeddings[1:]:
+        for a, b in zip(other, embeddings[0]):
+            assert len(a) == len(b) > 1
+            assert max(abs(x - y) for x, y in zip(a, b)) < EPSILON
+
+
 def test_embedding_pooling_none():
     global server
     server.pooling = 'none'

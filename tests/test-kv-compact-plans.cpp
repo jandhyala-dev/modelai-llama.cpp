@@ -46,7 +46,7 @@ int main() {
     for (const uint32_t n_seqs_max : { 1, 2, 3, 4, 5, 8, 31, 32, 40 })
     for (const uint32_t n_host : { 0, 15, 31 })
     for (const std::vector<uint32_t> & rows_per_token : { std::vector<uint32_t> { 1 }, { 1, 4 }, { 1, 2, 8 }, { 1, 3, 40 } })
-    for (uint32_t kind = 0; kind < 32; ++kind) {
+    for (uint32_t kind = 0; kind < 64; ++kind) {
         llama_kv_compact_plan_params params;
         params.n_seqs         = n_seqs_max;
         params.n_tokens       = n_tokens_max;
@@ -56,6 +56,7 @@ int main() {
         params.no_outputs     = kind & 4;
         params.one_seq        = kind & 8;
         params.any_seqs       = kind & 16;
+        params.all_outputs    = kind & 32;
         params.rows_per_token = rows_per_token;
 
         const auto plans = llama_kv_compact_plan_shapes(params);
@@ -67,7 +68,8 @@ int main() {
 
         std::vector<bool> is_used(plans.size());
         for (const auto & plan : plans) {
-            if (plan.n_slices == 0 || plan.n_slices > n_seqs_max || plan.n_ubatch < plan.n_slices || plan.n_rows > plan.n_ubatch || plan.n_outputs > plan.n_rows) {
+            if (plan.n_slices == 0 || plan.n_slices > n_seqs_max || plan.n_ubatch < plan.n_slices || plan.n_rows > plan.n_ubatch || plan.n_outputs > plan.n_rows ||
+                    (params.all_outputs && plan.n_outputs != plan.n_ubatch)) {
                 n_failed++;
                 std::printf("FAIL: a plan for %u tokens of %u sequences with %u rows and %u outputs\n", plan.n_ubatch, plan.n_slices, plan.n_rows, plan.n_outputs);
             }
@@ -82,18 +84,19 @@ int main() {
             }
             n_ubatches++;
             if (why != nullptr && n_failed++ < 10) {
-                std::printf("FAIL: %s: %u sequences with %u tokens each, %u outputs, %u rows. Up to %u tokens and %u sequences, %u rows on the CPU, up to %u for each token%s%s%s%s%s\n",
+                std::printf("FAIL: %s: %u sequences with %u tokens each, %u outputs, %u rows. Up to %u tokens and %u sequences, %u rows on the CPU, up to %u for each token%s%s%s%s%s%s\n",
                         why, n_seqs, n_seq_tokens, n_outputs, n_rows, n_tokens_max, n_seqs_max, params.n_host, rows_per_token.back(),
                         params.seq_rows     ? ", rows for the tokens of a sequence" : "",
                         params.pads_outputs ? ", pads the outputs"                  : "",
                         params.no_outputs   ? ", other graph without outputs"       : "",
+                        params.all_outputs  ? ", all tokens are outputs"            : "",
                         params.one_seq      ? ", one sequence can need more"        : "",
                         params.any_seqs     ? ", fewer sequences can need more"     : "");
             }
         };
         for (uint32_t n_seqs = 1; n_seqs <= n_seqs_max; ++n_seqs) {
             for (uint32_t n_seq_tokens = 1; n_seq_tokens*n_seqs <= n_tokens_max; ++n_seq_tokens) {
-                for (uint32_t n_outputs = 0; n_outputs <= n_seq_tokens*n_seqs; ++n_outputs) {
+                for (uint32_t n_outputs = params.all_outputs ? n_seq_tokens*n_seqs : 0; n_outputs <= n_seq_tokens*n_seqs; ++n_outputs) {
                     if (!params.pads_outputs) {
                         check(n_seqs, n_seq_tokens, n_outputs, n_outputs);
                         continue;

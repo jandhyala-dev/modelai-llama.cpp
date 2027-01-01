@@ -15,6 +15,7 @@ struct llama_kv_compact_plan_params {
     bool     seq_rows;     // there are operations with a row for each token of a sequence
     bool     pads_outputs; // see llama_context::graph_pads_outputs()
     bool     no_outputs;   // the graph of a ubatch without outputs has other operations
+    bool     all_outputs;  // every token is an output, as it is with embeddings
     bool     one_seq;      // the graph of a single sequence can need more memory than the one of all
     bool     any_seqs;     // so can the graph of any fewer sequences, for as many tokens of each as they have
 
@@ -88,6 +89,10 @@ inline std::vector<llama_kv_compact_plan_shape> llama_kv_compact_plan_shapes(con
     // come first
     const auto add_outputs = [&](uint32_t n_max, uint32_t n_seq_max) {
         const uint32_t n_any = UINT32_MAX;
+        if (params.all_outputs) {
+            add(n_max, n_seq_max, n_any, n_any);
+            return;
+        }
         if (params.no_outputs) {
             add(n_max, n_seq_max, 0, 0);
         }
