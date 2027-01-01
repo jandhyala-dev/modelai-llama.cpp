@@ -372,7 +372,7 @@ llama-server -m model.gguf --cache-disk /path/to/cache --cache-disk-max-size 327
 - **Loading:** a disk entry must match more tokens and retain a larger fraction of its prompt than the best match in the slot or RAM cache. At least 25% of the saved prompt must match, and the match must be over `--cache-disk-min-tokens` tokens longer than the best one in the slot or RAM cache. Of the qualifying files, the server loads the one with the longest matching prefix.
 - **Context checkpoints:** with a hybrid or SWA model, a prompt that differs before the end can only be reused from a checkpoint. A file keeps the checkpoints of the last request and the nearest checkpoint at or before the start of the first and last user messages, if available. This lets other conversations reuse the system prompt and lets you edit the last user message after tool calls.
 - **Size:** a file is about as large as the same prompt in the RAM cache. With `--cache-disk-max-size N`, the least recently used files are removed to stay under `N` MiB. There is no limit by default.
-- **Compatibility:** a file is only used with the same model, mmproj, draft model, LoRA adapters, control vectors, KV cache types, `--swa-full` and RoPE/YaRN options. Other files are ignored, but they count in the size limit.
+- **Compatibility:** a file is only used with the same model, mmproj, draft model, LoRA adapters, control vectors, KV cache types, `--swa-full` and RoPE/YaRN options. Other files are ignored, but they count in the size limit. *(this fork)* With LoRA adapters, the files of versions before 2027 are ignored too.
 - **Not saved:** prompts shorter than `--cache-disk-min-tokens` tokens, and prompts processed with a LoRA configuration other than the one given at startup.
 
 Notes:
@@ -667,7 +667,7 @@ These words will not be included in the completion, so make sure to add them to 
 
 `response_fields`: A list of response fields, for example: `"response_fields": ["content", "generation_settings/n_predict"]`. If the specified field is missing, it will simply be omitted from the response without triggering an error. Note that fields with a slash will be unnested; for example, `generation_settings/n_predict` will move the field `n_predict` from the `generation_settings` object to the root of the response and give it a new name.
 
-`lora`: A list of LoRA adapters to be applied to this specific request. Each object in the list must contain `id` and `scale` fields. For example: `[{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.1}]`. If a LoRA adapter is not specified in the list, its scale will default to `0.0`. Please note that requests with different LoRA configurations will not be batched together, which may result in performance degradation.
+`lora`: A list of LoRA adapters to be applied to this specific request. Each object in the list must contain `id` and `scale` fields. For example: `[{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.1}]`. If a LoRA adapter is not specified in the list, its scale will default to `0.0`. Please note that requests with different LoRA configurations will not be batched together, which may result in performance degradation. *(this fork)* They take turns, so that none of them waits until the others are done. An aLoRA is for the first token of its last invocation in the prompt and for all tokens after it. If the whole prompt has to be in one batch (embeddings with mean pooling, some decisions), an aLoRA is off, and the log has a warning.
 
 **Response format**
 
@@ -1393,6 +1393,8 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 
 A restore replaces what the slot holds. If the file is missing or cannot be used, the answer is an error (`400`, or `500` if another process replaced the file while it was read) and the slot is empty: the next request evaluates its whole prompt.
 
+*(this fork)* The file names the LoRA adapters that its text was processed with, by their content. If the server does not have one of them, the answer is an error (`400`). A request with other adapters or scales does not use the text. Files of older versions do not have this, so a server with adapters evaluates their text again.
+
 ### POST `/slots/{id_slot}?action=erase`: Erase the prompt cache of the specified slot.
 
 *Options:*
@@ -1449,7 +1451,7 @@ A value of a wrong type or out of range is an error, and nothing is changed. `nu
 
 `target_tokens`: The number of tokens to keep, at least `2`. It replaces `ratio` and is used as it is. Default: `-1`, which means `ratio`. So does `0`.
 
-`live_suffix_tokens`: The number of tokens at the end of the conversation that stay as they are. Default: `0`. The default method keeps the first tokens of the range, so the recent part of the conversation only survives here.
+`live_suffix_tokens`: The number of tokens at the end of the conversation that stay as they are. Default: `0`. The default method keeps the first tokens of the range, so the recent part of the conversation only survives here. If the conversation was processed with an aLoRA, everything from its invocation on stays too.
 
 `p0`: The first position of the range. The tokens before it stay as they are. Default: `0`.
 

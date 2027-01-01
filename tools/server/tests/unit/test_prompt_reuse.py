@@ -29,9 +29,9 @@ def make_prompt(seed: int, n: int) -> list[int]:
     return [10 + (i * seed + i // 7) % 200 for i in range(n)]
 
 
-def make_image() -> str:
+def make_image(square: bytes = b"\xff\0\0") -> str:
     """64 x 64 pixels, a red square on blue"""
-    rows = b"".join(b"\0" + b"".join(b"\xff\0\0" if 16 <= x < 48 and 16 <= y < 48 else b"\0\0\xff" for x in range(64)) for y in range(64))
+    rows = b"".join(b"\0" + b"".join(square if 16 <= x < 48 and 16 <= y < 48 else b"\0\0\xff" for x in range(64)) for y in range(64))
     chunk = lambda name, data: struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
     png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
     return "data:image/png;base64," + base64.b64encode(png).decode()

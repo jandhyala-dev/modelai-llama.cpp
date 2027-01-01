@@ -12,6 +12,7 @@
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
+#include "hash/hash.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -487,9 +488,6 @@ struct server_batch {
     std::vector<float> embd; // n_embd per row
     std::deque<server_media> media;
 
-    float  alora_scale       = -1.0f;
-    size_t alora_disabled_id = 0;
-
     void init(llama_context * ctx, int32_t n_tokens_alloc, int32_t n_embd) {
         this->n_tokens_alloc = n_tokens_alloc;
         this->n_embd = n_embd;
@@ -539,9 +537,7 @@ struct server_batch {
         embd.clear();
         view.clear();
         media.clear();
-        slot_batched      = nullptr;
-        alora_scale       = -1.0f;
-        alora_disabled_id = 0;
+        slot_batched = nullptr;
     }
 
     int32_t size() const {
@@ -804,7 +800,8 @@ struct server_slot {
     }
 
     std::vector<common_adapter_lora_info> lora;
-    int32_t alora_invocation_start = -1;
+    int32_t alora_invocation_start = -1;    // its first token, the adapter is for this one and those after it
+    bool    alora_off              = false; // fork (modelai): the next tokens are before the invocation
 
     // sampling
     json json_schema;
@@ -897,6 +894,7 @@ struct server_slot {
 
         // clear alora start
         alora_invocation_start = -1;
+        alora_off              = false;
 
         // clear multimodal state
         mbatch = {};
@@ -1006,7 +1004,29 @@ struct server_slot {
 
         return task->type == other_slot.task->type
             && inp_embd.size() == other_slot.inp_embd.size()
-            && are_lora_equal(lora, other_slot.lora);
+            && has_same_adapters(other_slot);
+    }
+
+    // fork (modelai): the adapters of the next tokens. lora stays what the request has, also while an aLoRA is off
+    std::vector<common_adapter_lora_info> get_adapters() const {
+        auto res = lora;
+        if (alora_off) {
+            for (auto & la : res) {
+                la.scale = 0.0f;
+            }
+        }
+        return res;
+    }
+
+    bool has_same_adapters(const server_slot & other) const {
+        if (alora_off == other.alora_off) {
+            return alora_off || are_lora_equal(lora, other.lora);
+        }
+        return are_lora_equal(get_adapters(), other.get_adapters());
+    }
+
+    void update_alora() {
+        alora_off = state != SLOT_STATE_GENERATING && prompt.n_tokens() < alora_invocation_start;
     }
 
     // returns -1 if the generation is limitless
@@ -1471,6 +1491,7 @@ struct server_slot {
 
         other.prompt.tokens = prompt.tokens.clone();
         other.prompt.checkpoints = prompt.checkpoints;
+        other.prompt.alora_start = prompt.alora_start;
         other.set_chat(); // fork (modelai): also if the request ends before it starts
 
         if (exact || n_tokens == prompt.n_tokens()) {
@@ -1739,6 +1760,9 @@ private:
 
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
+    // fork (modelai): of params_base.lora_adapters, as they were loaded, see get_lora_hash()
+    std::vector<server_tokens::prompt_hash> lora_hashes;
+
     // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
     bool can_share_prompt = false;
 
@@ -1990,6 +2014,11 @@ private:
         }
 
         llama_init = common_init_from_params(params_base);
+
+        lora_hashes.clear();
+        for (const auto & lora : params_base.lora_adapters) {
+            lora_hashes.push_back(get_lora_hash(lora.path));
+        }
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -2615,7 +2644,8 @@ private:
         }
 
         // the cached tokens are kept only if the adapters do not change
-        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.get_n_have(task, share_prompt_exact) : 0;
+        // fork (modelai): they can come from the prompt cache, the last task of the slot can have had other adapters
+        const int32_t n_have = are_lora_equal(slot.prompt.lora, task_loras) ? slot.get_n_have(task, share_prompt_exact) : 0;
 
         return slot_sched.select_donor(infos, task, slot.id, n_have);
     }
@@ -2872,21 +2902,15 @@ private:
 
             // scan backwards through the prompt tokens to find the last
             // occurrence of the invocation sequence
-            int match_idx = static_cast<int>(n_invocation_tokens) - 1;
-            for (int i = task.tokens.size() - 1; i >= 0; --i) {
-                // the token in this position matches the next token to find in
-                // the invocation sequence
-                if (task.tokens[i] == invocation_tokens[match_idx]) {
-                    // if it's a full match, we've found the start
-                    if (match_idx == 0) {
-                        alora_invocation_start = i;
-                        break;
-                    }
-                    // otherwise, check the next token in the sequence
-                    --match_idx;
-                } else {
-                    // no match in this position, so start looking over again
-                    match_idx = static_cast<int>(n_invocation_tokens) - 1;
+            // fork (modelai): all of its tokens at every position, its last token can also come right after it
+            for (int i = (int) task.tokens.size() - (int) n_invocation_tokens; i >= 0; --i) {
+                uint64_t n_match = 0;
+                while (n_match < n_invocation_tokens && task.tokens[i + n_match] == invocation_tokens[n_match]) {
+                    n_match++;
+                }
+                if (n_match == n_invocation_tokens) {
+                    alora_invocation_start = i;
+                    break;
                 }
             }
 
@@ -3009,6 +3033,17 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+
+        // fork (modelai): the prompt is split where an aLoRA starts, and the outputs of some requests are read from one batch
+        const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+        if (slot.alora_invocation_start > 0 && (!slot.can_split() || (n_decision_first >= 0 && n_decision_first < slot.alora_invocation_start))) {
+            SLT_WRN(slot, "%s", "the prompt has to be in one batch, so the alora cannot start inside of it. deactivating\n");
+            slot.alora_invocation_start = -1;
+            for (auto & la : slot.lora) {
+                la.scale = 0.0f;
+            }
+            slot.prompt.lora = slot.lora;
+        }
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -3987,7 +4022,7 @@ private:
         return n_read;
     }
 
-    // fork (modelai): the last part of a slot file names the conversation: the one that was compacted, or that of the last request if
+    // fork (modelai): the next part of a slot file names the conversation: the one that was compacted, or that of the last request if
     // the slot is not compacted, for a compaction after the restore (see server_prompt_compaction). A server that does not know this
     // part ignores it
     static constexpr uint32_t SLOT_CHAT_MAGIC   = 0x54484353; // "SCHT"
@@ -4055,6 +4090,127 @@ private:
             return 0;
         }
         (slot.prompt.compaction.active() ? slot.prompt.compaction.chat : slot.prompt.chat) = res.chat;
+        return n_read;
+    }
+
+    // fork (modelai): the last part of a slot file names the adapters that the text was processed with, see server_prompt::lora. A text
+    // of one adapter does not go on with another one, also after a restart. A server that does not know this part ignores it
+    static constexpr uint32_t SLOT_LORA_MAGIC   = 0x41524C53; // "SLRA"
+    static constexpr uint32_t SLOT_LORA_VERSION = 1;
+
+    // an adapter is known by the content of its file, the path can be another one when the slot is restored. About 1 MB of it is
+    // enough: two adapters differ in the metadata at the start or everywhere in the weights
+    static server_tokens::prompt_hash get_lora_hash(const std::string & path) {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            return {};
+        }
+
+        const uint64_t size = ifs.tellg();
+        std::string data((const char *) &size, sizeof(size));
+
+        constexpr uint64_t n_blocks = 256;
+        for (uint64_t i = 0; i < n_blocks; i++) {
+            std::string block(i == 0 ? 65536 : 4096, '\0');
+            ifs.clear();
+            ifs.seekg(size*i/n_blocks);
+            ifs.read(&block[0], block.size());
+            data.append(block, 0, ifs.gcount());
+        }
+
+        return hash_sha256(data.data(), data.size());
+    }
+
+    // returns false if this part could not be written completely
+    bool save_slot_lora(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+        n_written = 0;
+        const auto & lora = slot.prompt.lora;
+        if (lora.size() != lora_hashes.size()) {
+            return true; // not known
+        }
+
+        std::vector<char> data;
+        const auto append = [&data](const void * src, size_t size) {
+            data.insert(data.end(), (const char *) src, (const char *) src + size);
+        };
+        append(&slot.prompt.alora_start, sizeof(slot.prompt.alora_start));
+        for (size_t i = 0; i < lora.size(); i++) {
+            if (lora[i].scale != 0.0f) {
+                append(lora_hashes[i].data(), lora_hashes[i].size());
+                append(&lora[i].scale, sizeof(lora[i].scale));
+            }
+        }
+
+        std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append the adapters to '%s'\n", filepath.c_str());
+            return false;
+        }
+        const uint32_t magic   = SLOT_LORA_MAGIC;
+        const uint32_t version = SLOT_LORA_VERSION;
+        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
+        ckpt_write(ofs, &version, sizeof(version), n_written);
+        ckpt_write_buf(ofs, data, n_written);
+        ofs.close(); // see save_slot_checkpoints()
+        if (!ofs) {
+            SLT_WRN(slot, "failed to append the adapters to '%s' - the part is incomplete\n", filepath.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    // returns the number of bytes consumed, 0 if there is no valid part
+    // throws if the text was processed with an adapter that this server does not have
+    size_t load_slot_lora(const std::string & filepath, size_t offset, server_slot & slot) const {
+        auto & prompt = slot.prompt;
+
+        // not known: on a server with adapters no request goes on from a text like this
+        prompt.lora.clear();
+        prompt.alora_start = lora_hashes.empty() ? -1 : 0;
+
+        std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
+
+        size_t   n_read  = 0;
+        uint32_t magic   = 0;
+        uint32_t version = 0;
+        std::vector<char> data;
+
+        constexpr size_t n_bytes = sizeof(server_tokens::prompt_hash) + sizeof(float);
+        if (!ifs || file_size < offset || !ifs.seekg(offset) ||
+            !ckpt_read(ifs, &magic,   sizeof(magic),   n_read) || magic   != SLOT_LORA_MAGIC ||
+            !ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_LORA_VERSION ||
+            !ckpt_read_buf(ifs, data, file_size - offset, n_read) ||
+            data.size() < sizeof(prompt.alora_start) || (data.size() - sizeof(prompt.alora_start)) % n_bytes != 0) {
+            if (!lora_hashes.empty()) {
+                SLT_WRN(slot, "'%s' does not say which adapters its text was processed with - the text will be processed again\n", filepath.c_str());
+            }
+            return 0;
+        }
+
+        auto lora = params_base.lora_adapters;
+        for (auto & la : lora) {
+            la.scale = 0.0f;
+        }
+
+        int32_t alora_start;
+        memcpy(&alora_start, data.data(), sizeof(alora_start));
+        for (size_t pos = sizeof(alora_start); pos < data.size(); pos += n_bytes) {
+            server_tokens::prompt_hash hash;
+            memcpy(hash.data(), data.data() + pos, hash.size());
+
+            size_t i = 0;
+            while (i < lora.size() && (lora_hashes[i] != hash || lora[i].scale != 0.0f)) {
+                i++;
+            }
+            if (i == lora.size() || hash == server_tokens::prompt_hash{}) {
+                throw std::runtime_error("the slot was saved with an adapter that this server does not have");
+            }
+            memcpy(&lora[i].scale, data.data() + pos + hash.size(), sizeof(lora[i].scale));
+        }
+
+        prompt.lora        = std::move(lora);
+        prompt.alora_start = std::max(-1, alora_start);
         return n_read;
     }
 
@@ -4332,6 +4488,7 @@ private:
                     size_t nwrite_ckpt = 0;
                     size_t nwrite_dft  = 0;
                     size_t nwrite_chat = 0;
+                    size_t nwrite_lora = 0;
 
                     // fork (modelai): the parts are written one after the other to a new version of the file, which replaces the
                     // file when it has all of them. A save that fails at any point leaves the last good one, and the new version is
@@ -4351,8 +4508,10 @@ private:
                             error = "Unable to save slot: incomplete draft state";
                         } else if (!save_slot_chat(out.path(), *slot, nwrite_chat)) {
                             error = "Unable to save slot: incomplete conversation";
+                        } else if (!save_slot_lora(out.path(), *slot, nwrite_lora)) {
+                            error = "Unable to save slot: incomplete adapters";
                         } else {
-                            out.commit(nwrite + nwrite_ckpt + nwrite_dft + nwrite_chat);
+                            out.commit(nwrite + nwrite_ckpt + nwrite_dft + nwrite_chat + nwrite_lora);
                         }
                     } catch (const std::exception & err) {
                         error = std::string("Unable to save slot: ") + err.what();
@@ -4361,7 +4520,8 @@ private:
                         send_error(task, error, ERROR_TYPE_SERVER);
                         break;
                     }
-                    SLT_INF(*slot, "saved the slot (%.3f MiB) to '%s'\n", (nwrite + nwrite_ckpt + nwrite_dft + nwrite_chat) / (1024.0 * 1024.0), filepath.c_str());
+                    const size_t nwrite_all = nwrite + nwrite_ckpt + nwrite_dft + nwrite_chat + nwrite_lora;
+                    SLT_INF(*slot, "saved the slot (%.3f MiB) to '%s'\n", nwrite_all / (1024.0 * 1024.0), filepath.c_str());
 
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
@@ -4373,7 +4533,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft + nwrite_chat;
+                    res->n_bytes  = nwrite_all;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -4436,6 +4596,14 @@ private:
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
                     const size_t nread_chat = load_slot_chat(filepath, nread + nread_ckpt + nread_dft, *slot);
+                    size_t       nread_lora = 0;
+                    try {
+                        nread_lora = load_slot_lora(filepath, nread + nread_ckpt + nread_dft + nread_chat, *slot);
+                    } catch (const std::exception & err) {
+                        slot->prompt_clear();
+                        send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
 
                     if (get_file_version(filepath) != version) {
                         slot->prompt_clear();
@@ -4457,7 +4625,7 @@ private:
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nread + nread_ckpt + nread_dft + nread_chat;
+                    res->n_bytes  = nread + nread_ckpt + nread_dft + nread_chat + nread_lora;
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -4621,9 +4789,13 @@ private:
                         break;
                     }
 
-                    const uint32_t live_suffix = (cp.live_suffix_tokens > 0)
+                    uint32_t live_suffix = (cp.live_suffix_tokens > 0)
                         ? std::min((uint32_t) cp.live_suffix_tokens, prompt_tokens)
                         : 0u;
+                    // no later request goes on from the tokens that an aLoRA has processed, see server_prompt::get_common_prefix()
+                    if (slot->prompt.alora_start >= 0 && (uint32_t) slot->prompt.alora_start < prompt_tokens) {
+                        live_suffix = std::max(live_suffix, prompt_tokens - (uint32_t) slot->prompt.alora_start);
+                    }
                     const llama_pos live_suffix_pos0 = (llama_pos) (prompt_tokens - live_suffix);
 
                     if (cp.p0 < 0) {
@@ -5092,6 +5264,14 @@ private:
         return false;
     }
 
+    // fork (modelai): the adapters and the kind of output belong to the context, and the last decode can have been for another slot. Call this
+    // before every decode, also before those that do not use the shared batch
+    void set_decode_params(const server_slot & slot, bool embeddings) {
+        auto lora = slot.get_adapters();
+        common_set_adapter_lora(ctx_tgt, lora);
+        llama_set_embeddings(ctx_tgt, embeddings);
+    }
+
     // whether the slot has to go back to the checkpoint from before a draft of this length when it cannot keep the whole draft
     // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
     // fork (modelai): it is enough that the draft context cannot drop tokens
@@ -5252,22 +5432,8 @@ private:
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
 
         if (batch.slot_batched) {
-            auto & slot_batched      = batch.slot_batched;
-            auto & alora_scale       = batch.alora_scale;
-            auto & alora_disabled_id = batch.alora_disabled_id;
-
-            // TODO @ngxson : alora handling is too messy, need to refactor it to be more clear and maintainable
-            // apply lora, only need to do it once per batch
-            common_set_adapter_lora(ctx_tgt, slot_batched->lora);
-
-            // if the lora is temporarily disabled for an alora, re-enable it
-            // for next time
-            if (alora_scale > 0.0f) {
-                SRV_DBG("re-enabling alora with scale %f\n", alora_scale);
-                slot_batched->lora[alora_disabled_id].scale = alora_scale;
-            }
-
-            llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+            // only need to do it once per batch
+            set_decode_params(*batch.slot_batched, batch.slot_batched->need_embd());
         }
 
         int32_t off_next = 0;
@@ -5317,6 +5483,7 @@ private:
             if (!slot.is_processing() || !slot.rt) {
                 return;
             }
+            set_decode_params(slot, false); // it sets the kind of output itself
             if (!slot.rt->update()) {
                 send_error(slot, slot.rt->error, slot.rt->error_type);
                 slot.release();
@@ -5332,7 +5499,7 @@ private:
                 return;
             }
 
-            llama_set_embeddings(ctx_tgt, true);
+            set_decode_params(slot, true);
 
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
                 const int32_t ret = slot.tts.ctx.step_prompt(llama_n_batch(ctx_tgt));
@@ -5504,8 +5671,15 @@ private:
 
                     new_tokens.resize(slot.prompt.tokens.size() - n_discard);
 
+                    // fork (modelai): the first token of an aLoRA moves too, or it is one of the dropped ones
+                    int32_t alora_start = slot.prompt.alora_start;
+                    if (alora_start > n_keep) {
+                        alora_start = std::max(n_keep, alora_start - n_discard);
+                    }
+
                     slot.prompt.clear();
                     slot.prompt.tokens.insert(new_tokens);
+                    slot.prompt.alora_start = alora_start;
                 }
 
                 slot.truncated = true;
@@ -5524,6 +5698,10 @@ private:
 
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
+
+        for (auto & slot : slots) {
+            slot.update_alora();
+        }
 
         // fork (modelai): the slot whose turn it is, if another kind of request had the last batches
         const server_slot * slot_turn = get_slot_turn();
@@ -5691,9 +5869,6 @@ private:
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
 
-        auto & alora_scale       = batch.alora_scale;
-        auto & alora_disabled_id = batch.alora_disabled_id;
-
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
@@ -5856,7 +6031,7 @@ private:
                                 }
 
                                 // reuse any previously computed tokens that are common with the new prompt
-                                n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+                                n_past = slot.prompt.get_common_prefix(input_tokens);
 
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {
@@ -5869,9 +6044,9 @@ private:
                                 }
 
                                 // if there is an alora invoked, don't cache after the invocation start
-                                if (slot.alora_invocation_start > 0) {
+                                if (slot.alora_invocation_start >= 0) {
                                     SLT_DBG(slot, "only caching to alora invocation start (n_past = %d, alora_invocation_start = %d)\n", n_past, slot.alora_invocation_start);
-                                    n_past = std::min(n_past, slot.alora_invocation_start - 1);
+                                    n_past = std::min(n_past, slot.alora_invocation_start);
                                 }
 
                                 // fork (modelai): the common text can end before the first token that a compaction kept, the last
@@ -5885,16 +6060,21 @@ private:
                                 // a shared cell cannot be shifted, it would move for the other slot too
                                 const bool is_shared = slot.shares_cells || (n_cache_reuse > 0 &&
                                     std::any_of(slots.begin(), slots.end(), [&](const server_slot & other) { return slot.shares_cells_with(other, n_past); }));
+
+                                // fork (modelai): a chunk could move over the place where the adapter starts
+                                const bool has_alora = slot.alora_invocation_start >= 0 || slot.prompt.alora_start >= 0;
+
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
                                     !llama_model_is_recurrent(model_tgt) &&
                                     !llama_model_is_hybrid(model_tgt) &&
                                     !slot.prompt.tokens.has_mtmd &&
-                                    !is_shared;
+                                    !is_shared &&
+                                    !has_alora;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
                                     SLT_WRN(slot, "cache reuse is not supported%s - ignoring n_cache_reuse = %d\n",
-                                            is_shared ? " for a prompt shared with another slot" : "", n_cache_reuse);
+                                            is_shared ? " for a prompt shared with another slot" : has_alora ? " with an aLoRA" : "", n_cache_reuse);
                                 }
 
                                 // reuse chunks from the cached prompt by shifting their KV cache in the new position
@@ -6096,6 +6276,8 @@ private:
 
                         slot.prompt.tokens.keep_first(n_past);
 
+                        slot.prompt.alora_start = slot.alora_invocation_start;
+
                         slot.set_chat(); // fork (modelai)
 
                         // this is to signal the client that the request has started processing
@@ -6152,20 +6334,6 @@ private:
                         }
                     }
 
-                    // If using an alora, there may be uncached tokens that come
-                    // before the invocation sequence. When this happens, the
-                    // tokens before the invocation sequence need to be
-                    // processed without the adapter in a separate batch, then
-                    // the adapter needs to be enabled for the remaining tokens.
-                    if (lora_all_alora(slot.lora) && slot.alora_invocation_start - 1 > slot.prompt.n_tokens()) {
-                        SLT_DBG(slot, "processing pre-alora tokens without the adapter (n_tokens = %d, alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
-                        const auto & enabled_loras = lora_get_enabled_ids(slot.lora);
-                        GGML_ASSERT(enabled_loras.size() == 1);
-                        alora_scale = slot.lora[enabled_loras[0]].scale;
-                        slot.lora[enabled_loras[0]].scale = 0.0f;
-                        alora_disabled_id = enabled_loras[0];
-                    }
-
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
 
                     // make checkpoints only for completion tasks
@@ -6206,6 +6374,9 @@ private:
                         //       so the timing is queued and flushed on the next sync
                         metrics_pre_decode();
 
+                        slot.update_alora();
+                        set_decode_params(slot, slot.need_embd());
+
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
@@ -6232,6 +6403,20 @@ private:
                         }
 
                         has_mtmd = true;
+                    }
+
+                    // If using an alora, there may be uncached tokens that come
+                    // before the invocation sequence. When this happens, the
+                    // tokens before the invocation sequence need to be
+                    // processed without the adapter in a separate batch, then
+                    // the adapter needs to be enabled for the remaining tokens.
+                    // fork (modelai): only now it is known where the next token is. The batch can belong to a slot with other adapters
+                    slot.update_alora();
+                    if (!can_join(slot)) {
+                        return;
+                    }
+                    if (slot.alora_off) {
+                        SLT_DBG(slot, "processing pre-alora tokens without the adapter (n_tokens = %d, alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
                     }
 
                     const auto & spans = slot.task->params.message_spans;
@@ -6265,7 +6450,7 @@ private:
                         // if this is an alora request with pre-invocation
                         // tokens that are not cached, we need to stop filling
                         // this batch at those pre-invocation tokens.
-                        if (alora_scale > 0 && slot.prompt.n_tokens() == slot.alora_invocation_start - 1) {
+                        if (slot.alora_off && slot.prompt.n_tokens() == slot.alora_invocation_start) {
                             SLT_DBG(slot, "stop prompt batch filling at (n_tokens = %d, alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
                             break;
                         }

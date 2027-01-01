@@ -133,8 +133,14 @@ bool server_prompt::is_continued_by(const server_tokens & input, const server_me
     return !compaction.active() || compaction.chat.is_continued_by(input, message_hashes);
 }
 
+int32_t server_prompt::get_common_prefix(const server_tokens & input) const {
+    const int32_t n = tokens.get_common_prefix(input);
+
+    return alora_start < 0 ? n : std::min(n, alora_start);
+}
+
 int32_t server_prompt::get_usable_prefix(const server_tokens & input, const server_message_hashes & message_hashes) const {
-    const int32_t n          = tokens.get_common_prefix(input);
+    const int32_t n          = get_common_prefix(input);
     const int32_t n_complete = get_n_complete();
 
     return (n <= n_complete || is_continued_by(input, message_hashes)) ? n : n_complete;
@@ -220,6 +226,9 @@ static_assert(sizeof(server_cache_disk_header) == 56, "unexpected header size");
 // a server that does not know it must not load the state: it would give the compacted tokens to other conversations
 static constexpr uint32_t VERSION_COMPACTED = 1u << 31;
 
+// fork (modelai): the same for a text with an aLoRA, server_prompt::alora_start comes next
+static constexpr uint32_t VERSION_ALORA = 1u << 30;
+
 struct server_cache_disk_checkpoint {
     int64_t n_tokens = 0;
     int32_t pos_min  = 0;
@@ -271,8 +280,9 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     read_bytes(in, &header, sizeof(header));
 
     const bool is_compacted = (header.version & VERSION_COMPACTED) != 0;
+    const bool has_alora    = (header.version & VERSION_ALORA) != 0;
 
-    if (header.magic != server_cache_disk_header().magic || (header.version & ~VERSION_COMPACTED) != server_cache_disk_header().version) {
+    if (header.magic != server_cache_disk_header().magic || (header.version & ~(VERSION_COMPACTED | VERSION_ALORA)) != server_cache_disk_header().version) {
         throw std::runtime_error("unsupported file version");
     }
 
@@ -283,6 +293,9 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     consume_bytes(remaining, header.size_drft);
     if (is_compacted) {
         consume_bytes(remaining, server_prompt_compaction::N_BYTES);
+    }
+    if (has_alora) {
+        consume_bytes(remaining, sizeof(entry.alora_start));
     }
     if (header.size_tokens % sizeof(llama_token) != 0 || header.size_checkpoints != remaining ||
             header.n_checkpoints > remaining / sizeof(server_cache_disk_checkpoint)) {
@@ -305,6 +318,14 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
         entry.compaction = server_prompt_compaction::deserialize(data, vocab);
         if (!entry.compaction.active()) {
             throw std::runtime_error("the state is not compacted");
+        }
+    }
+
+    entry.alora_start = -1;
+    if (has_alora) {
+        read_bytes(in, &entry.alora_start, sizeof(entry.alora_start));
+        if (entry.alora_start < 0) {
+            throw std::runtime_error("the start of the aLoRA is not valid");
         }
     }
 
@@ -367,7 +388,8 @@ void server_prompt_cache_disk::refresh() {
             // fork (modelai): the file of a compacted state is always read, another server can replace it with one of the same size
             if (it != known.end() && !it->tokens.empty() && !it->compaction.active()) {
                 // the header of a known file is not read again
-                entry.tokens = std::move(it->tokens);
+                entry.tokens      = std::move(it->tokens);
+                entry.alora_start = it->alora_start;
                 known.erase(it);
             } else {
                 try {
@@ -487,6 +509,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     }
 
     const bool is_compacted = state.prompt.compaction.active();
+    const bool has_alora    = state.prompt.alora_start >= 0;
 
     std::vector<char> compaction_data;
     if (is_compacted) {
@@ -496,6 +519,9 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     server_cache_disk_header header;
     if (is_compacted) {
         header.version |= VERSION_COMPACTED;
+    }
+    if (has_alora) {
+        header.version |= VERSION_ALORA;
     }
     header.n_tokens      = tokens.size();
     header.n_checkpoints = checkpoints.size();
@@ -507,7 +533,8 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
     }
 
-    const size_t size_file = sizeof(header) + header.size_tokens + compaction_data.size() + header.size_main + header.size_drft + header.size_checkpoints;
+    const size_t size_file = sizeof(header) + header.size_tokens + compaction_data.size() + (has_alora ? sizeof(state.prompt.alora_start) : 0) +
+        header.size_main + header.size_drft + header.size_checkpoints;
 
     if (limit_size > 0 && size_file > limit_size) {
         stats.n_skips_quota++;
@@ -543,6 +570,9 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
         write_bytes(out, &header, sizeof(header));
         write_bytes(out, tokens_data.data(), tokens_data.size());
         write_bytes(out, compaction_data.data(), compaction_data.size());
+        if (has_alora) {
+            write_bytes(out, &state.prompt.alora_start, sizeof(state.prompt.alora_start));
+        }
         write_bytes(out, state.data.main.data(), state.data.main.size());
         write_bytes(out, state.data.drft.data(), state.data.drft.size());
 
@@ -585,8 +615,9 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     // same as what refresh() reads from the file, a clone would also copy the media data
     llama_tokens packed(tokens_data.size() / sizeof(llama_token));
     memcpy(packed.data(), tokens_data.data(), tokens_data.size());
-    entry.tokens     = server_tokens::deserialize(packed, has_mtmd);
-    entry.compaction = state.prompt.compaction;
+    entry.tokens      = server_tokens::deserialize(packed, has_mtmd);
+    entry.compaction  = state.prompt.compaction;
+    entry.alora_start = state.prompt.alora_start;
 
     for (auto it = entries.begin(); it != entries.end();) {
         const size_t n_cur = it->tokens.size();
@@ -636,7 +667,10 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
             continue;
         }
 
-        const size_t n_prefix_cur = tokens.get_common_prefix(it->tokens);
+        size_t n_prefix_cur = tokens.get_common_prefix(it->tokens);
+        if (it->alora_start >= 0) {
+            n_prefix_cur = std::min<size_t>(n_prefix_cur, it->alora_start); // fork (modelai): see server_prompt::get_common_prefix()
+        }
 
         if (is_better_match(n_prefix_cur, float(n_prefix_cur) / n_cur, n_prefix_best, f_keep_min)) {
             // fork (modelai): the state stays on disk for its own conversation
@@ -693,8 +727,9 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         cur.size = it->size;
         const auto header = read_header(in, compat, has_mtmd, vocab, cur);
 
-        res.prompt.tokens     = std::move(cur.tokens);
-        res.prompt.compaction = std::move(cur.compaction);
+        res.prompt.tokens      = std::move(cur.tokens);
+        res.prompt.compaction  = std::move(cur.compaction);
+        res.prompt.alora_start = cur.alora_start;
 
         res.data.main.resize(header.size_main);
         res.data.drft.resize(header.size_drft);
@@ -789,6 +824,11 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
     for (const auto & lora : params.lora_adapters) {
         compat_add_file(buf, lora.path);
         compat_add(buf, lora.scale);
+    }
+    if (!params.lora_adapters.empty()) {
+        // fork (modelai): to be increased when the same text with the same adapters gets another state. Before, the last token before an
+        // aLoRA had the adapter too, and a picture could have the adapters of another request
+        compat_add(buf, (uint32_t) 1);
     }
 
     for (const auto & cvec : params.control_vectors) {
@@ -944,7 +984,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        const int lcp_cur = it->prompt.get_common_prefix(tokens_new);
 
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
@@ -993,7 +1033,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best, hashes_new)) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk->lora;
-            lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
+            lcp_best = state.prompt.get_common_prefix(tokens_new);
             states.push_back(std::move(state));
             it_found = std::prev(states.cend());
         }

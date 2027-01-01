@@ -80,9 +80,12 @@ struct server_prompt {
     // a checkpoint does not change after it is created, so the prompt cache shares it with the slot instead of a copy
     std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
 
-    // the lora config that the tokens were processed with, it follows the state to the prompt cache and back
-    // TODO: slot files do not store it
+    // the lora config that the tokens were processed with, it follows the state to the prompt cache and back, and to files
     std::vector<common_adapter_lora_info> lora;
+
+    // fork (modelai): the first token that was processed with the aLoRA of lora, -1 if there is none. The tokens before it were processed
+    // without an adapter, every request with an aLoRA can use them if its own one does not start earlier
+    int32_t alora_start = -1;
 
     // tokens before the first user message (the system prompt), -1 if not known
     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
@@ -99,6 +102,7 @@ struct server_prompt {
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        alora_start = -1;
         n_system = -1;
         last_user_pos = -1;
         last_user_end = -1;
@@ -115,6 +119,7 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             lora,
+            alora_start,
             n_system,
             last_user_pos,
             last_user_end,
@@ -137,6 +142,10 @@ struct server_prompt {
 
     // fork (modelai): the request may read the whole state: it is not compacted, or the request goes on with its conversation
     bool is_continued_by(const server_tokens & input, const server_message_hashes & message_hashes) const;
+
+    // fork (modelai): the common prefix, without the tokens that were processed with an aLoRA. No request continues from them: an aLoRA
+    // starts at its last invocation, which is a later one in the next turn
+    int32_t get_common_prefix(const server_tokens & input) const;
 
     // fork (modelai): the tokens that the request can take from here: the common prefix, for another conversation at most n_complete
     int32_t get_usable_prefix(const server_tokens & input, const server_message_hashes & message_hashes) const;
@@ -181,6 +190,7 @@ struct server_prompt_cache_disk_entry {
 
     // fork (modelai)
     server_prompt_compaction compaction;
+    int32_t alora_start = -1;
 };
 
 struct server_prompt_cache_disk {

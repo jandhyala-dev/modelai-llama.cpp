@@ -614,6 +614,48 @@ static void test_server_prompt_cache_compacted(testing & t) {
     });
 }
 
+// fork (modelai): a text whose end was processed with an aLoRA
+static void test_server_prompt_cache_alora(testing & t) {
+    const int n_ctx = 4096;
+
+    server_prompt chat;
+    chat.tokens = make_cache_tokens(400, 400, 0);
+    server_prompt with_alora = chat.clone();
+    with_alora.alora_start = 350;
+
+    auto next = chat.tokens.clone();
+    for (int i = 0; i < 20; i++) {
+        next.push_back(5000 + i);
+    }
+    const auto other = make_cache_tokens(300, 400, 2000);
+
+    t.test("what a prompt can use", [&](testing & t) {
+        t.assert_equal("without", 400, chat.get_usable_prefix(next, {}));
+        t.assert_equal("next turn", 350, with_alora.get_usable_prefix(next, {}));
+        t.assert_equal("a prompt that parts before the start", 300, with_alora.get_usable_prefix(other, {}));
+        t.assert_equal("clone", 350, with_alora.clone().alora_start);
+
+        server_prompt prompt = with_alora.clone();
+        prompt.alora_start = 0;
+        t.assert_equal("from the first token on", 0, prompt.get_usable_prefix(next, {}));
+        prompt.clear();
+        t.assert_equal("clear", -1, prompt.alora_start);
+    });
+
+    t.test("cache", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+        t.assert_true("save", cache.alloc(with_alora, 100, 0) != nullptr);
+        t.assert_true("better than nothing", cache.has_better({}, next, {}, n_ctx, {}));
+        t.assert_true("not better than the same text", !cache.has_better(with_alora, next, {}, n_ctx, {}));
+
+        server_prompt slot;
+        slot.tokens = make_cache_tokens(360, 360, 0);
+        t.assert_true("not better than a longer text without the aLoRA", !cache.has_better(slot, next, {}, n_ctx, {}));
+        slot.tokens = make_cache_tokens(340, 400, 3000);
+        t.assert_true("better than a shorter one", cache.has_better(slot, next, {}, n_ctx, {}));
+    });
+}
+
 //
 // server_prompt_cache_disk
 //
@@ -663,6 +705,13 @@ static void test_server_prompt_cache_disk(testing & t) {
         t.assert_true("MTP without a separate draft model", mtp != plain);
         t.assert_true("MTP disabled at runtime", server_prompt_cache_disk_compat(params, 1, std::nullopt) != mtp);
         t.assert_true("different draft layout", server_prompt_cache_disk_compat(params, 1, 3) != mtp);
+
+        // fork (modelai): the ids of a server from before 2027. It computed some texts with the wrong adapters, so a server with adapters
+        // must not read its files. If upstream changes what is in an id, no older file is read any more, and this check can go
+        params.speculative.types = common_params().speculative.types;
+        t.assert_equal("files of an older server", std::string("d3465dade70d6cc5"), server_prompt_cache_disk_compat(params, 1, std::nullopt));
+        params.lora_adapters = { { /*.path =*/ "", /*.scale =*/ 1.0f, "", "", nullptr } };
+        t.assert_true("files of an older server with adapters", server_prompt_cache_disk_compat(params, 1, std::nullopt) != "9ec915c24e1f68e5");
     }
 
     {
@@ -969,6 +1018,84 @@ static void test_server_prompt_cache_disk(testing & t) {
 }
 
 // fork (modelai): a compacted state is only for the conversation that was compacted
+// fork (modelai)
+static void test_server_prompt_cache_disk_alora(testing & t) {
+    namespace fs = std::filesystem;
+
+    const fs::path dir_all = fs::temp_directory_path() / ("test-server-cache-disk-alora-" + std::to_string(std::random_device{}()));
+
+    const std::string compat = "0123456789abcdef";
+    const size_t      n_max  = 100000;
+
+    for (const bool is_compacted : { false, true }) {
+        const std::string what = is_compacted ? ", compacted" : "";
+
+        const fs::path dir = dir_all / (is_compacted ? "compacted" : "complete");
+        fs::create_directories(dir);
+
+        auto state = make_cache_state(138, 1, 1000);
+        state.prompt.alora_start = 100;
+        if (is_compacted) {
+            state.prompt.compaction = make_compaction(5, 3, 90, state.prompt.tokens);
+        }
+
+        auto next = state.prompt.tokens.clone();
+        next.push_back(3);
+
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_true("save" + what, disk.save(state));
+        t.assert_equal("size" + what, (size_t) fs::file_size(dir / disk.get_entries().back().name), disk.get_entries().back().size);
+
+        // the same process, one that reads the directory, and one that reads it again and knows the file
+        for (int i = 0; i < 3; i++) {
+            const std::string when = what + (i == 0 ? "" : i == 1 ? ", after a restart" : ", when the directory has changed");
+            server_prompt_cache_disk restarted(dir.string(), compat, 0, false);
+            auto & cur = i == 0 ? disk : restarted;
+            if (i == 2) {
+                std::error_code ec;
+                fs::last_write_time(dir, fs::file_time_type::clock::now() - std::chrono::hours(1), ec);
+            }
+
+            server_prompt_cache_state loaded;
+            t.assert_true("the slot has all that can be used" + when, !cur.has_better(next, 100, n_max, -1.0f) && !cur.load(next, 100, n_max, loaded));
+            t.assert_true("load" + when, cur.has_better(next, 99, n_max, -1.0f) && cur.load(next, 99, n_max, loaded));
+            t.assert_equal("start" + when, 100, loaded.prompt.alora_start);
+            t.assert_equal("tokens" + when, (size_t) 138, loaded.prompt.tokens.size());
+            t.assert_equal("what the next turn can use" + when, 100, loaded.prompt.get_usable_prefix(next, {}));
+            t.assert_true("state" + when, loaded.data.main == state.data.main && loaded.data.drft == state.data.drft);
+            t.assert_equal("checkpoints" + when, (size_t) 1, loaded.prompt.checkpoints.size());
+            t.assert_true("compacted tokens" + when, loaded.prompt.compaction.active() == is_compacted);
+        }
+    }
+
+    t.test("a file that is not valid", [&](testing & t) {
+        const fs::path dir = dir_all / "bad";
+        fs::create_directories(dir);
+
+        auto state = make_cache_state(138, 1, 1000);
+        state.prompt.alora_start = 100;
+
+        server_prompt_cache_disk disk(dir.string(), compat, 0, false);
+        t.assert_true("save", disk.save(state));
+        {
+            std::fstream file(dir / disk.get_entries().front().name, std::ios::binary | std::ios::in | std::ios::out);
+            uint64_t size_tokens = 0;
+            file.seekg(24);
+            file.read((char *) &size_tokens, sizeof(size_tokens));
+            int32_t start = 0;
+            file.seekg(56 + size_tokens); // the header and the tokens
+            file.read((char *) &start, sizeof(start));
+            t.assert_equal("the start is there", 100, start);
+            start = -5;
+            file.seekp(56 + size_tokens);
+            file.write((const char *) &start, sizeof(start));
+        }
+        t.assert_true("negative start", server_prompt_cache_disk(dir.string(), compat, 0, false).get_entries().empty());
+    });
+
+    fs::remove_all(dir_all);
+}
+
 static void test_server_prompt_cache_disk_compacted(testing & t) {
     namespace fs = std::filesystem;
 
@@ -1674,7 +1801,7 @@ static void test_lora_helpers(testing & t) {
 
     t.test("lora_get_enabled_ids", [&](testing & t) {
         auto ids = lora_get_enabled_ids({make(p0, 0.0f), make(p1, 0.5f), make(p0, -1.0f), make(p1, 2.0f)});
-        t.assert_true("ids", ids == std::vector<size_t>({1, 3}));
+        t.assert_true("ids", ids == std::vector<size_t>({1, 2, 3})); // fork (modelai): a negative scale is applied too
     });
 }
 
@@ -2683,6 +2810,8 @@ int main(int argc, char ** argv) {
     t.test("server_prompt_compaction",        test_server_prompt_compaction);
     t.test("server_prompt_cache_compacted",   test_server_prompt_cache_compacted);
     t.test("server_prompt_cache_disk_compacted", test_server_prompt_cache_disk_compacted);
+    t.test("server_prompt_cache_alora",       test_server_prompt_cache_alora);
+    t.test("server_prompt_cache_disk_alora",  test_server_prompt_cache_disk_alora);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);
     t.test("json_helpers",                    test_json_helpers);
