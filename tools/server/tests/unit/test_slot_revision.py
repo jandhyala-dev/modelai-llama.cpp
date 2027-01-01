@@ -8,6 +8,7 @@ import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
 from utils import *
@@ -52,15 +53,15 @@ def talk(prompt, id_slot: int, **kwargs) -> str:
     return info["slot_revision"]
 
 
-def act(action: str, id_slot: int | str | None = None, **data):
+def act(action: str, id_slot: int | str | None = None, timeout: float | None = None, **data):
+    path = f"/slots/{id_slot}?action={action}"
     if action == "compact":
-        data = {"method": "select", "ratio": 2.0, **data}
+        path, data = "/compact", {"method": "select", "ratio": 2.0, **data}
         if id_slot is not None:
             data["id_slot"] = id_slot
-        return server.make_request("POST", "/compact", data=data)
-    if action in ("save", "restore"):
+    elif action in ("save", "restore"):
         data = {"filename": "conversation.bin", **data}
-    return server.make_request("POST", f"/slots/{id_slot}?action={action}", data=data)
+    return server.make_request("POST", path, data=data, **({} if timeout is None else {"timeout": timeout}))
 
 
 def slots() -> list[dict]:
@@ -360,38 +361,57 @@ def is_processing(id_slot: int) -> bool:
     return slots()[id_slot]["is_processing"]
 
 
+@contextmanager
+def running_request(prompt: list[int], id_slot: int):
+    """A request that writes until the end of the block, however slow this client is. The server needs --context-shift for it."""
+    stream = server.make_stream_request("POST", "/completion", data={
+        "prompt": prompt, "id_slot": id_slot, "n_predict": 10**9, "ignore_eos": True, "stream": True})
+    assert not next(stream)["stop"]
+    try:
+        yield stream
+    finally:
+        stream.close()
+
+
 @pytest.mark.parametrize("action", ACTIONS)
 def test_an_old_name_is_refused_while_the_next_request_runs(action: str):
     """The answer does not wait for the end of the request that took the slot."""
     global server
+    server.enable_ctx_shift = True
     server.start()
     name = talk(make_prompt(1), 0)
     assert act("save", 0, slot_revision=name).status_code == 200
-    with ThreadPoolExecutor(1) as pool:
-        running = pool.submit(complete, make_prompt(2), n_predict=800, id_slot=0)
-        wait_until(lambda: is_processing(0), "the request does not start")
-        assert_refused(act(action, 0, slot_revision=name))
-        assert is_processing(0), "the answer came too late, or the request is too short"
-        assert running.result()["tokens_predicted"] == 800
+    with running_request(make_prompt(2), 0) as stream:
+        assert_refused(act(action, 0, slot_revision=name, timeout=20))
+        assert is_processing(0)
+        assert not next(stream)["stop"]
 
 
 def test_an_operation_that_waits_is_checked_when_it_runs():
     """/slots names the state that a running request will leave. An operation with this name waits for the request. If another
     one gets the slot first, the operation finds a state with another name."""
     global server
+    server.enable_ctx_shift = True
     server.start()
     prompt = make_prompt(2)
 
     # nothing in between: it acts on the state that the request leaves
-    with ThreadPoolExecutor(2) as pool:
-        running = pool.submit(complete, prompt, n_predict=400, id_slot=0)
-        wait_until(lambda: is_processing(0), "the request does not start")
-        name = revision(0)
-        res = pool.submit(act, "save", 0, slot_revision=name).result()
-        body = running.result()
-    assert res.status_code == 200, res.body
-    assert name == body["modelai"]["slot_revision"] == res.body["slot_revision"]
-    assert res.body["n_saved"] == body["tokens_cached"]
+    waited = False
+    for _ in range(10):
+        with ThreadPoolExecutor(2) as pool:
+            running = pool.submit(complete, prompt, n_predict=400, id_slot=0)
+            wait_until(lambda: running.done() or is_processing(0), "the request does not start")
+            name = revision(0)
+            saving = pool.submit(act, "save", 0, slot_revision=name)
+            while not waited and not saving.done():
+                waited = get_metric("requests_deferred") == 1
+        res, body = saving.result(), running.result()
+        assert res.status_code == 200, res.body
+        assert name == body["modelai"]["slot_revision"] == res.body["slot_revision"]
+        assert res.body["n_saved"] == body["tokens_cached"]
+        if waited:
+            break  # once is enough, unless the operation comes too late
+    assert waited, "the operation never had to wait"
 
     # the file of another conversation: a save must not replace it, a restore must not bring it into the slot
     talk(make_prompt(4), 1)
@@ -399,19 +419,18 @@ def test_an_operation_that_waits_is_checked_when_it_runs():
     saved = read_file("conversation.bin")
     # another request for this slot waits too. It goes first when the slot is free (server_queue::pop_deferred_tasks)
     for action in ACTIONS:
-        with ThreadPoolExecutor(3) as pool:
-            running = pool.submit(complete, prompt, n_predict=600, id_slot=0)
-            wait_until(lambda: is_processing(0), "the request does not start")
-            name = revision(0)
-            waiting = pool.submit(act, action, 0, slot_revision=name)
-            wait_until(lambda: get_metric("requests_deferred") == 1, "the operation does not wait")
-            following = pool.submit(complete, make_prompt(3), n_predict=100, id_slot=0)
-            wait_until(lambda: get_metric("requests_deferred") == 2, "the second request does not wait")
-            assert name == running.result()["modelai"]["slot_revision"]
-            assert_refused(waiting.result(), following.result()["modelai"]["slot_revision"])
+        with ThreadPoolExecutor(2) as pool:
+            with running_request(prompt, 0):
+                name = revision(0)
+                waiting = pool.submit(act, action, 0, slot_revision=name)
+                wait_until(lambda: get_metric("requests_deferred") == 1, "the operation does not wait")
+                following = pool.submit(complete, make_prompt(3), n_predict=100, id_slot=0)
+                wait_until(lambda: get_metric("requests_deferred") == 2, "the second request does not wait")
+            body = following.result()
+            assert_refused(waiting.result(), body["modelai"]["slot_revision"])
         slot = slots()[0]
-        assert slot["slot_revision"] == following.result()["modelai"]["slot_revision"]
-        assert slot["kv"]["logical_tokens"] == following.result()["tokens_cached"]
+        assert slot["slot_revision"] == body["modelai"]["slot_revision"] != name
+        assert slot["kv"]["logical_tokens"] == body["tokens_cached"]
         assert slot["kv"]["active_n_kv_compacted"] == 0
         assert read_file("conversation.bin") == saved
 

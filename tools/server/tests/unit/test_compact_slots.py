@@ -178,12 +178,18 @@ def test_compact_a_slot_that_is_still_copied():
     else:
         pytest.fail("no seed ends only the first completion with its first token")
 
-    with ThreadPoolExecutor(1) as pool:
-        running = pool.submit(complete_twice, seed)
-        while not running.done() and not any(slot["is_processing"] for slot in server.make_request("GET", "/slots").body):
-            pass
-        compact(0, live_suffix_tokens=64)  # the reclaim moves the live suffix to the first cells
-        assert running.result() == reference
+    for _ in range(10):
+        n_log = len(read_log())
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(complete_twice, seed)
+            while not running.done() and not any(slot["is_processing"] for slot in server.make_request("GET", "/slots").body):
+                pass
+            compact(0, live_suffix_tokens=64)  # the reclaim moves the live suffix to the first cells
+            assert running.result() == reference
+        if "defer compact task" in read_log()[n_log:]:
+            break  # once is enough, unless the compaction comes too late
+    else:
+        pytest.fail("the compaction never waited for the slot")
 
 
 def test_preempted_compacted_slot_recomputes_its_prompt():
@@ -215,25 +221,35 @@ def test_compaction_makes_room_for_a_chat_that_runs_next_to_it(compacted: bool):
     server.n_batch = 256
     server.n_predict = -1
     server.no_cache_idle_slots = False  # the default: an idle chat moves to the memory of the host when another one starts
-    server.start()
 
     first = make_prompt(3, n_own=1144)                  # 1400 of the 2048 cells
-    other = [300 + (i * 11) % 200 for i in range(700)]  # 700, and 1200 more, so that it still writes if this client is slow
-    complete(first, id_slot=0, n_predict=0)
-    if compacted:
-        compact(0, live_suffix_tokens=16)
+    other = [300 + (i * 11) % 200 for i in range(700)]  # 700, and 1200 more, so that it still writes when the next turn comes
 
-    running = server.make_stream_request("POST", "/completion", data={
-        "prompt": other, "id_slot": 1, "n_predict": 1200, "ignore_eos": True, "stream": True})
-    next(running)  # the second chat has its prompt in the cache and writes its answer
+    def run() -> tuple[int, list[tuple[str, str]]]:
+        """the computed tokens of the next turn, and the starts and ends of the requests in the order of the server"""
+        server.stop()
+        server.start()
+        complete(first, id_slot=0, n_predict=0)
+        if compacted:
+            compact(0, live_suffix_tokens=16)
+        n_log = len(read_log())
 
-    timings = complete(first + [7, 8, 9], id_slot=0, n_predict=8)["timings"]
-    assert timings["prompt_n"] == (3 if compacted else len(first) + 3)
-    assert timings["predicted_n"] == 8
-    assert list(running)[-1]["timings"]["predicted_n"] == 1200
+        running = server.make_stream_request("POST", "/completion", data={
+            "prompt": other, "id_slot": 1, "n_predict": 1200, "ignore_eos": True, "stream": True})
+        next(running)  # the second chat has its prompt in the cache and writes its answer
+        timings = complete(first + [7, 8, 9], id_slot=0, n_predict=8)["timings"]
+        assert timings["predicted_n"] == 8
+        assert list(running)[-1]["timings"]["predicted_n"] == 1200
+        return timings["prompt_n"], re.findall(r"id +(\d+) \| .*(processing task|stop processing)", read_log()[n_log:])
 
-    done = re.findall(r"release: id +(\d+) .* stop processing", read_log())  # in the order of the server
-    assert done == (["0", "0", "1"] if compacted else ["0", "1", "0"])
+    for _ in range(10):
+        n_computed, events = run()
+        if events.index(("0", "processing task")) < events.index(("1", "stop processing")):
+            break  # once is enough, unless the next turn comes too late
+    else:
+        pytest.fail("the second chat had always ended before the next turn of the first one came")
+    assert n_computed == (3 if compacted else len(first) + 3)
+    assert [id for id, what in events if what == "stop processing"] == (["0", "1"] if compacted else ["1", "0"])
 
 
 def test_compacted_slot_in_the_disk_cache():
@@ -843,30 +859,21 @@ def test_decisions_and_compacted_slots():
     assert_same(decide(ticket), want)
     assert n_compacted(slot_of_last_task()) == 0
 
-    # a compacted chat runs in the slot next to it
+    # a compacted chat is in the slot next to it
     prompt = make_prompt(3)
 
     def compacted_chat():
         complete(prompt, id_slot=0, cache_prompt=False, n_predict=0)
         compact(0)
 
-    compacted_chat()
-    reference = complete(prompt + [7, 8, 9], id_slot=0, n_predict=300)["tokens"]
     tickets = [ticket, "The app crashes every time I open the settings page. "]
     alone = [want[0], decide(tickets[1])[0]]
-    n = 0
-    while n < 6:
-        compacted_chat()
-        with ThreadPoolExecutor(1) as pool:
-            chat = pool.submit(complete, prompt + [7, 8, 9], id_slot=0, n_predict=300)
-            while get_metric("requests_processing") == 0 and not chat.done():
-                pass
-            while not chat.done():
-                probs, _ = decide(tickets[n % 2])
-                assert max(abs(a - b) for a, b in zip(probs, alone[n % 2])) < 1e-4
-                n += 1
-            assert chat.result()["tokens"] == reference
-        assert n_compacted(0) > 0
+
+    def check(n: int):
+        probs, _ = decide(tickets[n % 2])
+        assert max(abs(a - b) for a, b in zip(probs, alone[n % 2])) < 1e-4
+
+    run_next_to_compacted_chat(compacted_chat, prompt, check, 6, same=1e-4)
 
 
 @pytest.mark.parametrize("model,reason", [("mamba2-dense", "no_kv_cache"), ("deepseek32-moe", "no_kv_cache"), ("deepseek2-moe", "k_only_cache")])

@@ -558,38 +558,48 @@ def test_cancelled_request_names_the_conversation():
     server.n_batch = server.n_ubatch = 8
     server.kv_unified = True
     server.no_cache_idle_slots = True
-    server.start()
     start     = make_prompt(3)
     before    = start[:50] + make_prompt(5, 0)  # the busy slot has to have 256 tokens more than that
     busy      = start + make_prompt(7, 0, 15000)
     cancelled = start + make_prompt(9, 0)
-    complete(before, id_slot=1)
 
     def send(prompt: list[int], id_slot: int) -> http.client.HTTPConnection:
         conn = http.client.HTTPConnection(server.server_host, server.server_port)
         conn.request("POST", "/completion", json.dumps({"prompt": prompt, "id_slot": id_slot}), {"Content-Type": "application/json"})
         return conn
 
-    def wait_for(condition):
-        for _ in range(1000):
-            if condition():
-                return
-            time.sleep(0.02)
-        raise AssertionError("timeout")
+    def run() -> bool:
+        """tells if the request was cancelled right after the copy"""
+        server.stop()
+        server.start()
+        complete(before, id_slot=1)
+        n_log = len(read_log())
 
-    def is_processing(id_slot: int) -> bool:
+        # what a slot does can be over before this client asks for it, the log still has it then
+        def wait_for(*lines: str) -> str:
+            for _ in range(1000):
+                log = read_log()[n_log:]
+                for line in lines:
+                    if re.search(line, log):
+                        return line
+                time.sleep(0.02)
+            raise AssertionError(f"timeout: {lines}")
+
+        # the prompt of the first slot fills every batch, so the second one does not start before it has ended
+        conn_busy = send(busy, 0)
+        wait_for(r"id +0 \| .*processing task")
+        conn = send(cancelled, 1)
+        if wait_for("__TEST_TAG_SHARE_PROMPT__", r"id +0 \| .*stop processing") != "__TEST_TAG_SHARE_PROMPT__":
+            return False
+        conn.close()
+        wait_for(r"id +1 \| .*stop processing")
+        conn_busy.close()
+        wait_for(r"id +0 \| .*stop processing")
         slots = server.make_request("GET", "/slots").body
-        return next(slot for slot in slots if slot["id"] == id_slot)["is_processing"]
+        return next(slot for slot in slots if slot["id"] == 1)["kv"]["logical_tokens"] == len(start)
 
-    # the prompt of the first slot fills every batch, so the second one does not start before it has ended
-    conn_busy = send(busy, 0)
-    wait_for(lambda: is_processing(0))
-    conn = send(cancelled, 1)
-    wait_for(lambda: "__TEST_TAG_SHARE_PROMPT__" in read_log())
-    conn.close()
-    wait_for(lambda: not is_processing(1))
-    conn_busy.close()
-    wait_for(lambda: not is_processing(0))
+    # once is enough, unless this client is too slow
+    assert any(run() for _ in range(10)), "the request was never cancelled before it computed a token"
 
     assert compact(1)["range"] == {"p0": 0, "p1": len(start)}
     slot_action("save", id_slot=1)

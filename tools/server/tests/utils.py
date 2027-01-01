@@ -1005,7 +1005,7 @@ def parallel_function_calls(function_list: List[Tuple[Callable[..., Any], Tuple[
             result = func(*args)
             results[index] = result
         except Exception as e:
-            exceptions.append((index, str(e)))
+            exceptions.append((index, e))
 
     with ThreadPoolExecutor() as executor:
         futures = []
@@ -1022,6 +1022,8 @@ def parallel_function_calls(function_list: List[Tuple[Callable[..., Any], Tuple[
         print("Exceptions occurred:")
         for index, error in exceptions:
             print(f"Function at index {index}: {error}")
+        # fork (modelai): else a test passes although an assertion in one of the calls failed, or the server ended
+        raise exceptions[0][1]
 
     return results
 

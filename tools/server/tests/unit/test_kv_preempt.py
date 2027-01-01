@@ -1,3 +1,4 @@
+import re
 import threading
 import time
 import pytest
@@ -153,32 +154,41 @@ def test_kv_preempt_with_speculative_decoding(spec_type, n_predict_vals):
 
 
 # short requests keep coming, a bigger request that arrives while a request is paused must not wait for them to stop
-def test_kv_preempt_does_not_starve_a_request():
+def test_kv_preempt_does_not_starve_a_request(tmp_path):
+    server.debug = True
+    server.log_path = str(tmp_path / "server.log")
     server.start()
     t_end = time.time() + 8
-    n_done = [0] * 3  # short requests completed by each client
-    n_overtaken = []
 
     def short(k):
         while time.time() < t_end:
             res = server.make_request("POST", "/completion", {"prompt": f"{k} " + "the cat sat on a mat " * 5, "n_predict": 60})
             assert res.status_code == 200
-            n_done[k] += 1
 
     threads = [threading.Thread(target=short, args=(k,)) for k in range(3)]
     for t in threads:
         t.start()
     time.sleep(0.5)
     while time.time() < t_end - 1:
-        n_start = sum(n_done)
         res = server.make_request("POST", "/completion", {"prompt": "big " + "a dog ran to the park and " * 12, "n_predict": 40})
         assert res.status_code == 200
-        n_overtaken.append(sum(n_done) - n_start)
+        n_big = res.body["tokens_evaluated"]
     for t in threads:
         t.join()
     assert get_preempt_metrics()["kv_preemptions_total"] > 0
+    server.stop()
+
+    # count the requests that came later and ended first instead of the seconds, which depend on the load of the machine. So does the
+    # time at which a thread of this test sends a request, the log of the server has the order in which they came
+    with open(server.log_path) as f:
+        log = f.read()
+    events = re.findall(r"new task, id = (\d+)|task (\d+) \| stop processing", log)
+    big = re.findall(rf"task (\d+) \| new prompt, .*task\.n_tokens = {n_big}\n", log)
+    n_overtaken = []
+    for id in big:
+        later = events[events.index((id, "")):events.index(("", id))]
+        n_overtaken.append(len({new for new, _ in later} & {done for _, done in later} - {""}))
     assert n_overtaken
-    # count the requests that end first instead of the seconds, which depend on the load of the machine
     assert max(n_overtaken) <= 2 * N_SLOTS
 
 
@@ -213,18 +223,22 @@ def test_kv_preempt_n_cmpl():
     ref = server.make_request("POST", "/completion", {"prompt": prompt, "cache_prompt": False, **params})
     assert ref.status_code == 200
 
-    # leaves less than 100 free cells until it ends
-    stream = server.make_stream_request("POST", "/completion", data={
-        "prompt": [10 + i % 200 for i in range(160)],
-        "n_predict": 80,
-        "ignore_eos": True,
-        "stream": True,
-    })
-    next(stream)
+    for _ in range(10):
+        # leaves less than 100 free cells until it ends
+        stream = server.make_stream_request("POST", "/completion", data={
+            "prompt": [10 + i % 200 for i in range(160)],
+            "n_predict": 80,
+            "ignore_eos": True,
+            "stream": True,
+        })
+        next(stream)
 
-    res = server.make_request("POST", "/completion", {"prompt": prompt, "n_cmpl": 2, **params})
-    assert res.status_code == 200
-    assert [r["content"] for r in res.body] == [ref.body["content"]] * 2
+        res = server.make_request("POST", "/completion", {"prompt": prompt, "n_cmpl": 2, **params})
+        assert res.status_code == 200
+        assert [r["content"] for r in res.body] == [ref.body["content"]] * 2
 
-    assert list(stream)[-1]["timings"]["predicted_n"] == 80
-    assert get_preempt_metrics()["kv_preemptions_total"] > 0
+        assert list(stream)[-1]["timings"]["predicted_n"] == 80
+        if get_preempt_metrics()["kv_preemptions_total"] > 0:
+            break  # once is enough, unless the second request comes too late
+    else:
+        pytest.fail("no request was paused")

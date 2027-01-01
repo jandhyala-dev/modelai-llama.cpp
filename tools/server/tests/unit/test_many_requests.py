@@ -200,25 +200,32 @@ def test_old_text_in_the_slots_of_the_other_answers(n_running: int):
     is of no use to anybody: the prompt gets its cells, and a request that runs is not paused for it."""
     global server
     server.cache_ram = 0  # else the slots are empty by then
-    server.server_metrics = True
-    server.start()
     prompt, n_cmpl = text_of(0, 150), 4 - n_running
-    expected = answer_alone(prompt, 8)
 
-    for id_slot in range(1 + n_running, 4):
-        fill_slot(id_slot, text_of(id_slot, 130 + 50 * n_running))
-    data = {"id_slot": 1, "prompt": text_of(9, 40), "n_predict": 60, "ignore_eos": True, "stream": True}
-    streams = [server.make_stream_request("POST", "/completion", data=data) for _ in range(n_running)]
-    for stream in streams:
-        next(stream)  # it runs
+    def run() -> bool:
+        """tells if the request in slot 1 was there all the time"""
+        server.stop()
+        server.start()
+        expected = answer_alone(prompt, 8)
+        for id_slot in range(1 + n_running, 4):
+            fill_slot(id_slot, text_of(id_slot, 130 + 50 * n_running))
+        data = {"id_slot": 1, "prompt": text_of(9, 40), "n_predict": 150, "ignore_eos": True, "stream": True}
+        streams = [server.make_stream_request("POST", "/completion", data=data) for _ in range(n_running)]
+        for stream in streams:
+            next(stream)  # it runs
 
-    res = server.make_request("POST", "/completion", data={
-        "id_slot": 0, "prompt": prompt, "n_cmpl": n_cmpl, "n_predict": 8, "temperature": 0.0, "ignore_eos": True})
-    assert res.status_code == 200, res.body
-    assert [answer["content"] for answer in res.body] == [expected] * n_cmpl
-    for stream in streams:
-        assert list(stream)[-1]["timings"]["predicted_n"] == 60
-    assert "KV cache is full" not in read_log()
+        res = server.make_request("POST", "/completion", data={
+            "id_slot": 0, "prompt": prompt, "n_cmpl": n_cmpl, "n_predict": 8, "temperature": 0.0, "ignore_eos": True})
+        was_there = n_running == 0 or is_busy(1)
+        assert res.status_code == 200, res.body
+        assert [answer["content"] for answer in res.body] == [expected] * n_cmpl
+        for stream in streams:
+            assert list(stream)[-1]["timings"]["predicted_n"] == 150
+        assert "KV cache is full" not in read_log()
+        return was_there
+
+    # once is enough, unless this client is too slow
+    assert any(run() for _ in range(10)), "the request in slot 1 always ended first"
 
 
 def test_request_that_cannot_start_takes_no_text():
